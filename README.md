@@ -207,7 +207,7 @@ Alert 이름을 원인에 대응시키는 분기는 없으며, 원본 Alert 이�
 | Component | Input | Responsibility | Output |
 |---|---|---|---|
 | Alert Receiver | Alertmanager webhook | 인증, payload 검증, 정규화, 중복 제거 | `RECEIVED` Incident와 collection work |
-| Incident Workers | PostgreSQL work row | lease/fencing 기반 claim과 lifecycle 진행 | collection/localization result |
+| Incident Workers | PostgreSQL work row | lease/fencing 기반 claim과 lifecycle 진행. enqueue 시 `NOTIFY`로 즉시 깨어나고, lease 만료 복구는 30초 fallback polling이 담당 | collection/localization result |
 | Providers | Incident scope와 time window | bounded read-only telemetry 조회 | `EvidenceDraft` batch |
 | EvidenceBuilder | Provider draft | scope, provenance, redaction, hash, schema 검증 | immutable `EvidenceItem` |
 | Projectors | validated Evidence | domain Evidence를 temporal Entity와 relation으로 변환 | versioned Graph records |
