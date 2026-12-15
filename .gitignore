@@ -38,6 +38,7 @@ automation/ansible/inventories/*.yml
 /plan.md
 /docs/
 /tmp/
+/output/
 
 # Runtime or credential-bearing files
 .env
