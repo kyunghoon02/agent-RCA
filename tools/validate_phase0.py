@@ -1051,9 +1051,44 @@ def validate_versions_and_manifests() -> None:
             "POST /cart/checkout",
         ),
     }
-    if {rule.get("alert") for rule in alerting_rules} != set(expected_alerts):
+    expected_latency_alerts = {
+        name.replace("HighFailureRate", "HighLatency"): route
+        for name, route in expected_alerts.items()
+    }
+    if {rule.get("alert") for rule in alerting_rules} != {
+        *expected_alerts,
+        *expected_latency_alerts,
+    }:
         raise ValidationFailure("Online Boutique RCA route alert set drifted")
     for opt_in_alert in alerting_rules:
+        if opt_in_alert["alert"] in expected_latency_alerts:
+            profile, operation = expected_latency_alerts[opt_in_alert["alert"]]
+            expression = opt_in_alert.get("expr", "")
+            if (
+                opt_in_alert.get("for") != "2m"
+                or opt_in_alert.get("labels")
+                != {
+                    "namespace": "online-boutique",
+                    "service": "frontend",
+                    "severity": "warning",
+                    "rca_enabled": "true",
+                    "agent_rca_enabled": "true",
+                    "krca_profile": profile,
+                    "sli": "latency",
+                }
+                or 'service_name="frontend"' not in expression
+                or expression.count(f'span_name="{operation}"') != 4
+                or "agent_rca_api_latency_p95_milliseconds" not in expression
+                or "agent_rca_api_latency_baseline_p95_milliseconds" not in expression
+                or "offset 10m" not in expression
+                or "> 2 *" not in expression
+                or "> 100" not in expression
+                or "> 0.1" not in expression
+            ):
+                raise ValidationFailure(
+                    "Online Boutique latency SLI alert boundary drifted"
+                )
+            continue
         profile, operation = expected_alerts[opt_in_alert["alert"]]
         if (
             opt_in_alert.get("for") != "2m"
@@ -1065,6 +1100,7 @@ def validate_versions_and_manifests() -> None:
                 "rca_enabled": "true",
                 "agent_rca_enabled": "true",
                 "krca_profile": profile,
+                "sli": "error-rate",
             }
             or 'service_name="frontend"' not in opt_in_alert.get("expr", "")
             or f'span_name="{operation}"' not in opt_in_alert.get("expr", "")
@@ -2411,6 +2447,12 @@ def validate_three_domain_runtime() -> None:
         "OnlineBoutiqueCartEmptyHighFailureRate": "cart-empty",
         "OnlineBoutiqueCheckoutHighFailureRate": "checkout-full",
     }
+    expected_remote_profiles.update(
+        {
+            name.replace("HighFailureRate", "HighLatency"): profile
+            for name, profile in list(expected_remote_profiles.items())
+        }
+    )
     if {
         rule.get("alert"): rule.get("labels", {}).get("krca_profile")
         for rule in remote_rules
