@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import copy
 import json
+import threading
+import time
 import uuid
 from contextlib import contextmanager
 from dataclasses import replace
@@ -93,6 +95,123 @@ def _connection(connection_factory: ConnectionFactory) -> Iterator[Any]:
         close = getattr(connection, "close", None)
         if callable(close) and not getattr(connection, "closed", False):
             close()
+
+
+def _is_usable(connection: Any) -> bool:
+    return not (
+        getattr(connection, "closed", False) or getattr(connection, "broken", False)
+    )
+
+
+def _close_quietly(connection: Any) -> None:
+    try:
+        connection.close()
+    except Exception:
+        # The connection is being discarded; a failed close changes nothing.
+        pass
+
+
+class _LeasedConnection:
+    """One caller's exclusive use of a connection kept by a reusable factory.
+
+    Leaving the ``with`` block commits or rolls back like a psycopg connection
+    does, but ``close`` hands the connection back instead of ending the session.
+    """
+
+    def __init__(self, owner: "ReusableConnectionFactory", connection: Any) -> None:
+        self._owner = owner
+        self._connection = connection
+        self._healthy = True
+        self._returned = False
+
+    @property
+    def closed(self) -> bool:
+        return self._returned
+
+    def __enter__(self) -> "_LeasedConnection":
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, traceback: Any) -> bool:
+        try:
+            if exc_type is None:
+                self._connection.commit()
+            else:
+                self._connection.rollback()
+        except Exception:
+            self._healthy = False
+            if exc_type is None:
+                raise
+        return False
+
+    def cursor(self, *args: Any, **kwargs: Any) -> Any:
+        return self._connection.cursor(*args, **kwargs)
+
+    def close(self) -> None:
+        if self._returned:
+            return
+        self._returned = True
+        self._owner._give_back(self._connection, healthy=self._healthy)
+
+
+class ReusableConnectionFactory:
+    """Connection factory that keeps one idle connection for the next caller.
+
+    A polling worker calls its repositories every few seconds, and connecting
+    each time costs a PostgreSQL backend start and an authentication exchange.
+    Every call still returns a dedicated connection: a caller that arrives while
+    the kept connection is in use gets a new one, so nested and concurrent use
+    behave as they do with a plain factory. A connection that failed, or that
+    sat idle longer than ``max_idle_seconds``, is closed instead of reused.
+    """
+
+    def __init__(
+        self,
+        connect: ConnectionFactory,
+        *,
+        max_idle_seconds: float = 30.0,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        if max_idle_seconds <= 0:
+            raise ValueError("max_idle_seconds must be positive")
+        self._connect = connect
+        self._max_idle_seconds = max_idle_seconds
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._idle: Any = None
+        self._idle_since = 0.0
+        self._closed = False
+
+    def __call__(self) -> _LeasedConnection:
+        with self._lock:
+            connection, idle_since = self._idle, self._idle_since
+            self._idle = None
+        if connection is not None and (
+            self._clock() - idle_since > self._max_idle_seconds
+            or not _is_usable(connection)
+        ):
+            _close_quietly(connection)
+            connection = None
+        if connection is None:
+            connection = self._connect()
+        return _LeasedConnection(self, connection)
+
+    def _give_back(self, connection: Any, *, healthy: bool) -> None:
+        if healthy and _is_usable(connection):
+            with self._lock:
+                if self._idle is None and not self._closed:
+                    self._idle = connection
+                    self._idle_since = self._clock()
+                    return
+        _close_quietly(connection)
+
+    def close(self) -> None:
+        """Close the kept connection and stop keeping later ones."""
+
+        with self._lock:
+            connection, self._idle = self._idle, None
+            self._closed = True
+        if connection is not None:
+            _close_quietly(connection)
 
 
 def apply_migrations(

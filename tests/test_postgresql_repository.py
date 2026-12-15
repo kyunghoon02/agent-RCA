@@ -24,6 +24,7 @@ from incident_platform.postgresql import (
     PostgreSQLIncidentWorkRepository,
     PostgreSQLIncidentWorkQueueTelemetryRepository,
     PostgreSQLStateGraphObservationRepository,
+    ReusableConnectionFactory,
     apply_migrations,
 )
 from incident_platform.stategraph import (
@@ -543,6 +544,210 @@ class PostgreSQLMigrationTests(unittest.TestCase):
         self.assertEqual(parameters, ("inc-postgresqlviewer01",) * 3)
 
 
+class ReusableConnectionFactoryTests(unittest.TestCase):
+    class FakeConnection:
+        def __init__(self) -> None:
+            self.closed = False
+            self.broken = False
+            self.commits = 0
+            self.rollbacks = 0
+            self.fail_commit = False
+
+        def cursor(self):
+            return "cursor"
+
+        def commit(self) -> None:
+            if self.fail_commit:
+                self.broken = True
+                raise RuntimeError("connection lost during commit")
+            self.commits += 1
+
+        def rollback(self) -> None:
+            if self.broken:
+                raise RuntimeError("connection lost during rollback")
+            self.rollbacks += 1
+
+        def close(self) -> None:
+            self.closed = True
+
+    def setUp(self) -> None:
+        self.opened: list = []
+        self.now = 100.0
+
+    def connect(self):
+        connection = self.FakeConnection()
+        self.opened.append(connection)
+        return connection
+
+    def factory(self, **kwargs) -> ReusableConnectionFactory:
+        return ReusableConnectionFactory(
+            self.connect, clock=lambda: self.now, **kwargs
+        )
+
+    @staticmethod
+    def use(factory, action=None):
+        """Lease a connection the way the adapter's own helper does."""
+
+        connection = factory()
+        try:
+            with connection:
+                if action is not None:
+                    action(connection)
+                return connection.cursor()
+        finally:
+            if not connection.closed:
+                connection.close()
+
+    def test_sequential_calls_share_one_connection_and_commit_each_time(self) -> None:
+        factory = self.factory()
+
+        for _ in range(3):
+            self.assertEqual(self.use(factory), "cursor")
+
+        self.assertEqual(len(self.opened), 1)
+        self.assertEqual(self.opened[0].commits, 3)
+        self.assertFalse(self.opened[0].closed)
+
+    def test_repository_polls_reuse_the_connection(self) -> None:
+        class EmptyCursor:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_):
+                return False
+
+            def execute(self, statement, parameters=()):
+                return None
+
+            def fetchall(self):
+                return []
+
+        class QueryConnection(self.FakeConnection):
+            def cursor(self):
+                return EmptyCursor()
+
+        def connect():
+            connection = QueryConnection()
+            self.opened.append(connection)
+            return connection
+
+        repository = PostgreSQLIncidentRepository(
+            ReusableConnectionFactory(connect, clock=lambda: self.now)
+        )
+
+        for _ in range(4):
+            self.assertEqual(
+                repository.query_incidents(
+                    statuses=(),
+                    severities=(),
+                    namespace=None,
+                    search=None,
+                    before_updated_at=None,
+                    before_incident_id=None,
+                    limit=10,
+                ),
+                [],
+            )
+
+        self.assertEqual(len(self.opened), 1)
+        self.assertEqual(self.opened[0].commits, 4)
+
+    def test_failed_work_rolls_back_and_keeps_the_healthy_connection(self) -> None:
+        factory = self.factory()
+
+        def fail(_connection) -> None:
+            raise KeyError("unknown incident")
+
+        with self.assertRaises(KeyError):
+            self.use(factory, fail)
+        self.use(factory)
+
+        self.assertEqual(len(self.opened), 1)
+        self.assertEqual(self.opened[0].rollbacks, 1)
+        self.assertEqual(self.opened[0].commits, 1)
+
+    def test_overlapping_callers_get_dedicated_connections(self) -> None:
+        factory = self.factory()
+        outer = factory()
+        inner = factory()
+
+        self.assertEqual(len(self.opened), 2)
+        inner.close()
+        outer.close()
+
+        self.assertFalse(self.opened[1].closed)
+        self.assertTrue(self.opened[0].closed)
+        self.use(factory)
+        self.assertEqual(len(self.opened), 2)
+        self.assertEqual(self.opened[1].commits, 1)
+
+    def test_broken_connection_is_discarded_and_replaced(self) -> None:
+        factory = self.factory()
+
+        def lose_connection(connection) -> None:
+            self.opened[0].broken = True
+            raise RuntimeError("server closed the connection")
+
+        with self.assertRaises(RuntimeError):
+            self.use(factory, lose_connection)
+        self.assertTrue(self.opened[0].closed)
+
+        self.use(factory)
+        self.assertEqual(len(self.opened), 2)
+        self.assertEqual(self.opened[1].commits, 1)
+
+    def test_commit_failure_propagates_and_discards_the_connection(self) -> None:
+        factory = self.factory()
+
+        def break_commit(_connection) -> None:
+            self.opened[0].fail_commit = True
+
+        with self.assertRaisesRegex(RuntimeError, "during commit"):
+            self.use(factory, break_commit)
+
+        self.assertTrue(self.opened[0].closed)
+        self.use(factory)
+        self.assertEqual(len(self.opened), 2)
+
+    def test_connection_closed_while_idle_is_replaced(self) -> None:
+        factory = self.factory()
+        self.use(factory)
+        self.opened[0].closed = True
+
+        self.use(factory)
+
+        self.assertEqual(len(self.opened), 2)
+
+    def test_connection_idle_past_the_limit_is_replaced(self) -> None:
+        factory = self.factory(max_idle_seconds=30)
+        self.use(factory)
+
+        self.now += 30
+        self.use(factory)
+        self.assertEqual(len(self.opened), 1)
+
+        self.now += 30.5
+        self.use(factory)
+        self.assertEqual(len(self.opened), 2)
+        self.assertTrue(self.opened[0].closed)
+
+    def test_close_releases_the_kept_connection_and_stops_keeping(self) -> None:
+        factory = self.factory()
+        self.use(factory)
+
+        factory.close()
+        self.assertTrue(self.opened[0].closed)
+
+        self.use(factory)
+        self.assertEqual(len(self.opened), 2)
+        self.assertEqual(self.opened[1].commits, 1)
+        self.assertTrue(self.opened[1].closed)
+
+    def test_max_idle_seconds_must_be_positive(self) -> None:
+        with self.assertRaises(ValueError):
+            ReusableConnectionFactory(self.connect, max_idle_seconds=0)
+
+
 @unittest.skipUnless(
     os.environ.get("POSTGRES_TEST_DSN"),
     "set POSTGRES_TEST_DSN to run the live PostgreSQL adapter contract",
@@ -606,6 +811,35 @@ class PostgreSQLLiveContractTests(unittest.TestCase):
             lambda: PostgreSQLIncidentRepository(self.connection_factory),
             incident,
             evidence,
+        )
+
+    def test_reusable_factory_keeps_one_backend_across_repository_calls(self) -> None:
+        factory = ReusableConnectionFactory(self.connection_factory)
+        self.addCleanup(factory.close)
+
+        def backend_pid() -> int:
+            connection = factory()
+            try:
+                with connection:
+                    with connection.cursor() as cursor:
+                        cursor.execute("SELECT pg_backend_pid()")
+                        return cursor.fetchone()[0]
+            finally:
+                connection.close()
+
+        first_backend = backend_pid()
+        repository = PostgreSQLIncidentRepository(factory)
+        incident = contract_incident("postgresql-connection-reuse-01")
+        repository.create_or_get_by_deduplication_key(incident)
+        with self.assertRaises(KeyError):
+            repository.get("inc-connectionreusemissing")
+
+        self.assertEqual(backend_pid(), first_backend)
+        self.assertEqual(
+            PostgreSQLIncidentRepository(self.connection_factory).get(
+                incident["incident_id"]
+            )["incident_id"],
+            incident["incident_id"],
         )
 
     def test_downstream_checkpoint_is_atomic_durable_and_lease_fenced(self) -> None:

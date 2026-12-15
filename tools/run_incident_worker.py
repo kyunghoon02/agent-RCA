@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import atexit
 import json
 import os
 import signal
@@ -49,6 +50,7 @@ from incident_platform.postgresql import (
     PostgreSQLIncidentLocalizationWorkRepository,
     PostgreSQLIncidentRepository,
     PostgreSQLIncidentWorkRepository,
+    ReusableConnectionFactory,
     apply_migrations,
 )
 from incident_platform.projectors import (
@@ -940,8 +942,11 @@ class IncidentWorker:
 
 
 def build_worker(config: IncidentWorkerRuntimeConfig) -> IncidentWorker:
-    connection_factory = _postgres_connection_factory(config)
-    apply_migrations(connection_factory)
+    connect = _postgres_connection_factory(config)
+    apply_migrations(connect)
+    # The worker polls every few seconds; keep one connection across polls.
+    connection_factory = ReusableConnectionFactory(connect)
+    atexit.register(connection_factory.close)
     incident_repository = PostgreSQLIncidentRepository(connection_factory)
     work_repository = PostgreSQLIncidentWorkRepository(connection_factory)
     localization_work_repository = PostgreSQLIncidentLocalizationWorkRepository(
