@@ -79,7 +79,10 @@ class WorkloadAlertContractTests(unittest.TestCase):
     def test_event_alert_is_separate_from_unchanged_service_impact_rules(self):
         groups = load_groups()
         impact = [rule for rule in groups[0]["rules"] if "alert" in rule]
-        self.assertEqual(len(impact), 6)
+        self.assertEqual(
+            sorted(rule["alert"].rsplit("High", 1)[1] for rule in impact),
+            ["FailureRate"] * 6 + ["Latency"] * 6,
+        )
         self.assertTrue(all(rule["for"] == "2m" for rule in impact))
         self.assertTrue(all(rule["labels"]["service"] == "frontend" for rule in impact))
         event = groups[1]["rules"][1]

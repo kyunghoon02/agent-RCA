@@ -42,6 +42,7 @@ spec:
             rca_enabled: "true"
             agent_rca_enabled: "true"
             krca_profile: browse-home
+            sli: error-rate
           annotations:
             summary: Online Boutique home route failure rate is above 5 percent
             description: The remote home route has sustained failures with active traffic.
@@ -76,6 +77,7 @@ spec:
             rca_enabled: "true"
             agent_rca_enabled: "true"
             krca_profile: product-detail
+            sli: error-rate
           annotations:
             summary: Online Boutique product route failure rate is above 5 percent
             description: The remote product detail route has sustained failures with active traffic.
@@ -110,6 +112,7 @@ spec:
             rca_enabled: "true"
             agent_rca_enabled: "true"
             krca_profile: cart-read
+            sli: error-rate
           annotations:
             summary: Online Boutique cart read failure rate is above 5 percent
             description: The remote cart read route has sustained failures with active traffic.
@@ -144,6 +147,7 @@ spec:
             rca_enabled: "true"
             agent_rca_enabled: "true"
             krca_profile: cart-add
+            sli: error-rate
           annotations:
             summary: Online Boutique cart add failure rate is above 5 percent
             description: The remote cart add route has sustained failures with active traffic.
@@ -178,6 +182,7 @@ spec:
             rca_enabled: "true"
             agent_rca_enabled: "true"
             krca_profile: cart-empty
+            sli: error-rate
           annotations:
             summary: Online Boutique cart empty failure rate is above 5 percent
             description: The remote cart empty route has sustained failures with active traffic.
@@ -212,6 +217,339 @@ spec:
             rca_enabled: "true"
             agent_rca_enabled: "true"
             krca_profile: checkout-full
+            sli: error-rate
           annotations:
             summary: Online Boutique checkout failure rate is above 5 percent
             description: The remote checkout route has sustained failures with active traffic.
+        # Latency SLI. The baseline is read 10 minutes back so the slow
+        # requests being judged cannot raise the value they are compared to.
+        - alert: OnlineBoutiqueHomeHighLatency
+          expr: |
+            (
+              max by (cluster_id, namespace, service_name) (
+                agent_rca_api_latency_p95_milliseconds{
+                  cluster_id="FAULT_TARGET_CLUSTER_ID",
+                  namespace="online-boutique",
+                  service_name="frontend",
+                  span_name="GET /"
+                }
+              ) > 100
+            )
+            and on (cluster_id, namespace, service_name)
+            (
+              max by (cluster_id, namespace, service_name) (
+                agent_rca_api_latency_p95_milliseconds{
+                  cluster_id="FAULT_TARGET_CLUSTER_ID",
+                  namespace="online-boutique",
+                  service_name="frontend",
+                  span_name="GET /"
+                }
+              )
+              > 2 *
+              max by (cluster_id, namespace, service_name) (
+                agent_rca_api_latency_baseline_p95_milliseconds{
+                  cluster_id="FAULT_TARGET_CLUSTER_ID",
+                  namespace="online-boutique",
+                  service_name="frontend",
+                  span_name="GET /"
+                } offset 10m
+              )
+            )
+            and on (cluster_id, namespace, service_name)
+            (
+              sum by (cluster_id, namespace, service_name) (
+                agent_rca_api_request_rate{
+                  cluster_id="FAULT_TARGET_CLUSTER_ID",
+                  namespace="online-boutique",
+                  service_name="frontend",
+                  span_name="GET /"
+                }
+              ) > 0.1
+            )
+          for: 2m
+          labels:
+            namespace: online-boutique
+            service: frontend
+            severity: warning
+            rca_enabled: "true"
+            agent_rca_enabled: "true"
+            krca_profile: browse-home
+            sli: latency
+          annotations:
+            summary: Online Boutique home p95 latency is above twice its earlier baseline
+            description: The remote home route has sustained slow responses with active traffic.
+        - alert: OnlineBoutiqueProductDetailHighLatency
+          expr: |
+            (
+              max by (cluster_id, namespace, service_name) (
+                agent_rca_api_latency_p95_milliseconds{
+                  cluster_id="FAULT_TARGET_CLUSTER_ID",
+                  namespace="online-boutique",
+                  service_name="frontend",
+                  span_name="GET /product/{id}"
+                }
+              ) > 100
+            )
+            and on (cluster_id, namespace, service_name)
+            (
+              max by (cluster_id, namespace, service_name) (
+                agent_rca_api_latency_p95_milliseconds{
+                  cluster_id="FAULT_TARGET_CLUSTER_ID",
+                  namespace="online-boutique",
+                  service_name="frontend",
+                  span_name="GET /product/{id}"
+                }
+              )
+              > 2 *
+              max by (cluster_id, namespace, service_name) (
+                agent_rca_api_latency_baseline_p95_milliseconds{
+                  cluster_id="FAULT_TARGET_CLUSTER_ID",
+                  namespace="online-boutique",
+                  service_name="frontend",
+                  span_name="GET /product/{id}"
+                } offset 10m
+              )
+            )
+            and on (cluster_id, namespace, service_name)
+            (
+              sum by (cluster_id, namespace, service_name) (
+                agent_rca_api_request_rate{
+                  cluster_id="FAULT_TARGET_CLUSTER_ID",
+                  namespace="online-boutique",
+                  service_name="frontend",
+                  span_name="GET /product/{id}"
+                }
+              ) > 0.1
+            )
+          for: 2m
+          labels:
+            namespace: online-boutique
+            service: frontend
+            severity: warning
+            rca_enabled: "true"
+            agent_rca_enabled: "true"
+            krca_profile: product-detail
+            sli: latency
+          annotations:
+            summary: Online Boutique product detail p95 latency is above twice its earlier baseline
+            description: The remote product detail route has sustained slow responses with active traffic.
+        - alert: OnlineBoutiqueCartReadHighLatency
+          expr: |
+            (
+              max by (cluster_id, namespace, service_name) (
+                agent_rca_api_latency_p95_milliseconds{
+                  cluster_id="FAULT_TARGET_CLUSTER_ID",
+                  namespace="online-boutique",
+                  service_name="frontend",
+                  span_name="GET /cart"
+                }
+              ) > 100
+            )
+            and on (cluster_id, namespace, service_name)
+            (
+              max by (cluster_id, namespace, service_name) (
+                agent_rca_api_latency_p95_milliseconds{
+                  cluster_id="FAULT_TARGET_CLUSTER_ID",
+                  namespace="online-boutique",
+                  service_name="frontend",
+                  span_name="GET /cart"
+                }
+              )
+              > 2 *
+              max by (cluster_id, namespace, service_name) (
+                agent_rca_api_latency_baseline_p95_milliseconds{
+                  cluster_id="FAULT_TARGET_CLUSTER_ID",
+                  namespace="online-boutique",
+                  service_name="frontend",
+                  span_name="GET /cart"
+                } offset 10m
+              )
+            )
+            and on (cluster_id, namespace, service_name)
+            (
+              sum by (cluster_id, namespace, service_name) (
+                agent_rca_api_request_rate{
+                  cluster_id="FAULT_TARGET_CLUSTER_ID",
+                  namespace="online-boutique",
+                  service_name="frontend",
+                  span_name="GET /cart"
+                }
+              ) > 0.1
+            )
+          for: 2m
+          labels:
+            namespace: online-boutique
+            service: frontend
+            severity: warning
+            rca_enabled: "true"
+            agent_rca_enabled: "true"
+            krca_profile: cart-read
+            sli: latency
+          annotations:
+            summary: Online Boutique cart read p95 latency is above twice its earlier baseline
+            description: The remote cart read route has sustained slow responses with active traffic.
+        - alert: OnlineBoutiqueCartAddHighLatency
+          expr: |
+            (
+              max by (cluster_id, namespace, service_name) (
+                agent_rca_api_latency_p95_milliseconds{
+                  cluster_id="FAULT_TARGET_CLUSTER_ID",
+                  namespace="online-boutique",
+                  service_name="frontend",
+                  span_name="POST /cart"
+                }
+              ) > 100
+            )
+            and on (cluster_id, namespace, service_name)
+            (
+              max by (cluster_id, namespace, service_name) (
+                agent_rca_api_latency_p95_milliseconds{
+                  cluster_id="FAULT_TARGET_CLUSTER_ID",
+                  namespace="online-boutique",
+                  service_name="frontend",
+                  span_name="POST /cart"
+                }
+              )
+              > 2 *
+              max by (cluster_id, namespace, service_name) (
+                agent_rca_api_latency_baseline_p95_milliseconds{
+                  cluster_id="FAULT_TARGET_CLUSTER_ID",
+                  namespace="online-boutique",
+                  service_name="frontend",
+                  span_name="POST /cart"
+                } offset 10m
+              )
+            )
+            and on (cluster_id, namespace, service_name)
+            (
+              sum by (cluster_id, namespace, service_name) (
+                agent_rca_api_request_rate{
+                  cluster_id="FAULT_TARGET_CLUSTER_ID",
+                  namespace="online-boutique",
+                  service_name="frontend",
+                  span_name="POST /cart"
+                }
+              ) > 0.1
+            )
+          for: 2m
+          labels:
+            namespace: online-boutique
+            service: frontend
+            severity: warning
+            rca_enabled: "true"
+            agent_rca_enabled: "true"
+            krca_profile: cart-add
+            sli: latency
+          annotations:
+            summary: Online Boutique cart add p95 latency is above twice its earlier baseline
+            description: The remote cart add route has sustained slow responses with active traffic.
+        - alert: OnlineBoutiqueCartEmptyHighLatency
+          expr: |
+            (
+              max by (cluster_id, namespace, service_name) (
+                agent_rca_api_latency_p95_milliseconds{
+                  cluster_id="FAULT_TARGET_CLUSTER_ID",
+                  namespace="online-boutique",
+                  service_name="frontend",
+                  span_name="POST /cart/empty"
+                }
+              ) > 100
+            )
+            and on (cluster_id, namespace, service_name)
+            (
+              max by (cluster_id, namespace, service_name) (
+                agent_rca_api_latency_p95_milliseconds{
+                  cluster_id="FAULT_TARGET_CLUSTER_ID",
+                  namespace="online-boutique",
+                  service_name="frontend",
+                  span_name="POST /cart/empty"
+                }
+              )
+              > 2 *
+              max by (cluster_id, namespace, service_name) (
+                agent_rca_api_latency_baseline_p95_milliseconds{
+                  cluster_id="FAULT_TARGET_CLUSTER_ID",
+                  namespace="online-boutique",
+                  service_name="frontend",
+                  span_name="POST /cart/empty"
+                } offset 10m
+              )
+            )
+            and on (cluster_id, namespace, service_name)
+            (
+              sum by (cluster_id, namespace, service_name) (
+                agent_rca_api_request_rate{
+                  cluster_id="FAULT_TARGET_CLUSTER_ID",
+                  namespace="online-boutique",
+                  service_name="frontend",
+                  span_name="POST /cart/empty"
+                }
+              ) > 0.1
+            )
+          for: 2m
+          labels:
+            namespace: online-boutique
+            service: frontend
+            severity: warning
+            rca_enabled: "true"
+            agent_rca_enabled: "true"
+            krca_profile: cart-empty
+            sli: latency
+          annotations:
+            summary: Online Boutique cart empty p95 latency is above twice its earlier baseline
+            description: The remote cart empty route has sustained slow responses with active traffic.
+        - alert: OnlineBoutiqueCheckoutHighLatency
+          expr: |
+            (
+              max by (cluster_id, namespace, service_name) (
+                agent_rca_api_latency_p95_milliseconds{
+                  cluster_id="FAULT_TARGET_CLUSTER_ID",
+                  namespace="online-boutique",
+                  service_name="frontend",
+                  span_name="POST /cart/checkout"
+                }
+              ) > 100
+            )
+            and on (cluster_id, namespace, service_name)
+            (
+              max by (cluster_id, namespace, service_name) (
+                agent_rca_api_latency_p95_milliseconds{
+                  cluster_id="FAULT_TARGET_CLUSTER_ID",
+                  namespace="online-boutique",
+                  service_name="frontend",
+                  span_name="POST /cart/checkout"
+                }
+              )
+              > 2 *
+              max by (cluster_id, namespace, service_name) (
+                agent_rca_api_latency_baseline_p95_milliseconds{
+                  cluster_id="FAULT_TARGET_CLUSTER_ID",
+                  namespace="online-boutique",
+                  service_name="frontend",
+                  span_name="POST /cart/checkout"
+                } offset 10m
+              )
+            )
+            and on (cluster_id, namespace, service_name)
+            (
+              sum by (cluster_id, namespace, service_name) (
+                agent_rca_api_request_rate{
+                  cluster_id="FAULT_TARGET_CLUSTER_ID",
+                  namespace="online-boutique",
+                  service_name="frontend",
+                  span_name="POST /cart/checkout"
+                }
+              ) > 0.1
+            )
+          for: 2m
+          labels:
+            namespace: online-boutique
+            service: frontend
+            severity: warning
+            rca_enabled: "true"
+            agent_rca_enabled: "true"
+            krca_profile: checkout-full
+            sli: latency
+          annotations:
+            summary: Online Boutique checkout p95 latency is above twice its earlier baseline
+            description: The remote checkout route has sustained slow responses with active traffic.
