@@ -44,6 +44,12 @@ from .deterministic import (
 )
 from .errors import ContractViolation, EvidenceGateViolation, InvalidTransition
 from .evidence import format_time
+from .fault_localization import (
+    REPORT_SCHEMA_VERSION as LOCALIZED_REPORT_SCHEMA_VERSION,
+    incident_symptom,
+    model_view as localization_model_view,
+    propagation_localization,
+)
 from .knowledge import BoundedKnowledgeRetriever, KnowledgeRetrievalRun
 from .proof_binding import bound_root_proof
 from .reporting import render_markdown
@@ -708,6 +714,10 @@ class AgentInvocation:
     tool_runtime: AgentToolRuntime
     policy: AgentRCAPolicy
     investigation_view: AgentInvestigationView
+    symptom: Mapping[str, str] = field(
+        default_factory=lambda: {"sli": "unspecified"}
+    )
+    fault_localization: Optional[Mapping[str, Any]] = None
 
 
 @dataclass(frozen=True)
@@ -822,6 +832,18 @@ use PARTIAL with the caller Service as entity: Hubble retention is unknown,
 RPC error intervals are aggregate observations, and a unique enforcing policy
 object or individual frontend HTTP request has not been identified. Never
 claim that every frontend error was caused by the observed policy denial.
+The symptom input names the service-level indicator the alert declared as
+breached. The fault_localization input, when not null, is a deterministic API
+propagation ranking computed from frozen Evidence: it ranks where the symptom
+most likely originates and proves no cause. When root_cause is null, still
+explain the symptom as far as inspected Evidence allows: rank hypotheses for
+why the leading localized candidate, or the source entity when there is none,
+shows that symptom. Use cause_id null for an explanation outside the registered
+taxonomy, cite only inspected Evidence, and state in missing_evidence the
+observation that would confirm or reject each hypothesis. The status rules
+above are unchanged, so an explanation without inspected positive Evidence is
+unresolved, and a localization candidate is never by itself supporting Evidence
+for a cause.
 """.strip()
 
 
@@ -847,6 +869,17 @@ def _agent_input(invocation: AgentInvocation) -> str:
             dict(invocation.investigation_view.package)
         ),
         "operational_reference_catalog": reference_catalog,
+        "symptom": dict(invocation.symptom),
+        "fault_localization": localization_model_view(
+            invocation.fault_localization,
+            claimable_entity_ids=frozenset(allowed_claim_entity_ids),
+            candidate_ref_by_evidence_id={
+                evidence_id: candidate_ref
+                for candidate_ref, evidence_id in (
+                    invocation.tool_runtime.evidence_id_by_candidate_ref.items()
+                )
+            },
+        ),
         "hard_rules": {
             "inspect_before_citation": True,
             "evidence_tool_uses_candidate_refs": True,
@@ -1249,6 +1282,10 @@ class AgentRCAService:
                 evidence,
                 candidate_ids,
             )
+            symptom = incident_symptom(incident)
+            fault_localization = propagation_localization(
+                incident, context, evidence
+            )
             knowledge = self._retrieve(context, candidate_evidence, now)
             tool_runtime = AgentToolRuntime(
                 context_evidence_ids=frozenset(candidate_ids),
@@ -1270,6 +1307,8 @@ class AgentRCAService:
                 tool_runtime=tool_runtime,
                 policy=self._policy,
                 investigation_view=investigation_view,
+                symptom=symptom,
+                fault_localization=fault_localization,
             )
             model_run = self._model_runner.run(invocation)
             elapsed_ms = max(0, int((self._monotonic() - start) * 1000))
@@ -1297,7 +1336,14 @@ class AgentRCAService:
                 reason_code="REPORT_ACCEPTED",
                 investigation_view=investigation_view,
             )
-            report = self._build_report(model_run.draft, context, audit, completed_at)
+            report = self._build_report(
+                model_run.draft,
+                context,
+                audit,
+                completed_at,
+                symptom=symptom,
+                fault_localization=fault_localization,
+            )
             markdown = render_markdown(report)
             self._repository.store_agent_run(audit)
             self._repository.store_report(report, markdown)
@@ -1499,6 +1545,9 @@ class AgentRCAService:
         context: Mapping[str, Any],
         audit: Mapping[str, Any],
         completed_at: datetime,
+        *,
+        symptom: Optional[Mapping[str, str]] = None,
+        fault_localization: Optional[Mapping[str, Any]] = None,
     ) -> Dict[str, Any]:
         entities = {
             entity["entity_id"]: copy.deepcopy(dict(entity))
@@ -1581,6 +1630,15 @@ class AgentRCAService:
             "read_only": True,
             "limitations": limitations,
         }
+        declared_symptom = symptom is not None and symptom["sli"] != "unspecified"
+        if declared_symptom or fault_localization is not None:
+            # Earlier Reports keep their version; only one that carries the
+            # symptom or the localization uses the contract that defines them.
+            report["schema_version"] = LOCALIZED_REPORT_SCHEMA_VERSION
+            report["symptom"] = dict(symptom or {"sli": "unspecified"})
+            report["fault_localization"] = copy.deepcopy(
+                dict(fault_localization) if fault_localization is not None else None
+            )
         validate_contract("rca-report.schema.json", report)
         return report
 

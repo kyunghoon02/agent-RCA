@@ -59,6 +59,18 @@ ABSTAIN은 원인을 임의로 선택하지 않은 채 전체 가설의 부족 �
 `cause_id`가 없는 legacy Report 등 정확한 일치가 없으면 선택된 원인의 요구사항은
 0이 아니라 unavailable이다. 이 표시는 저장된 Report outcome과 Frozen Context를 바꾸지 않는다.
 
+RCA Report v1.3의 `symptom`과 `fault_localization`은 Report 탭의 `어디를 볼 것인가` 영역에
+root cause와 분리해 표시한다. 이 영역의 문구는 한글이고 Viewer의 나머지 화면은 영어다.
+순위 후보는 조사 위치이며 원인이 아니라는 문구를 함께 보여 주고, 후보가 없거나 순위
+자체가 없는 경우를 서로 다른 문장으로 구분한다. v1.2 이하 Report에는 이 영역을 만들지
+않는다. 후보가 인용한 Evidence는 `REPORT_GENERATED` timeline event의 인용 Evidence에
+포함된다.
+
+Report 묶음은 저장된 영어 `markdown`과 함께 `markdown_ko`를 반환한다. `markdown_ko`는
+저장하지 않고 조회할 때 저장된 Report JSON에서 다시 렌더링하므로 DB 변경이 없고 과거
+Report에도 적용된다. 제목·항목명·고정 문장만 한글이며, ID와 enum 값, 그리고 Agent나
+결정적 규칙이 분석 중 작성한 문장은 Report에 저장된 원문 그대로다.
+
 `EVIDENCE_OBSERVED` event의 `occurred_at`은 Evidence `observed_at`이며 signal이 나타내는
 시각이다. 수집 실행 시각이 아니므로 Incident 생성보다 앞설 수 있다. 같은 event의
 `details.collected_at`은 저장된 `provenance.collected_at`을 그대로 노출하며 Provider

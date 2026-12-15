@@ -110,6 +110,116 @@ describe("ABSTAIN report", () => {
   });
 });
 
+describe("Symptom and fault localization", () => {
+  async function loadLocalized(
+    localization: NonNullable<
+      Awaited<ReturnType<typeof load>>["detail"]["reports"][number]["report"]["fault_localization"]
+    > | null,
+  ) {
+    const { detail, work } = await load("inc-frontend-0003");
+    const [bundle] = detail.reports;
+    return {
+      work,
+      detail: {
+        ...detail,
+        reports: [
+          {
+            ...bundle,
+            report: {
+              ...bundle.report,
+              schema_version: "1.3.0" as const,
+              symptom: { sli: "latency" as const },
+              fault_localization: localization,
+            },
+          },
+        ],
+      },
+    };
+  }
+
+  const ranked = {
+    method: "krca-api-propagation" as const,
+    alerting_api: { service: "frontend", operation: "POST /cart/checkout" },
+    status: "TOP_N_READY" as const,
+    candidates: [
+      {
+        rank: 1,
+        entity: null,
+        api: { service: "checkoutservice", operation: "PlaceOrder" },
+        score: 0.93,
+        failure_rate_score: 0,
+        latency_score: 0.93,
+        path: ["frontend::POST /cart/checkout", "checkoutservice::PlaceOrder"],
+        evidence_ids: ["ev-frontend-5xx-01"],
+      },
+    ],
+  };
+
+  it("shows the ranked service next to an abstention without calling it a cause", async () => {
+    const { detail, work } = await loadLocalized(ranked);
+    renderReport(detail, work);
+
+    expect(screen.getByText("The Agent abstained")).toBeInTheDocument();
+    expect(
+      screen.getByText("No root cause was stated for this Incident."),
+    ).toBeInTheDocument();
+    expect(screen.getByText("지연 시간")).toBeInTheDocument();
+    expect(screen.getByText("checkoutservice")).toBeInTheDocument();
+    expect(screen.getByText(/점수 0\.93 · 오류율 0\.00 · 지연 0\.93/)).toBeInTheDocument();
+    expect(
+      screen.getByText("frontend::POST /cart/checkout → checkoutservice::PlaceOrder"),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(/순위에 오른 서비스는 조사할 위치이며 증명된 원인이 아닙니다/),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText("Frozen Context에 이 서비스의 Entity가 없습니다."),
+    ).toBeInTheDocument();
+  });
+
+  it("opens the Evidence a candidate was ranked from", async () => {
+    const { detail, work } = await loadLocalized(ranked);
+    const focused: string[] = [];
+    render(
+      <ReportTab
+        incident={detail.incident}
+        reports={detail.reports}
+        agentRuns={detail.agent_runs}
+        work={work}
+        onFocusEvidence={(id) => focused.push(id)}
+      />,
+    );
+
+    const section = screen.getByText("어디를 볼 것인가").closest("section");
+    section?.querySelector("button")?.click();
+
+    expect(focused).toEqual(["ev-frontend-5xx-01"]);
+  });
+
+  it("says so when no downstream service stood out or no ranking exists", async () => {
+    const calm = await loadLocalized({
+      ...ranked,
+      status: "NO_SUSPICIOUS_DOWNSTREAM",
+      candidates: [],
+    });
+    const { unmount } = renderReport(calm.detail, calm.work);
+    expect(
+      screen.getByText(/알림이 발생한 서비스보다 아래를 가리키지 않습니다/),
+    ).toBeInTheDocument();
+    unmount();
+
+    const none = await loadLocalized(null);
+    renderReport(none.detail, none.work);
+    expect(screen.getByText(/순위를 낼 수 없습니다/)).toBeInTheDocument();
+  });
+
+  it("adds nothing to a Report written before the localized contract", async () => {
+    const { detail, work } = await load("inc-frontend-0003");
+    renderReport(detail, work);
+    expect(screen.queryByText("어디를 볼 것인가")).toBeNull();
+  });
+});
+
 describe("Report unavailable states", () => {
   it("explains a FAILED Incident that never reached analysis", async () => {
     const { detail, work } = await load("inc-payment-0005");

@@ -13,6 +13,7 @@ from typing import Any, Dict, List, Mapping, Optional, Protocol, Sequence, Tuple
 from .contracts import validate_contract
 from .errors import ContractViolation
 from .evidence import parse_time
+from .reporting import render_markdown
 from .repository import AuditEvent, report_evidence_ids
 
 
@@ -197,7 +198,13 @@ class IncidentViewerQueryService:
             "evidence": evidence,
             "contexts": contexts,
             "reports": [
-                {"report": report, "markdown": markdown}
+                {
+                    "report": report,
+                    "markdown": markdown,
+                    # Rendered on read from the stored Report, so Reports
+                    # written before this field existed have it as well.
+                    "markdown_ko": render_markdown(report, language="ko"),
+                }
                 for report, markdown in reports
             ],
             "agent_runs": agent_runs,

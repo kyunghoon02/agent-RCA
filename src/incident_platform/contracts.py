@@ -42,6 +42,12 @@ def validate_contract(schema_name: str, instance: Any) -> None:
         "agent-rca-draft.schema.json", "rca-report.schema.json"
     }:
         schema_name = schema_name.replace(".schema.json", "-v1.2.schema.json")
+    if (
+        isinstance(instance, dict)
+        and instance.get("schema_version") == "1.3.0"
+        and schema_name == "rca-report.schema.json"
+    ):
+        schema_name = "rca-report-v1.3.schema.json"
     schemas, registry = _schema_assets()
     try:
         schema = schemas[schema_name]
