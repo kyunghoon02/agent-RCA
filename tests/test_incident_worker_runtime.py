@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import copy
 import unittest
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
@@ -278,6 +279,17 @@ class IncidentWorkerRuntimeTests(unittest.TestCase):
         self.assertEqual(
             runtime.neo4j_password, "neo4j-password-with-newline\n"
         )
+
+    def test_idle_poll_interval_defaults_above_the_poll_interval(self) -> None:
+        self.assertEqual(config().idle_poll_interval_seconds, 30)
+        self.assertEqual(
+            replace(config(), idle_poll_interval_seconds=2).idle_poll_interval_seconds,
+            2,
+        )
+        for invalid in (1, 301):
+            with self.subTest(idle_poll_interval_seconds=invalid):
+                with self.assertRaisesRegex(ValueError, "idle poll interval"):
+                    replace(config(), idle_poll_interval_seconds=invalid)
 
     def test_prometheus_queries_are_fixed_and_service_scoped(self) -> None:
         specs = _prometheus_query_specs()

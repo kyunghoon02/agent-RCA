@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import copy
 import json
+import re
 import threading
 import time
 import uuid
@@ -66,6 +67,10 @@ from .stategraph_observations import (
 
 
 ConnectionFactory = Callable[[], Any]
+COLLECTION_WORK_CHANNEL = "incident_collection_work_ready"
+LOCALIZATION_WORK_CHANNEL = "incident_localization_work_ready"
+ANALYSIS_WORK_CHANNEL = "incident_analysis_work_ready"
+_CHANNEL_NAME = re.compile(r"[a-z_][a-z0-9_]{0,62}")
 DEFAULT_MIGRATIONS_DIR = Path(__file__).resolve().parents[2] / "db" / "migrations"
 
 
@@ -212,6 +217,110 @@ class ReusableConnectionFactory:
             self._closed = True
         if connection is not None:
             _close_quietly(connection)
+
+
+class WorkNotificationListener:
+    """Wait for enqueued work on a dedicated ``LISTEN`` connection.
+
+    A notification only shortens the wait. Work whose lease expired announces
+    nothing, and a notification sent while this listener is disconnected is
+    lost, so the caller must poll after every wait whatever the wait returned.
+    """
+
+    def __init__(
+        self,
+        connect: ConnectionFactory,
+        channels: Sequence[str],
+        *,
+        on_state_change: Optional[Callable[[Optional[str]], None]] = None,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        if not channels:
+            raise ValueError("at least one notification channel is required")
+        for channel in channels:
+            # LISTEN takes an identifier, not a parameter, so it is validated.
+            if not _CHANNEL_NAME.fullmatch(channel):
+                raise ValueError(f"invalid notification channel: {channel!r}")
+        self._connect = connect
+        self._channels = tuple(channels)
+        self._on_state_change = on_state_change
+        self._clock = clock
+        self._connection: Any = None
+        self._reported_state: Any = self
+
+    def wait(
+        self,
+        stop: Any,
+        *,
+        idle_seconds: float,
+        retry_seconds: float,
+        slice_seconds: float = 1.0,
+    ) -> bool:
+        """Return when work is announced, ``idle_seconds`` pass or ``stop`` is set.
+
+        The result is true when the caller has a reason to poll at once: work
+        was announced, or the subscription was only just made and may have
+        missed an announcement. While the listener cannot be used, the wait
+        lasts ``retry_seconds`` so the caller polls at its unassisted pace.
+        """
+
+        try:
+            if self._connection is None:
+                self._subscribe()
+                return True
+            deadline = self._clock() + idle_seconds
+            while not stop.is_set():
+                remaining = deadline - self._clock()
+                if remaining <= 0:
+                    # An idle session can die unnoticed; prove it is still there.
+                    self._connection.execute("SELECT 1")
+                    return False
+                if self._receive(min(remaining, slice_seconds)):
+                    return True
+            return False
+        except Exception as error:
+            # The driver's error types are not importable here, and any failure
+            # has the same remedy: drop the session and poll without it.
+            self.close()
+            self._report(type(error).__name__.upper())
+            stop.wait(retry_seconds)
+            return False
+
+    def close(self) -> None:
+        connection, self._connection = self._connection, None
+        if connection is not None:
+            _close_quietly(connection)
+
+    def _subscribe(self) -> None:
+        connection = self._connect()
+        try:
+            # Notifications reach a session only between transactions.
+            connection.autocommit = True
+            for channel in self._channels:
+                connection.execute(f"LISTEN {channel}")
+        except Exception:
+            _close_quietly(connection)
+            raise
+        self._connection = connection
+        self._report(None)
+
+    def _receive(self, timeout_seconds: float) -> bool:
+        received = False
+        for _ in self._connection.notifies(timeout=timeout_seconds, stop_after=1):
+            received = True
+        if received:
+            # Whatever else is already queued announces work that the coming
+            # poll will see anyway; leaving it would cause one empty poll each.
+            for _ in self._connection.notifies(timeout=0):
+                pass
+        return received
+
+    def _report(self, unavailable_reason: Optional[str]) -> None:
+        if unavailable_reason == self._reported_state:
+            return
+        self._reported_state = unavailable_reason
+        if self._on_state_change is not None:
+            self._on_state_change(unavailable_reason)
 
 
 def apply_migrations(

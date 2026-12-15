@@ -202,6 +202,16 @@ class AgentWorkerRuntimeTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "configured together"):
             config(target_incident_id="inc-does-not-exist")
 
+    def test_idle_poll_interval_defaults_above_the_poll_interval(self) -> None:
+        self.assertEqual(config().idle_poll_interval_seconds, 30)
+        self.assertEqual(
+            config(idle_poll_interval_seconds=2).idle_poll_interval_seconds, 2
+        )
+        for invalid in (1, 301):
+            with self.subTest(idle_poll_interval_seconds=invalid):
+                with self.assertRaisesRegex(ValueError, "idle poll interval"):
+                    config(idle_poll_interval_seconds=invalid)
+
     def test_continuous_runtime_requires_an_activation_time(self) -> None:
         with self.assertRaisesRegex(ValueError, "ACTIVATED_AT"):
             config(activated_at=None)

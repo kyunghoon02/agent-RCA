@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import time
 import unittest
 import uuid
 from dataclasses import replace
@@ -18,6 +19,9 @@ from incident_platform.evidence import (
 from incident_platform.errors import ContractViolation, InvalidTransition
 from incident_platform.incidents import AlertmanagerNormalizer
 from incident_platform.postgresql import (
+    ANALYSIS_WORK_CHANNEL,
+    COLLECTION_WORK_CHANNEL,
+    LOCALIZATION_WORK_CHANNEL,
     PostgreSQLIncidentAnalysisWorkRepository,
     PostgreSQLIncidentLocalizationWorkRepository,
     PostgreSQLIncidentRepository,
@@ -25,6 +29,7 @@ from incident_platform.postgresql import (
     PostgreSQLIncidentWorkQueueTelemetryRepository,
     PostgreSQLStateGraphObservationRepository,
     ReusableConnectionFactory,
+    WorkNotificationListener,
     apply_migrations,
 )
 from incident_platform.stategraph import (
@@ -748,6 +753,200 @@ class ReusableConnectionFactoryTests(unittest.TestCase):
             ReusableConnectionFactory(self.connect, max_idle_seconds=0)
 
 
+class WorkNotificationListenerTests(unittest.TestCase):
+    class FakeStop:
+        def __init__(self) -> None:
+            self.stopped = False
+            self.waits: list = []
+
+        def is_set(self) -> bool:
+            return self.stopped
+
+        def wait(self, seconds: float) -> None:
+            self.waits.append(seconds)
+
+    class FakeConnection:
+        def __init__(self, owner) -> None:
+            self.owner = owner
+            self.autocommit = False
+            self.statements: list = []
+            self.queued: list = []
+            self.waits: list = []
+            self.closed = False
+            self.lost = False
+
+        def execute(self, statement: str) -> None:
+            if self.lost:
+                raise RuntimeError("session lost")
+            self.statements.append(statement)
+
+        def notifies(self, *, timeout, stop_after=None):
+            if self.lost:
+                raise RuntimeError("session lost")
+            if stop_after is None:
+                while self.queued:
+                    yield self.queued.pop(0)
+                return
+            self.waits.append(timeout)
+            if self.queued:
+                yield self.queued.pop(0)
+                return
+            self.owner.now += timeout
+            if self.owner.stop_after_waits == len(self.waits):
+                self.owner.stop.stopped = True
+
+        def close(self) -> None:
+            self.closed = True
+
+    def setUp(self) -> None:
+        self.opened: list = []
+        self.states: list = []
+        self.now = 100.0
+        self.connect_fails = False
+        self.stop = self.FakeStop()
+        self.stop_after_waits = None
+
+    def connect(self):
+        if self.connect_fails:
+            raise RuntimeError("database unavailable")
+        connection = self.FakeConnection(self)
+        self.opened.append(connection)
+        return connection
+
+    def listener(self, channels=("work_a", "work_b")) -> WorkNotificationListener:
+        return WorkNotificationListener(
+            self.connect,
+            channels,
+            on_state_change=self.states.append,
+            clock=lambda: self.now,
+        )
+
+    def wait(self, listener: WorkNotificationListener) -> bool:
+        return listener.wait(self.stop, idle_seconds=5, retry_seconds=2)
+
+    def test_channel_names_must_be_plain_identifiers(self) -> None:
+        for channels in ((), ("bad-name",), ("work; DROP TABLE incidents",), ("Work",)):
+            with self.subTest(channels=channels):
+                with self.assertRaises(ValueError):
+                    self.listener(channels)
+
+    def test_first_wait_subscribes_and_asks_for_an_immediate_poll(self) -> None:
+        listener = self.listener()
+
+        self.assertTrue(self.wait(listener))
+
+        connection = self.opened[0]
+        self.assertTrue(connection.autocommit)
+        self.assertEqual(connection.statements, ["LISTEN work_a", "LISTEN work_b"])
+        self.assertEqual(connection.waits, [])
+        self.assertEqual(self.states, [None])
+
+    def test_announced_work_ends_the_wait_and_clears_the_backlog(self) -> None:
+        listener = self.listener()
+        self.wait(listener)
+        connection = self.opened[0]
+        connection.queued = ["first", "second", "third"]
+
+        self.assertTrue(self.wait(listener))
+
+        self.assertEqual(connection.queued, [])
+        self.assertEqual(self.now, 100.0)
+
+    def test_quiet_wait_lasts_the_idle_interval_and_checks_the_session(self) -> None:
+        listener = self.listener()
+        self.wait(listener)
+        connection = self.opened[0]
+
+        self.assertFalse(self.wait(listener))
+
+        self.assertEqual(connection.waits, [1.0, 1.0, 1.0, 1.0, 1.0])
+        self.assertEqual(self.now, 105.0)
+        self.assertEqual(connection.statements[-1], "SELECT 1")
+        self.assertEqual(self.stop.waits, [])
+
+    def test_stop_request_ends_the_wait_within_one_slice(self) -> None:
+        listener = self.listener()
+        self.wait(listener)
+        self.stop_after_waits = 2
+
+        self.assertFalse(self.wait(listener))
+
+        self.assertEqual(self.opened[0].waits, [1.0, 1.0])
+        self.assertNotIn("SELECT 1", self.opened[0].statements)
+
+    def test_unavailable_database_falls_back_to_the_poll_interval(self) -> None:
+        listener = self.listener()
+        self.connect_fails = True
+
+        self.assertFalse(self.wait(listener))
+        self.assertFalse(self.wait(listener))
+
+        self.assertEqual(self.stop.waits, [2, 2])
+        self.assertEqual(self.states, ["RUNTIMEERROR"])
+
+        self.connect_fails = False
+        self.assertTrue(self.wait(listener))
+        self.assertEqual(self.states, ["RUNTIMEERROR", None])
+
+    def test_lost_session_is_closed_and_replaced(self) -> None:
+        listener = self.listener()
+        self.wait(listener)
+        self.opened[0].lost = True
+
+        self.assertFalse(self.wait(listener))
+
+        self.assertTrue(self.opened[0].closed)
+        self.assertEqual(self.stop.waits, [2])
+        self.assertEqual(self.states, [None, "RUNTIMEERROR"])
+
+        self.assertTrue(self.wait(listener))
+        self.assertEqual(len(self.opened), 2)
+        self.assertEqual(self.states, [None, "RUNTIMEERROR", None])
+
+    def test_session_lost_while_idle_is_found_by_the_check(self) -> None:
+        listener = self.listener()
+        self.wait(listener)
+        connection = self.opened[0]
+        original = connection.execute
+
+        def execute(statement: str) -> None:
+            if statement == "SELECT 1":
+                raise RuntimeError("session lost")
+            original(statement)
+
+        connection.execute = execute
+
+        self.assertFalse(self.wait(listener))
+
+        self.assertTrue(connection.closed)
+        self.assertEqual(self.states, [None, "RUNTIMEERROR"])
+
+    def test_failed_subscription_does_not_leak_the_connection(self) -> None:
+        listener = self.listener()
+        created: list = []
+
+        def connect():
+            connection = self.FakeConnection(self)
+            connection.lost = True
+            created.append(connection)
+            return connection
+
+        listener._connect = connect
+
+        self.assertFalse(self.wait(listener))
+
+        self.assertTrue(created[0].closed)
+
+    def test_close_releases_the_session(self) -> None:
+        listener = self.listener()
+        self.wait(listener)
+
+        listener.close()
+        listener.close()
+
+        self.assertTrue(self.opened[0].closed)
+
+
 @unittest.skipUnless(
     os.environ.get("POSTGRES_TEST_DSN"),
     "set POSTGRES_TEST_DSN to run the live PostgreSQL adapter contract",
@@ -781,6 +980,7 @@ class PostgreSQLLiveContractTests(unittest.TestCase):
             "004_incident_work_items.sql",
             "005_incident_localization_work_items.sql",
             "006_incident_analysis_work_items.sql",
+            "007_work_ready_notifications.sql",
         ]:
             raise AssertionError(f"unexpected applied migrations: {applied}")
         if apply_migrations(cls.connection_factory) != []:
@@ -841,6 +1041,94 @@ class PostgreSQLLiveContractTests(unittest.TestCase):
             )["incident_id"],
             incident["incident_id"],
         )
+
+    def test_each_enqueue_announces_its_stage_after_commit(self) -> None:
+        subscriber = self._psycopg.connect(self._dsn, autocommit=True)
+        self.addCleanup(subscriber.close)
+        channels = (
+            COLLECTION_WORK_CHANNEL,
+            LOCALIZATION_WORK_CHANNEL,
+            ANALYSIS_WORK_CHANNEL,
+        )
+        for channel in channels:
+            subscriber.execute(f"LISTEN {channel}")
+
+        repository, work, claim, _ = self._reported_localization_fixture()
+        # The live tests share one schema; leave no claim for another to reap.
+        work.complete(
+            claim, now=FIXED_TIME + timedelta(seconds=6), outcome="SUCCEEDED"
+        )
+
+        announced = [
+            (notification.channel, notification.payload)
+            for notification in subscriber.notifies(timeout=2, stop_after=3)
+        ]
+        self.assertEqual(
+            sorted(announced),
+            sorted((channel, claim.incident_id) for channel in channels),
+        )
+
+        # Claiming and completing change rows that already exist; only an
+        # enqueue announces work.
+        self.assertEqual(list(subscriber.notifies(timeout=0.3)), [])
+
+        # A rolled-back enqueue is never announced.
+        writer = self.connection_factory()
+        self.addCleanup(writer.close)
+        writer.execute(
+            "SELECT pg_notify(%s, %s)", (COLLECTION_WORK_CHANNEL, "inc-rolledback")
+        )
+        writer.rollback()
+        self.assertEqual(list(subscriber.notifies(timeout=0.3)), [])
+        self.assertEqual(repository.get(claim.incident_id)["status"], "REPORTED")
+
+    def test_listener_wakes_for_new_work_and_stays_quiet_otherwise(self) -> None:
+        import threading
+
+        states: list = []
+        session_name = f"work-listener-{uuid.uuid4().hex}"
+        listener = WorkNotificationListener(
+            lambda: self._psycopg.connect(self._dsn, application_name=session_name),
+            (COLLECTION_WORK_CHANNEL,),
+            on_state_change=states.append,
+        )
+        self.addCleanup(listener.close)
+        stop = threading.Event()
+
+        def wait(idle_seconds: float) -> bool:
+            return listener.wait(
+                stop, idle_seconds=idle_seconds, retry_seconds=0.1, slice_seconds=0.1
+            )
+
+        self.assertTrue(wait(5))
+        self.assertEqual(states, [None])
+        self.assertFalse(wait(0.3))
+
+        repository = PostgreSQLIncidentRepository(self.connection_factory)
+        for index in range(3):
+            repository.create_or_get_by_deduplication_key(
+                contract_incident(f"work-listener-{uuid.uuid4().hex}-{index}")
+            )
+
+        started = time.monotonic()
+        self.assertTrue(wait(5))
+        self.assertLess(time.monotonic() - started, 1.0)
+        # The three announcements cost one poll, not three.
+        self.assertFalse(wait(0.3))
+
+        # A session ended by the server is replaced on the next wait.
+        with self._admin.cursor() as cursor:
+            cursor.execute(
+                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
+                "WHERE application_name = %s",
+                (session_name,),
+            )
+            self.assertEqual(cursor.rowcount, 1)
+        self.assertFalse(wait(0.3))
+        self.assertEqual(len(states), 2)
+        self.assertIsNotNone(states[1])
+        self.assertTrue(wait(5))
+        self.assertEqual(states[2:], [None])
 
     def test_downstream_checkpoint_is_atomic_durable_and_lease_fenced(self) -> None:
         from tests.test_downstream_collection import (

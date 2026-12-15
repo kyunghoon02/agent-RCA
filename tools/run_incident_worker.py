@@ -47,10 +47,13 @@ from incident_platform.neo4j_stategraph import (
     create_neo4j_driver,
 )
 from incident_platform.postgresql import (
+    COLLECTION_WORK_CHANNEL,
+    LOCALIZATION_WORK_CHANNEL,
     PostgreSQLIncidentLocalizationWorkRepository,
     PostgreSQLIncidentRepository,
     PostgreSQLIncidentWorkRepository,
     ReusableConnectionFactory,
+    WorkNotificationListener,
     apply_migrations,
 )
 from incident_platform.projectors import (
@@ -138,6 +141,7 @@ class IncidentWorkerRuntimeConfig:
     postgres_username: str
     postgres_password: str
     network_paths_config_path: str = ""
+    idle_poll_interval_seconds: float = 30.0
 
     def __post_init__(self) -> None:
         validate_claim_request(
@@ -148,6 +152,11 @@ class IncidentWorkerRuntimeConfig:
         )
         if not 0.5 <= self.poll_interval_seconds <= 60:
             raise ValueError("worker poll interval must be between 0.5 and 60 seconds")
+        if not self.poll_interval_seconds <= self.idle_poll_interval_seconds <= 300:
+            raise ValueError(
+                "worker idle poll interval must be between the poll interval "
+                "and 300 seconds"
+            )
         if not 30 <= self.lease_seconds <= 1800:
             raise ValueError("worker lease must be between 30 and 1800 seconds")
         if not 1 <= self.max_attempts <= 10:
@@ -175,6 +184,9 @@ class IncidentWorkerRuntimeConfig:
             target_namespace=_required_environment("INCIDENT_WORKER_TARGET_NAMESPACE"),
             poll_interval_seconds=float(
                 os.environ.get("INCIDENT_WORKER_POLL_INTERVAL_SECONDS", "2")
+            ),
+            idle_poll_interval_seconds=float(
+                os.environ.get("INCIDENT_WORKER_IDLE_POLL_INTERVAL_SECONDS", "30")
             ),
             lease_seconds=int(os.environ.get("INCIDENT_WORKER_LEASE_SECONDS", "120")),
             max_attempts=int(os.environ.get("INCIDENT_WORKER_MAX_ATTEMPTS", "3")),
@@ -1010,6 +1022,28 @@ def build_worker(config: IncidentWorkerRuntimeConfig) -> IncidentWorker:
     )
 
 
+def build_work_listener(
+    config: IncidentWorkerRuntimeConfig,
+) -> WorkNotificationListener:
+    # LISTEN is session state, so the listener owns a connection of its own.
+    return WorkNotificationListener(
+        _postgres_connection_factory(config),
+        (COLLECTION_WORK_CHANNEL, LOCALIZATION_WORK_CHANNEL),
+        on_state_change=_report_listener_state,
+    )
+
+
+def _report_listener_state(unavailable_reason: Optional[str]) -> None:
+    if unavailable_reason is None:
+        record = {"status": "WORK_LISTENER_READY"}
+    else:
+        record = {
+            "status": "WORK_LISTENER_UNAVAILABLE",
+            "error_code": unavailable_reason,
+        }
+    print(json.dumps(record, sort_keys=True), flush=True)
+
+
 def main() -> int:
     stop = threading.Event()
 
@@ -1021,6 +1055,7 @@ def main() -> int:
     try:
         config = IncidentWorkerRuntimeConfig.from_environment()
         worker = build_worker(config)
+        listener = build_work_listener(config)
     except Exception as error:
         print(
             json.dumps(
@@ -1031,11 +1066,23 @@ def main() -> int:
         )
         return 1
 
-    while not stop.is_set():
-        result = worker.process_one()
-        if result["status"] != "IDLE" or result.get("reaped"):
-            print(json.dumps(result, sort_keys=True), flush=True)
-        stop.wait(config.poll_interval_seconds)
+    try:
+        while not stop.is_set():
+            result = worker.process_one()
+            if result["status"] != "IDLE" or result.get("reaped"):
+                print(json.dumps(result, sort_keys=True), flush=True)
+            if result["status"] == "IDLE":
+                # Nothing to do: sleep until work is announced. The idle
+                # interval bounds how late expired leases are picked up.
+                listener.wait(
+                    stop,
+                    idle_seconds=config.idle_poll_interval_seconds,
+                    retry_seconds=config.poll_interval_seconds,
+                )
+            else:
+                stop.wait(config.poll_interval_seconds)
+    finally:
+        listener.close()
     return 0
 
 
