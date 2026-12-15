@@ -166,6 +166,8 @@ def report_evidence_ids(report: Mapping[str, Any]) -> Set[str]:
     for hypothesis in report["hypotheses"]:
         referenced.update(hypothesis["supporting_evidence_ids"])
         referenced.update(hypothesis["contradicting_evidence_ids"])
+    for candidate in (report.get("fault_localization") or {}).get("candidates", ()):
+        referenced.update(candidate["evidence_ids"])
     return referenced
 
 

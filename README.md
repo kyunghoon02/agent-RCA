@@ -33,6 +33,17 @@ Incident를 `REPORTED`로 전환한다. 근거 부족을 명시한 `INCONCLUSIVE
 반대로 근거 없는 확정 결론이나 허용되지 않은 인용은 자동 보정하지 않고 거절한다.
 이 경우 Gate rejection 감사 기록을 남기고 Incident를 `FAILED`로 처리한다.
 
+Report는 "왜"와 "어디"를 따로 기록한다. `root_cause`는 위 Gate를 통과한 등록 원인만
+담는다. `fault_localization`은 Frozen Context의 KRCA feature Evidence로 API 전파 순위를
+모델 없이 다시 계산한 결과로, 증상이 시작됐을 가능성이 큰 서비스를 점수·경로·근거
+Evidence와 함께 최대 3개 제시한다. 순위에 오른 서비스는 조사할 위치이며 원인 증명이
+아니다. 그래서 원인을 증명하지 못해 `ABSTAIN`한 Report에도 위반된 지표(`symptom`),
+진원지 후보, 그리고 Agent가 검사한 Evidence로 뒷받침한 순위 가설과 부족한 근거가 남는다.
+feature Evidence가 없거나 알림이 발생한 API를 하나로 특정할 수 없으면 순위를 만들지 않고
+`null`로 기록한다. 이 두 필드는 RCA Report v1.3에만 있으며 v1.1·v1.2 Report는 그대로
+읽는다. Viewer API는 영어 Markdown과 함께 한글 Markdown(`markdown_ko`)을 반환한다. 제목과
+항목명, 고정 문장만 한글이고 분석 중 작성된 문장은 원문 그대로다.
+
 ## Runtime Walkthrough
 
 아래 세 Viewer 화면은 GCP 검증 환경에서 실제 Incident를 read-only로 조회해 저장한 캡처다.
@@ -191,14 +202,20 @@ Incident만 webhook으로 전달하게 하고, `agent_rca_enabled=true`는 연�
 호출하지 않고 PostgreSQL에 durable work를 먼저 저장하므로, Alertmanager 응답과 Evidence
 수집 실패가 서로 영향을 주지 않는다.
 
-서비스 오류율 Alert는 기존 `5% 초과 + 2분 유지` 조건을 사용한다. 별도
+서비스 오류율 Alert는 기존 `5% 초과 + 2분 유지` 조건을 사용한다. 같은 6개 경로에
+지연 Alert `OnlineBoutique<Route>HighLatency`가 있다. 2분 p95가 100ms를 넘고, 10분 전
+시점의 15분 baseline p95의 2배를 넘고, traffic이 있는 상태가 2분 유지되면 `warning`으로
+발생한다. baseline을 10분 전 값으로 읽는 이유는 지금 판정 중인 느린 요청이 비교 기준을
+끌어올리지 못하게 하기 위해서이며, baseline이 없으면 발생하지 않는다. 100ms와 2배는
+promtool 시나리오로만 검증한 초기값이고 실제 runtime traffic으로 보정하지 않았다. 별도
 `OnlineBoutiqueRecentOOMRestart`는 최근 5분 OOM 종료 시각과 restart count를 확인하고
 Pod → ReplicaSet → Deployment 소유 관계로 Service를 결정한다. 이는 조사 시작 신호이며
 OOM root cause 확정은 여전히 수집된 Evidence와 Gate가 담당한다.
 
 Alert 이름을 원인에 대응시키는 분기는 없으며, 원본 Alert 이름은 현재 모델 입력에도 직접
 포함하지 않는다. Service·namespace와 선택적 `krca_profile` label은 수집·조사 범위를
-결정한다. 과거 runtime 평가는 Kubernetes 원인 세 종류로 제한했다. 현재 코드는
+결정한다. `sli` label(`latency`, `error-rate`)은 위반된 지표만 알려 주는 값으로 Report의
+`symptom`과 모델 입력에 전달되며, 원인 선택에는 쓰이지 않는다. 과거 runtime 평가는 Kubernetes 원인 세 종류로 제한했다. 현재 코드는
 `network.policy-denied-dependency`를 추가했으며, 이 경로는 로컬 fixture 검증만 완료했다.
 미지의 원인을 자유롭게 확정하는 시스템은 아니다.
 

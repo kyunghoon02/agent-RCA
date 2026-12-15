@@ -260,9 +260,34 @@ export interface RcaHypothesis {
   missing_evidence: string[];
 }
 
+export interface ApiRef {
+  service: string;
+  operation: string;
+}
+
+/** One ranked place to investigate. It is not a proven cause. */
+export interface FaultLocalizationCandidate {
+  rank: number;
+  /** Null when the Frozen Context holds no Entity for the service. */
+  entity: EntityRef | null;
+  api: ApiRef;
+  score: number;
+  failure_rate_score: number;
+  latency_score: number;
+  path: string[];
+  evidence_ids: string[];
+}
+
+export interface FaultLocalization {
+  method: "krca-api-propagation";
+  alerting_api: ApiRef;
+  status: "TOP_N_READY" | "NO_SUSPICIOUS_DOWNSTREAM" | "DRILLDOWN_BUDGET_EXHAUSTED";
+  candidates: FaultLocalizationCandidate[];
+}
+
 /** contracts/schemas/rca-report.schema.json */
 export interface RcaReport {
-  schema_version: "1.0.0" | "1.1.0" | "1.2.0";
+  schema_version: "1.0.0" | "1.1.0" | "1.2.0" | "1.3.0";
   report_id: string;
   incident_id: string;
   context_id: string;
@@ -292,11 +317,17 @@ export interface RcaReport {
   };
   read_only: true;
   limitations: string[];
+  /** Present from RCA Report schema 1.3.0. */
+  symptom?: { sli: "latency" | "error-rate" | "unspecified" };
+  /** Present from RCA Report schema 1.3.0; null when no ranking was possible. */
+  fault_localization?: FaultLocalization | null;
 }
 
 export interface ReportBundle {
   report: RcaReport;
   markdown: string;
+  /** Korean rendering of the same Report; only fixed wording is translated. */
+  markdown_ko?: string;
 }
 
 export type AgentRunStatus =
