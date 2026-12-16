@@ -16,7 +16,7 @@ from typing import Any, Mapping
 
 import yaml
 
-from incident_platform.agent_rca import OpenAIAgentsSDKRunner
+from incident_platform.agent_rca import ClaudeMessagesRunner
 from incident_platform.errors import ContractViolation
 from tools.run_evaluation_matrix import MatrixError, load_matrix
 from tools.summarize_evaluation_matrix import build_summary, load_matrix_records
@@ -136,18 +136,22 @@ def verify_current_boundary(registration: Mapping[str, Any]) -> Mapping[str, Any
         if not path.is_file() or _sha256(path.read_bytes()) != expected_digest:
             raise MatrixError(f"structured-output boundary changed: {relative_path}")
 
-    installed_versions = {
-        "agents_sdk_version": importlib.metadata.version("openai-agents"),
-        "openai_sdk_version": importlib.metadata.version("openai"),
-    }
-    for key, actual in installed_versions.items():
+    # The registered evaluations ran on these SDKs. A runtime that no longer
+    # installs one of them is a changed boundary, not an error.
+    for key, package in (
+        ("agents_sdk_version", "openai-agents"),
+        ("openai_sdk_version", "openai"),
+    ):
+        try:
+            actual = importlib.metadata.version(package)
+        except importlib.metadata.PackageNotFoundError:
+            actual = None
         if boundary.get(key) != actual:
             raise MatrixError(f"structured-output dependency changed: {key}")
 
-    output_schema = OpenAIAgentsSDKRunner("boundary-validation").output_schema
-    if not output_schema.is_strict_json_schema():
+    schema = ClaudeMessagesRunner("boundary-validation").output_format["schema"]
+    if schema.get("additionalProperties") is not False:
         raise MatrixError("Agent output schema is not strict")
-    schema = output_schema.json_schema()
     for keyword in boundary.get("unsupported_contract_keywords_enforced_after_model_output", []):
         if _contains_keyword(schema, str(keyword)):
             raise MatrixError(f"unsupported keyword reached API schema: {keyword}")

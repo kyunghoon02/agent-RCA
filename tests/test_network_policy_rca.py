@@ -8,7 +8,7 @@ from unittest.mock import mock_open, patch
 from dataclasses import replace
 from datetime import datetime, timezone
 
-from incident_platform.agent_rca import AgentModelRun, AgentRCAService, OpenAIAgentsSDKRunner
+from incident_platform.agent_rca import AgentModelRun, AgentRCADraft, AgentRCAService, ClaudeMessagesRunner
 from incident_platform.contracts import validate_contract
 from incident_platform.deterministic import DeterministicRCAEngine
 from incident_platform.errors import ContractViolation, PermanentProviderError, EvidenceGateViolation
@@ -328,12 +328,12 @@ class NetworkPolicyRCATests(unittest.TestCase):
         with self.assertRaises(ContractViolation):
             validate_contract("rca-report.schema.json", legacy)
 
-    def test_sdk_strict_schema_and_v12_contract_share_the_new_taxonomy(self):
+    def test_sdk_strict_schema_and_draft_contract_share_the_new_taxonomy(self):
         from incident_platform.root_cause_taxonomy import ROOT_CAUSE_IDS
-        output = OpenAIAgentsSDKRunner("offline-schema-check").output_schema
-        schema = output.json_schema()
-        self.assertTrue(output.is_strict_json_schema())
-        self.assertEqual(schema["properties"]["schema_version"]["const"], "1.2.0")
+        output_format = ClaudeMessagesRunner("offline-schema-check").output_format
+        schema = AgentRCADraft.model_json_schema()
+        self.assertIs(output_format["schema"]["additionalProperties"], False)
+        self.assertEqual(schema["properties"]["schema_version"]["const"], "1.3.0")
         self.assertEqual(schema["$defs"]["DraftRootCause"]["properties"]["cause_id"]["enum"], list(ROOT_CAUSE_IDS))
 
     def test_failed_path_read_retains_legacy_hubble_evidence(self):

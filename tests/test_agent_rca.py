@@ -8,8 +8,6 @@ import unittest
 from datetime import datetime, timezone
 from pathlib import Path
 
-from agents import MaxTurnsExceeded
-
 from incident_platform.agent_rca import (
     AgentInvestigationView,
     AgentInvocation,
@@ -18,9 +16,13 @@ from incident_platform.agent_rca import (
     AgentRCAService,
     AgentToolRuntime,
     EvidenceCandidateSelector,
-    OpenAIAgentsSDKRunner,
+    AgentModelBudgetExceeded,
+    AgentModelRefused,
+    AgentRCADraft,
+    ClaudeMessagesRunner,
+    _AGENT_TOOLS,
+    _run_agent_tool,
     _agent_input,
-    inspect_evidence,
 )
 from incident_platform.evidence import (
     CollectionRequest,
@@ -201,7 +203,7 @@ class MaxTurnsFakeRunner:
 
     def run(self, invocation: AgentInvocation) -> AgentModelRun:
         invocation.tool_runtime.inspect_evidence(invocation.evidence[0]["evidence_id"])
-        raise MaxTurnsExceeded("Maximum turns (6) exceeded")
+        raise AgentModelBudgetExceeded("Agent turn budget was exhausted")
 
 
 class UnsupportedRemediationFakeRunner(SuccessfulFakeRunner):
@@ -569,15 +571,15 @@ def service(repository, runner):
 
 class AgentRCAServiceTests(unittest.TestCase):
     def test_sdk_runner_disables_context_bearing_failure_logs(self) -> None:
-        OpenAIAgentsSDKRunner("fake-agent-model")
+        ClaudeMessagesRunner("fake-agent-model")
 
-        self.assertTrue(logging.getLogger("openai.agents").disabled)
+        self.assertTrue(logging.getLogger("anthropic").disabled)
 
     def test_sdk_runner_uses_explicit_strict_contract_aligned_output_schema(
         self,
     ) -> None:
-        output_schema = OpenAIAgentsSDKRunner("fake-agent-model").output_schema
-        generated = output_schema.json_schema()
+        output_format = ClaudeMessagesRunner("fake-agent-model").output_format
+        generated = AgentRCADraft.model_json_schema()
         frozen = json.loads(
             (
                 Path(__file__).resolve().parents[1]
@@ -585,7 +587,10 @@ class AgentRCAServiceTests(unittest.TestCase):
             ).read_text(encoding="utf-8")
         )
 
-        self.assertTrue(output_schema.is_strict_json_schema())
+        self.assertEqual(output_format["type"], "json_schema")
+        self.assertIs(output_format["schema"]["additionalProperties"], False)
+        # The API cannot express upper item limits; the Gate's contract does.
+        self.assertNotIn("maxItems", output_format["schema"]["properties"]["hypotheses"])
         self.assertEqual(
             generated["properties"]["incident_id"]["pattern"],
             frozen["properties"]["incident_id"]["pattern"],
@@ -669,15 +674,32 @@ class AgentRCAServiceTests(unittest.TestCase):
         self.assertTrue(frozen["$defs"]["evidenceIds"]["uniqueItems"])
 
     def test_evidence_tool_accepts_only_a_bounded_batch(self) -> None:
-        candidate_refs = inspect_evidence.params_json_schema["properties"][
-            "candidate_refs"
-        ]
+        tool = next(item for item in _AGENT_TOOLS if item["name"] == "inspect_evidence")
+        candidate_refs = tool["input_schema"]["properties"]["candidate_refs"]
 
+        self.assertTrue(tool["strict"])
         self.assertEqual(candidate_refs["type"], "array")
-        self.assertEqual(candidate_refs["minItems"], 1)
-        self.assertEqual(candidate_refs["maxItems"], 4)
         self.assertEqual(candidate_refs["items"]["enum"][0], "E1")
         self.assertEqual(candidate_refs["items"]["enum"][-1], "E12")
+
+        # The batch size is enforced when the call runs, before any read.
+        runtime = AgentToolRuntime(
+            context_evidence_ids=frozenset(),
+            evidence_by_id={},
+            reference_by_id={},
+            max_tool_calls=12,
+        )
+        for refs in ([], ["E1", "E2", "E3", "E4", "E5"], ["E13"]):
+            result, is_error = _run_agent_tool(
+                runtime, "inspect_evidence", {"candidate_refs": refs}
+            )
+            self.assertTrue(is_error)
+            self.assertEqual(json.loads(result), {"status": "INVALID_INPUT"})
+        self.assertEqual(runtime.attempted_tool_calls, 0)
+        self.assertEqual(
+            _run_agent_tool(runtime, "run_shell", {"command": "id"}),
+            ('{"status":"UNKNOWN_TOOL"}', True),
+        )
 
     def test_real_agent_boundary_persists_a_gated_report_and_audit(self) -> None:
         repository, incident_id, context_id = prepared_repository()
@@ -938,7 +960,7 @@ class AgentRCAServiceTests(unittest.TestCase):
     def test_max_turns_failure_is_audited_as_budget_exhaustion(self) -> None:
         repository, incident_id, context_id = prepared_repository()
 
-        with self.assertRaises(MaxTurnsExceeded):
+        with self.assertRaises(AgentModelBudgetExceeded):
             service(repository, MaxTurnsFakeRunner()).run(
                 incident_id, context_id=context_id, generated_at=NOW
             )

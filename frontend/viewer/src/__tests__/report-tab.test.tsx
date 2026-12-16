@@ -1,4 +1,4 @@
-import { render, screen } from "@testing-library/react";
+import { fireEvent, render, screen } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import { ReportTab } from "@/components/incident-detail/tabs/report-tab";
 import { WorkQueueCards } from "@/components/incident-detail/work-queue-cards";
@@ -217,6 +217,76 @@ describe("Symptom and fault localization", () => {
     const { detail, work } = await load("inc-frontend-0003");
     renderReport(detail, work);
     expect(screen.queryByText("어디를 볼 것인가")).toBeNull();
+  });
+});
+
+describe("Language of the analysis sentences", () => {
+  async function loadBilingual() {
+    const { detail, work } = await load("inc-frontend-0003");
+    const [bundle] = detail.reports;
+    const [first, ...rest] = bundle.report.hypotheses;
+    return {
+      work,
+      original: first.summary,
+      detail: {
+        ...detail,
+        reports: [
+          {
+            ...bundle,
+            report: {
+              ...bundle.report,
+              schema_version: "1.3.0" as const,
+              symptom: { sli: "unspecified" as const },
+              fault_localization: null,
+              hypotheses: [{ ...first, summary_ko: "첫 번째 가설의 한글 문장입니다." }, ...rest],
+              limitations: ["Only the frozen Context was used."],
+              limitations_ko: ["고정된 Context만 사용했습니다."],
+            },
+          },
+        ],
+      },
+    };
+  }
+
+  it("shows Korean sentences first and the original for fields without one", async () => {
+    const { detail, work } = await loadBilingual();
+    renderReport(detail, work);
+
+    expect(screen.getByRole("button", { name: "한국어" })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    expect(screen.getByText("첫 번째 가설의 한글 문장입니다.")).toBeInTheDocument();
+    expect(screen.getByText("고정된 Context만 사용했습니다.")).toBeInTheDocument();
+    // Verification conditions carry no Korean rendering in this Report.
+    for (const condition of detail.reports[0].report.remediation.verification_conditions) {
+      expect(screen.getByText(condition)).toBeInTheDocument();
+    }
+  });
+
+  it("switches every sentence back to the original", async () => {
+    const { detail, work, original } = await loadBilingual();
+    renderReport(detail, work);
+
+    fireEvent.click(screen.getByRole("button", { name: "English" }));
+
+    expect(screen.getByRole("button", { name: "English" })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    expect(screen.getByText(original)).toBeInTheDocument();
+    expect(screen.getByText("Only the frozen Context was used.")).toBeInTheDocument();
+    expect(screen.queryByText("첫 번째 가설의 한글 문장입니다.")).toBeNull();
+  });
+
+  it("offers no language choice when the Report has only the original", async () => {
+    const { detail, work } = await load("inc-frontend-0003");
+    renderReport(detail, work);
+
+    expect(screen.queryByRole("button", { name: "한국어" })).toBeNull();
+    expect(
+      screen.getByText(detail.reports[0].report.hypotheses[0].summary),
+    ).toBeInTheDocument();
   });
 });
 

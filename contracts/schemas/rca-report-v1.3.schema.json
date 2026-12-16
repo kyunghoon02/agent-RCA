@@ -96,6 +96,11 @@
                 "pattern": "^ref-[a-z0-9][a-z0-9-]{7,63}$"
               },
               "uniqueItems": true
+            },
+            "summary_ko": {
+              "description": "Korean rendering of the field it is named after, written with it. Absent when none was written or it did not line up item for item.",
+              "type": "string",
+              "minLength": 1
             }
           }
         }
@@ -181,6 +186,16 @@
             "items": {
               "type": "string"
             }
+          },
+          "summary_ko": {
+            "type": "string",
+            "minLength": 1
+          },
+          "missing_evidence_ko": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
           }
         }
       }
@@ -205,6 +220,18 @@
             "type": "string"
           },
           "minItems": 1
+        },
+        "suggestions_ko": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "verification_conditions_ko": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
         }
       }
     },
@@ -369,6 +396,13 @@
           }
         }
       ]
+    },
+    "limitations_ko": {
+      "description": "Korean rendering of the field it is named after, written with it. Absent when none was written or it did not line up item for item.",
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
     }
   },
   "$defs": {

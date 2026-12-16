@@ -41,8 +41,33 @@ Evidence와 함께 최대 3개 제시한다. 순위에 오른 서비스는 조�
 진원지 후보, 그리고 Agent가 검사한 Evidence로 뒷받침한 순위 가설과 부족한 근거가 남는다.
 feature Evidence가 없거나 알림이 발생한 API를 하나로 특정할 수 없으면 순위를 만들지 않고
 `null`로 기록한다. 이 두 필드는 RCA Report v1.3에만 있으며 v1.1·v1.2 Report는 그대로
-읽는다. Viewer API는 영어 Markdown과 함께 한글 Markdown(`markdown_ko`)을 반환한다. 제목과
-항목명, 고정 문장만 한글이고 분석 중 작성된 문장은 원문 그대로다.
+읽는다.
+
+Agent 초안 v1.3은 분석 문장(원인·가설 요약, 부족한 근거, 조치 제안, 복구 확인 조건,
+한계)을 영어와 한글로 함께 쓴다. 한글은 `*_ko` 필드에 담기는 영어 문장의 번역이며,
+Evidence Gate가 판정하는 것은 영어 필드와 ID·상태뿐이다. 항목 수가 영어와 맞지 않는
+한글 목록은 분석을 실패시키지 않고 Report에서 뺀다. 번역이 원문과 같은 뜻인지는 계약이
+확인하지 못한다. 두 언어를 쓰는 만큼 Agent 출력 한도는 4,000 token이다(이전 2,000).
+Viewer API는 영어 Markdown과 함께 한글 Markdown(`markdown_ko`)을 반환하고, Viewer Report
+탭은 한글 문장이 있는 Report에서 한국어/English를 고를 수 있다. 한글 문장이 없는
+항목과 v1.2 이하 Report는 원문 그대로 보여 준다.
+
+Agent 모델은 Claude Fable 5.2(`claude-fable-5-2`)이며 worker가 Claude Messages API를 직접
+호출한다. tool은 `inspect_evidence`, `inspect_reference` 둘뿐이고 tool 호출 루프와 turn·
+token·시간 한도는 worker 안에서 실행한다. 최종 답은 초안 schema로 제한하고, API가 표현하지
+못하는 길이·개수 제한은 Evidence Gate의 초안 계약이 검사한다. 모델 호출부는
+`AgentModelRunner` 인터페이스 뒤에 있어 Gate·계약·Report를 바꾸지 않고 교체할 수 있다.
+실행에는 `ANTHROPIC_API_KEY`가 필요하고, effort 기본값은 `low`이며 `AGENT_RCA_EFFORT`로
+바꾼다. 이 모델은 항상 thinking을 수행하고 그 token도 출력 한도에 포함된다. 모델이 요청을
+거절하면 다른 모델로 넘기지 않고 해당 분석을 실패로 기록한다. `OPENAI_API_KEY`는 운영 지식
+vector 동기화 도구에만 쓰인다.
+
+실제 모델 실행은 `make smoke-agent-rca`로 한 번 확인했다(2026-12-15, effort `low`). Evidence
+2개를 가진 fixture Incident 하나에서 모델 호출 2회·tool 호출 2회, 입력 17,038 token·출력
+1,928 token, 21.9초가 걸렸고 한글 문장을 포함한 v1.3 Report가 Evidence Gate를 통과했다.
+한도(출력 4,000 token, 60초) 안이지만 1회·1건의 측정이며, Evidence가 많은 Incident나 더
+높은 effort에서의 여유는 확인하지 않았다. 아래의 과거 runtime 평가 수치는 이전 모델
+(`gpt-5.6-luna`)로 얻은 것이고 Claude로 재평가하지 않았다.
 
 ## Runtime Walkthrough
 

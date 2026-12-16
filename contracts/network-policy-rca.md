@@ -59,6 +59,15 @@ RCA draft/report v1.2와 taxonomy v1.1을 추가했다. 과거 v1.1 draft/report
 runtime은 `verify-structured-output-boundary`를 통과할 수 없다. 기존 ID로 재평가하지 말고
 새 source/image/prompt/contract를 고정한 별도 등록을 만들어야 한다.
 
+Agent draft v1.3은 v1.2에 한글 문장 필드(`*_ko`)를 더한 계약이며 taxonomy와 Gate 규칙은
+같다. 모델 출력 schema는 v1.3 하나이고, v1.1·v1.2 draft JSON Schema는 변경하지 않아 기존
+저장 artifact와 평가 입력을 계속 읽는다. Agent 출력 한도는 4,000 token으로 올렸다.
+
+Agent 모델 호출은 Claude Messages API(`claude-fable-5-2`)로 바뀌었다. tool 두 개, 초안 계약,
+Evidence Gate 규칙은 그대로이고 모델 호출부(`AgentModelRunner` 구현)만 교체했다. 과거
+structured-output 평가 등록은 이전 SDK와 runtime hash에 묶여 있으므로 새 runtime으로는
+통과하지 않는다.
+
 ## Local checks and next runtime gate
 
 ```bash

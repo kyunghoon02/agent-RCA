@@ -251,6 +251,8 @@ export interface RcaHypothesis {
   /** Absent only on reports persisted before RCA Report schema 1.1.0. */
   cause_id?: RootCauseId | null;
   summary: string;
+  /** Korean rendering written with the original; from RCA Report schema 1.3.0. */
+  summary_ko?: string;
   entity: EntityRef;
   confidence: number;
   status: HypothesisStatus;
@@ -258,6 +260,7 @@ export interface RcaHypothesis {
   contradicting_evidence_ids: string[];
   reference_document_ids: string[];
   missing_evidence: string[];
+  missing_evidence_ko?: string[];
 }
 
 export interface ApiRef {
@@ -298,6 +301,7 @@ export interface RcaReport {
     /** Absent only on reports persisted before RCA Report schema 1.1.0. */
     cause_id?: RootCauseId;
     summary: string;
+    summary_ko?: string;
     entity: EntityRef;
     supporting_evidence_ids: string[];
     reference_document_ids: string[];
@@ -306,6 +310,8 @@ export interface RcaReport {
   remediation: {
     suggestions: string[];
     verification_conditions: string[];
+    suggestions_ko?: string[];
+    verification_conditions_ko?: string[];
   };
   budget: {
     applicable: boolean;
@@ -317,6 +323,7 @@ export interface RcaReport {
   };
   read_only: true;
   limitations: string[];
+  limitations_ko?: string[];
   /** Present from RCA Report schema 1.3.0. */
   symptom?: { sli: "latency" | "error-rate" | "unspecified" };
   /** Present from RCA Report schema 1.3.0; null when no ranking was possible. */

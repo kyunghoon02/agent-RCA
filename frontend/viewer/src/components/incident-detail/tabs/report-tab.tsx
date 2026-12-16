@@ -13,6 +13,7 @@ import {
   ShieldQuestion,
   XCircle,
 } from "lucide-react";
+import { useState } from "react";
 import { EmptyState } from "@/components/empty-state";
 import { EntityRefLabel } from "@/components/entity-ref";
 import { Notice } from "@/components/notices";
@@ -29,6 +30,12 @@ import type {
   ReportBundle,
 } from "@/lib/types";
 import { deriveDiagnosis, outcomeFromReport } from "@/lib/diagnosis";
+import {
+  hasKoreanProse,
+  proseItems,
+  proseText,
+  type ProseLanguage,
+} from "@/lib/report-language";
 import { isWaitingForAgentRuntime } from "@/lib/work";
 import { cn } from "@/lib/utils";
 import { HypothesisChart } from "./hypothesis-chart";
@@ -71,6 +78,7 @@ export function ReportTab({
   onFocusEvidence: (evidenceId: string) => void;
 }) {
   const bundle = reports.at(0);
+  const [chosenLanguage, setChosenLanguage] = useState<ProseLanguage>("ko");
 
   if (!bundle) {
     return (
@@ -79,6 +87,9 @@ export function ReportTab({
   }
 
   const report = bundle.report;
+  // Korean is the default reading language, but only where the Report has it.
+  const bilingual = hasKoreanProse(report);
+  const language: ProseLanguage = bilingual ? chosenLanguage : "en";
   const run = agentRuns.find((item) => item.context_id === report.context_id) ?? agentRuns.at(0);
   const outcome = outcomeFromReport(bundle);
   const isAbstain = outcome === "ABSTAIN";
@@ -95,6 +106,30 @@ export function ReportTab({
               <Lock aria-hidden="true" />
               read-only
             </Badge>
+            {bilingual && (
+              <div
+                role="group"
+                aria-label="Language of the analysis sentences"
+                className="flex items-center gap-1"
+              >
+                {(["ko", "en"] as const).map((option) => (
+                  <button
+                    key={option}
+                    type="button"
+                    aria-pressed={language === option}
+                    onClick={() => setChosenLanguage(option)}
+                    className={cn(
+                      "rounded border px-1.5 py-0.5 text-[11px]",
+                      language === option
+                        ? "border-foreground/40 bg-accent text-foreground"
+                        : "border-border text-muted-foreground hover:bg-accent",
+                    )}
+                  >
+                    {option === "ko" ? "한국어" : "English"}
+                  </button>
+                ))}
+              </div>
+            )}
             <span className="tabular ml-auto text-[11px] text-muted-foreground">
               generated {formatTimestamp(report.generated_at)}
             </span>
@@ -125,7 +160,9 @@ export function ReportTab({
                 <CheckCircle2 className="size-3" aria-hidden="true" />
                 Root cause
               </h3>
-              <p className="mt-1 text-sm leading-relaxed">{report.root_cause.summary}</p>
+              <p className="mt-1 text-sm leading-relaxed">
+                {proseText(report.root_cause.summary, report.root_cause.summary_ko, language)}
+              </p>
               {report.root_cause.cause_id && (
                 <p className="mt-1 font-mono text-[11px] text-status-success">
                   {report.root_cause.cause_id}
@@ -177,6 +214,7 @@ export function ReportTab({
                   <li key={hypothesis.rank}>
                     <HypothesisCard
                       hypothesis={hypothesis}
+                      language={language}
                       onFocusEvidence={onFocusEvidence}
                     />
                   </li>
@@ -197,8 +235,12 @@ export function ReportTab({
                 <p className="mt-1.5 text-xs text-muted-foreground">None proposed.</p>
               ) : (
                 <ul className="mt-1.5 flex list-disc flex-col gap-1 pl-4 text-xs">
-                  {report.remediation.suggestions.map((suggestion) => (
-                    <li key={suggestion}>{suggestion}</li>
+                  {proseItems(
+                    report.remediation.suggestions,
+                    report.remediation.suggestions_ko,
+                    language,
+                  ).map((suggestion, index) => (
+                    <li key={`${index}:${suggestion}`}>{suggestion}</li>
                   ))}
                 </ul>
               )}
@@ -209,8 +251,12 @@ export function ReportTab({
                 Verification conditions
               </h3>
               <ul className="mt-1.5 flex list-disc flex-col gap-1 pl-4 text-xs">
-                {report.remediation.verification_conditions.map((condition) => (
-                  <li key={condition}>{condition}</li>
+                {proseItems(
+                  report.remediation.verification_conditions,
+                  report.remediation.verification_conditions_ko,
+                  language,
+                ).map((condition, index) => (
+                  <li key={`${index}:${condition}`}>{condition}</li>
                 ))}
               </ul>
             </section>
@@ -223,8 +269,8 @@ export function ReportTab({
                 Limitations
               </h3>
               <ul className="mt-1.5 flex list-disc flex-col gap-1 pl-4 text-xs">
-                {report.limitations.map((limitation) => (
-                  <li key={limitation}>{limitation}</li>
+                {proseItems(report.limitations, report.limitations_ko, language).map((limitation, index) => (
+                  <li key={`${index}:${limitation}`}>{limitation}</li>
                 ))}
               </ul>
             </section>
@@ -337,9 +383,11 @@ function SymptomSection({
 
 function HypothesisCard({
   hypothesis,
+  language,
   onFocusEvidence,
 }: {
   hypothesis: RcaHypothesis;
+  language: ProseLanguage;
   onFocusEvidence: (evidenceId: string) => void;
 }) {
   return (
@@ -373,7 +421,9 @@ function HypothesisCard({
         </div>
       </div>
 
-      <p className="mt-1.5 text-sm leading-relaxed">{hypothesis.summary}</p>
+      <p className="mt-1.5 text-sm leading-relaxed">
+        {proseText(hypothesis.summary, hypothesis.summary_ko, language)}
+      </p>
       <div className="mt-1">
         <EntityRefLabel entity={hypothesis.entity} />
       </div>
@@ -395,8 +445,12 @@ function HypothesisCard({
         <div className="mt-1.5">
           <p className="text-[11px] font-medium text-muted-foreground">Missing Evidence</p>
           <ul className="mt-0.5 flex list-disc flex-col gap-0.5 pl-4 text-[11px] text-muted-foreground">
-            {hypothesis.missing_evidence.map((entry) => (
-              <li key={entry}>{entry}</li>
+            {proseItems(
+              hypothesis.missing_evidence,
+              hypothesis.missing_evidence_ko,
+              language,
+            ).map((entry, index) => (
+              <li key={`${index}:${entry}`}>{entry}</li>
             ))}
           </ul>
         </div>

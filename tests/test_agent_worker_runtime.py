@@ -47,7 +47,7 @@ def config(**overrides: object) -> AgentWorkerRuntimeConfig:
         "max_llm_calls": 6,
         "max_tool_calls": 12,
         "max_evidence_candidates": 8,
-        "max_output_tokens": 2000,
+        "max_output_tokens": 4000,
         "max_wall_time_ms": 60_000,
         "knowledge_root": "/app/knowledge",
         "knowledge_index_path": "/app/knowledge/index.yaml",

@@ -220,10 +220,10 @@
   changed_when: true
   when: incident_platform_webhook_secret_status.rc != 0
 
-- name: Read a controller OpenAI API key from the process environment
+- name: Read a controller Anthropic API key from the process environment
   ansible.builtin.set_fact:
-    incident_platform_openai_api_key_from_environment: >-
-      {{ lookup('ansible.builtin.env', 'OPENAI_API_KEY') | trim }}
+    incident_platform_agent_api_key_from_environment: >-
+      {{ lookup('ansible.builtin.env', 'ANTHROPIC_API_KEY') | trim }}
   no_log: true
   when: incident_platform_agent_runtime_enabled | bool
 
@@ -236,42 +236,42 @@
   no_log: true
   when: incident_platform_agent_runtime_enabled | bool
 
-- name: Use the controller environment OpenAI API key
+- name: Use the controller environment Anthropic API key
   ansible.builtin.set_fact:
-    incident_platform_openai_api_key: >-
-      {{ incident_platform_openai_api_key_from_environment }}
+    incident_platform_agent_api_key: >-
+      {{ incident_platform_agent_api_key_from_environment }}
   when:
     - incident_platform_agent_runtime_enabled | bool
-    - incident_platform_openai_api_key_from_environment | length > 0
+    - incident_platform_agent_api_key_from_environment | length > 0
   no_log: true
 
-- name: Read the OpenAI API key from the ignored project env file
+- name: Read the Anthropic API key from the ignored project env file
   ansible.builtin.set_fact:
-    incident_platform_openai_api_key: >-
+    incident_platform_agent_api_key: >-
       {{ lookup(
         'ansible.builtin.ini',
-        'OPENAI_API_KEY',
+        'ANTHROPIC_API_KEY',
         type='properties',
         file=playbook_dir + '/../../../.env',
         default=''
       ) | trim }}
   when:
     - incident_platform_agent_runtime_enabled | bool
-    - incident_platform_openai_api_key_from_environment | length == 0
+    - incident_platform_agent_api_key_from_environment | length == 0
     - incident_platform_local_env_file.stat.exists
   no_log: true
 
-- name: Require an OpenAI API key for the Agent worker
+- name: Require an Anthropic API key for the Agent worker
   ansible.builtin.assert:
     that:
-      - incident_platform_openai_api_key is defined
-      - incident_platform_openai_api_key | length > 0
+      - incident_platform_agent_api_key is defined
+      - incident_platform_agent_api_key | length > 0
     fail_msg: >-
-      OPENAI_API_KEY must exist in the controller environment or ignored project .env.
+      ANTHROPIC_API_KEY must exist in the controller environment or ignored project .env.
   no_log: true
   when: incident_platform_agent_runtime_enabled | bool
 
-- name: Reconcile the Agent worker OpenAI authentication Secret
+- name: Reconcile the Agent worker Anthropic authentication Secret
   ansible.builtin.command:
     argv:
       - kubectl
@@ -287,7 +287,7 @@
         namespace: {{ incident_platform_namespace }}
       type: Opaque
       stringData:
-        api-key: {{ incident_platform_openai_api_key | to_json }}
+        api-key: {{ incident_platform_agent_api_key | to_json }}
   register: incident_platform_agent_secret_apply
   changed_when: >-
     ' created' in incident_platform_agent_secret_apply.stdout
