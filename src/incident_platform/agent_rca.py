@@ -1,4 +1,4 @@
-"""Bounded OpenAI Agents SDK runtime and deterministic Evidence Gate."""
+"""Bounded Claude tool-calling runtime and deterministic Evidence Gate."""
 
 from __future__ import annotations
 
@@ -14,6 +14,7 @@ from time import monotonic
 from typing import (
     Annotated,
     Any,
+    Callable,
     Dict,
     List,
     Literal,
@@ -22,19 +23,11 @@ from typing import (
     Protocol,
     Sequence,
     Tuple,
+    get_args,
 )
 
-from agents import (
-    Agent,
-    AgentOutputSchema,
-    MaxTurnsExceeded,
-    ModelSettings,
-    RunConfig,
-    RunContextWrapper,
-    Runner,
-    function_tool,
-)
-from pydantic import BaseModel, ConfigDict, Field
+import anthropic
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from .contracts import validate_contract
 from .deterministic import (
@@ -95,6 +88,11 @@ class DraftRootCause(BaseModel):
         description="Registered root-cause taxonomy ID supported by runtime Evidence."
     )
     summary: str = Field(min_length=1, max_length=2000)
+    summary_ko: str = Field(
+        min_length=1,
+        max_length=2000,
+        description="Korean translation of summary.",
+    )
     entity_id: AgentEntityId
     supporting_evidence_ids: List[AgentEvidenceId] = Field(max_length=100)
     contradicting_evidence_ids: List[AgentEvidenceId] = Field(max_length=100)
@@ -112,6 +110,11 @@ class DraftHypothesis(BaseModel):
         )
     )
     summary: str = Field(min_length=1, max_length=2000)
+    summary_ko: str = Field(
+        min_length=1,
+        max_length=2000,
+        description="Korean translation of summary.",
+    )
     entity_id: AgentEntityId
     confidence: float = Field(ge=0, le=1)
     status: Literal["supported", "competing", "rejected", "unresolved"]
@@ -119,6 +122,10 @@ class DraftHypothesis(BaseModel):
     contradicting_evidence_ids: List[AgentEvidenceId] = Field(max_length=100)
     reference_document_ids: List[AgentReferenceId] = Field(max_length=20)
     missing_evidence: List[AgentBoundedText] = Field(max_length=20)
+    missing_evidence_ko: List[AgentBoundedText] = Field(
+        max_length=20,
+        description="Korean translation of missing_evidence, item for item.",
+    )
 
 
 class DraftRemediation(BaseModel):
@@ -140,6 +147,14 @@ class DraftRemediation(BaseModel):
             "reject the leading hypotheses."
         ),
     )
+    suggestions_ko: List[AgentBoundedText] = Field(
+        max_length=10,
+        description="Korean translation of suggestions, item for item.",
+    )
+    verification_conditions_ko: List[AgentBoundedText] = Field(
+        max_length=10,
+        description="Korean translation of verification_conditions, item for item.",
+    )
 
 
 class AgentRCADraft(BaseModel):
@@ -147,7 +162,7 @@ class AgentRCADraft(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    schema_version: Literal["1.2.0"]
+    schema_version: Literal["1.3.0"]
     incident_id: AgentIncidentId
     context_id: AgentContextId
     decision: Literal["CONCLUSIVE", "INCONCLUSIVE", "PARTIAL"] = Field(
@@ -166,6 +181,10 @@ class AgentRCADraft(BaseModel):
     hypotheses: List[DraftHypothesis] = Field(min_length=1, max_length=5)
     remediation: DraftRemediation
     limitations: List[AgentBoundedText] = Field(max_length=20)
+    limitations_ko: List[AgentBoundedText] = Field(
+        max_length=20,
+        description="Korean translation of limitations, item for item.",
+    )
     read_only: Literal[True]
 
 
@@ -177,7 +196,8 @@ class AgentRCAPolicy:
     max_llm_calls: int = 6
     max_tool_calls: int = 12
     max_evidence_candidates: int = 8
-    max_output_tokens: int = 2000
+    # Sized for a draft that writes its prose in English and in Korean.
+    max_output_tokens: int = 4000
     max_wall_time_ms: int = 60_000
     minimum_conclusive_context_completeness: float = 0.7
     minimum_conclusive_evidence_channels: int = 2
@@ -669,41 +689,110 @@ class AgentToolRuntime:
         return _canonical_json(result)
 
 
-@function_tool
-def inspect_evidence(
-    context: RunContextWrapper[AgentToolRuntime],
-    candidate_refs: Annotated[
-        List[EvidenceCandidateRef], Field(min_length=1, max_length=4)
-    ],
-) -> str:
-    """Read one to four normalized Evidence items from the frozen Context.
+class _InspectEvidenceInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
 
-    Args:
-        candidate_refs: Short E1-E12 references from the supplied catalog. Successful
-            results contain the exact Evidence IDs to use in report citations.
+    candidate_refs: List[EvidenceCandidateRef] = Field(min_length=1, max_length=4)
+
+
+class _InspectReferenceInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    reference_document_id: str = Field(min_length=1, max_length=200)
+
+
+# The only two capabilities the model has. Both read the per-run
+# AgentToolRuntime; no shell, web, file or write tool is ever declared.
+_AGENT_TOOLS: Tuple[Dict[str, Any], ...] = (
+    {
+        "name": "inspect_evidence",
+        "description": (
+            "Read one to four normalized Evidence items from the frozen Context. "
+            "candidate_refs are the short references from the supplied catalog. "
+            "Successful results contain the exact Evidence IDs to use in report "
+            "citations."
+        ),
+        "strict": True,
+        "input_schema": {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["candidate_refs"],
+            "properties": {
+                "candidate_refs": {
+                    "type": "array",
+                    "description": "One to four catalog references, such as E1.",
+                    "items": {
+                        "type": "string",
+                        "enum": list(get_args(EvidenceCandidateRef)),
+                    },
+                }
+            },
+        },
+    },
+    {
+        "name": "inspect_reference",
+        "description": (
+            "Read one bounded Operational Knowledge excerpt from this retrieval run."
+        ),
+        "strict": True,
+        "input_schema": {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["reference_document_id"],
+            "properties": {
+                "reference_document_id": {
+                    "type": "string",
+                    "description": "Exact ReferenceDocument ID from the catalog.",
+                }
+            },
+        },
+    },
+)
+
+
+def _run_agent_tool(
+    runtime: AgentToolRuntime, name: str, tool_input: Any
+) -> Tuple[str, bool]:
+    """Run one tool call and return ``(result, is_error)``.
+
+    Input the schema could not fully constrain is checked here, and a rejected
+    call says nothing about the frozen Context.
     """
 
-    return _canonical_json(
-        {
-            "results": [
-                json.loads(context.context.inspect_candidate(candidate_ref))
-                for candidate_ref in candidate_refs
-            ]
-        }
-    )
+    try:
+        if name == "inspect_evidence":
+            refs = _InspectEvidenceInput.model_validate(tool_input).candidate_refs
+            results = [json.loads(runtime.inspect_candidate(ref)) for ref in refs]
+            return _canonical_json({"results": results}), False
+        if name == "inspect_reference":
+            reference_id = _InspectReferenceInput.model_validate(
+                tool_input
+            ).reference_document_id
+            return runtime.inspect_reference(reference_id), False
+    except ValidationError:
+        return _canonical_json({"status": "INVALID_INPUT"}), True
+    return _canonical_json({"status": "UNKNOWN_TOOL"}), True
 
 
-@function_tool
-def inspect_reference(
-    context: RunContextWrapper[AgentToolRuntime], reference_document_id: str
-) -> str:
-    """Read one bounded Operational Knowledge excerpt from this retrieval run.
+def _korean_text(source: Mapping[str, Any], field_name: str) -> Dict[str, str]:
+    """Return ``{field_ko: text}`` when the draft carries a Korean rendering."""
 
-    Args:
-        reference_document_id: Exact ReferenceDocument ID from the catalog.
+    korean = source.get(f"{field_name}_ko")
+    return {f"{field_name}_ko": korean} if korean else {}
+
+
+def _korean_items(source: Mapping[str, Any], field_name: str) -> Dict[str, List[str]]:
+    """Return ``{field_ko: items}`` only when it lines up with the original.
+
+    A translation is not a claim, so one that does not match item for item is
+    left out, and the Korean rendering falls back to the original text, rather
+    than rejecting an otherwise valid analysis.
     """
 
-    return context.context.inspect_reference(reference_document_id)
+    korean = source.get(f"{field_name}_ko")
+    if korean is None or len(korean) != len(source[field_name]):
+        return {}
+    return {f"{field_name}_ko": list(korean)}
 
 
 @dataclass(frozen=True)
@@ -736,59 +825,144 @@ class AgentModelRunner(Protocol):
         ...
 
 
-class OpenAIAgentsSDKRunner:
-    """One real tool-calling Agent; no shell, web, file, or write tools exist."""
+class AgentModelBudgetExceeded(RuntimeError):
+    """The model run hit a turn, token or time limit before returning a draft."""
 
-    def __init__(self, model_name: Optional[str] = None) -> None:
+
+class AgentModelRefused(RuntimeError):
+    """The model declined the request; no draft exists to validate."""
+
+
+DEFAULT_AGENT_MODEL = "claude-fable-5-2"
+# This model always thinks, and thinking is billed and counted as output. The
+# lowest effort keeps a run inside the per-Incident token and time budget.
+DEFAULT_AGENT_EFFORT = "low"
+AGENT_EFFORT_LEVELS = ("low", "medium", "high", "xhigh", "max")
+
+
+class ClaudeMessagesRunner:
+    """One bounded tool-calling loop on the Claude Messages API.
+
+    The loop runs in this process so that every tool call reads the per-run
+    AgentToolRuntime and the turn, token and time limits stay enforced here.
+    """
+
+    def __init__(
+        self,
+        model_name: Optional[str] = None,
+        *,
+        effort: Optional[str] = None,
+        client: Optional[Any] = None,
+        clock: Callable[[], float] = monotonic,
+    ) -> None:
         self.model_name = model_name or os.environ.get(
-            "AGENT_RCA_MODEL", "gpt-5.6-luna"
+            "AGENT_RCA_MODEL", DEFAULT_AGENT_MODEL
         )
-        # The SDK logs the complete model input on request failures. That input
-        # contains frozen operational Context, so disable this logger and rely
-        # on the platform's content-free Agent Run audit instead.
-        logging.getLogger("openai.agents").disabled = True
-        # Keep the API boundary explicit: the model is constrained by the SDK's
-        # strict structured-output schema before the independent Evidence Gate
-        # validates semantic rules and citations against frozen runtime data.
-        self.output_schema = AgentOutputSchema(
-            AgentRCADraft,
-            strict_json_schema=True,
+        self.effort = effort or os.environ.get(
+            "AGENT_RCA_EFFORT", DEFAULT_AGENT_EFFORT
         )
+        if self.effort not in AGENT_EFFORT_LEVELS:
+            raise ValueError(
+                "Agent effort must be one of " + ", ".join(AGENT_EFFORT_LEVELS)
+            )
+        self._client = client
+        self._clock = clock
+        # The SDK's debug log carries the complete request, which contains
+        # frozen operational Context. Disable it and rely on the platform's
+        # content-free Agent Run audit instead.
+        logging.getLogger("anthropic").disabled = True
+        # The API constrains the final answer to this schema. Limits the API
+        # cannot express (lengths, item counts) are dropped from it and stay
+        # enforced by the draft contract in the independent Evidence Gate.
+        self.output_format: Dict[str, Any] = {
+            "type": "json_schema",
+            "schema": anthropic.transform_schema(AgentRCADraft),
+        }
 
     def run(self, invocation: AgentInvocation) -> AgentModelRun:
-        agent = Agent[AgentToolRuntime](
-            name="Agent RCA Investigator",
-            model=self.model_name,
-            instructions=_AGENT_INSTRUCTIONS,
-            tools=[inspect_evidence, inspect_reference],
-            output_type=self.output_schema,
-            model_settings=ModelSettings(
-                max_tokens=invocation.policy.max_output_tokens,
-                parallel_tool_calls=False,
-                store=False,
-                include_usage=True,
-            ),
-        )
-        result = Runner.run_sync(
-            agent,
-            _agent_input(invocation),
-            context=invocation.tool_runtime,
-            max_turns=invocation.policy.max_turns,
-            run_config=RunConfig(
-                tracing_disabled=True,
-                trace_include_sensitive_data=False,
-                workflow_name="Agent RCA",
-            ),
-        )
-        draft = result.final_output_as(AgentRCADraft).model_dump(mode="json")
-        usage = result.context_wrapper.usage
-        return AgentModelRun(
-            draft=draft,
-            llm_calls=int(getattr(usage, "requests", 0)),
-            input_tokens=int(getattr(usage, "input_tokens", 0)),
-            output_tokens=int(getattr(usage, "output_tokens", 0)),
-            total_tokens=int(getattr(usage, "total_tokens", 0)),
-        )
+        policy = invocation.policy
+        # A failed request is retried once at most: the queue retries the whole
+        # analysis, and the lease has to outlive this run.
+        client = self._client or anthropic.Anthropic(max_retries=1)
+        deadline = self._clock() + policy.max_wall_time_ms / 1000
+        messages: List[Dict[str, Any]] = [
+            {"role": "user", "content": _agent_input(invocation)}
+        ]
+        llm_calls = input_tokens = output_tokens = 0
+
+        def model_run(draft: Mapping[str, Any]) -> AgentModelRun:
+            return AgentModelRun(
+                draft=draft,
+                llm_calls=llm_calls,
+                input_tokens=input_tokens,
+                output_tokens=output_tokens,
+                total_tokens=input_tokens + output_tokens,
+            )
+
+        for _ in range(policy.max_turns):
+            remaining = deadline - self._clock()
+            if remaining <= 0:
+                raise AgentModelBudgetExceeded("Agent wall-time budget was exhausted")
+            response = client.with_options(timeout=remaining).messages.create(
+                model=self.model_name,
+                max_tokens=policy.max_output_tokens,
+                system=_AGENT_INSTRUCTIONS,
+                messages=messages,
+                tools=list(_AGENT_TOOLS),
+                tool_choice={"type": "auto", "disable_parallel_tool_use": True},
+                output_config={"effort": self.effort, "format": self.output_format},
+                # Each turn resends the instructions and the frozen Context.
+                cache_control={"type": "ephemeral"},
+            )
+            llm_calls += 1
+            usage = response.usage
+            input_tokens += (
+                int(usage.input_tokens or 0)
+                + int(usage.cache_creation_input_tokens or 0)
+                + int(usage.cache_read_input_tokens or 0)
+            )
+            output_tokens += int(usage.output_tokens or 0)
+
+            if response.stop_reason == "refusal":
+                raise AgentModelRefused("The model declined the request")
+            if response.stop_reason == "max_tokens":
+                raise AgentModelBudgetExceeded(
+                    "Agent output reached the per-request token limit"
+                )
+            tool_calls = [
+                block for block in response.content if block.type == "tool_use"
+            ]
+            if response.stop_reason == "tool_use" and tool_calls:
+                # Blocks go back unchanged, thinking included.
+                messages.append({"role": "assistant", "content": response.content})
+                results = []
+                for call in tool_calls:
+                    content, is_error = _run_agent_tool(
+                        invocation.tool_runtime, call.name, call.input
+                    )
+                    result = {
+                        "type": "tool_result",
+                        "tool_use_id": call.id,
+                        "content": content,
+                    }
+                    if is_error:
+                        result["is_error"] = True
+                    results.append(result)
+                messages.append({"role": "user", "content": results})
+                continue
+            if response.stop_reason != "end_turn":
+                raise RuntimeError(
+                    f"Agent model stopped with {response.stop_reason}"
+                )
+            answer = next(
+                (block.text for block in response.content if block.type == "text"),
+                "",
+            )
+            draft = json.loads(answer)
+            if not isinstance(draft, dict):
+                raise ValueError("Agent model answer is not a JSON object")
+            return model_run(draft)
+        raise AgentModelBudgetExceeded("Agent turn budget was exhausted")
 
 
 _AGENT_INSTRUCTIONS = """
@@ -827,7 +1001,7 @@ verification_conditions must name the observable Evidence needed to confirm or
 reject the leading hypotheses. Keep accepted remediation advisory. If proof is
 incomplete, return INCONCLUSIVE or PARTIAL. Never claim to have changed any
 system; read_only must be true.
-Use schema_version 1.2.0 for new drafts. For network.policy-denied-dependency,
+Use schema_version 1.3.0 for new drafts. For network.policy-denied-dependency,
 use PARTIAL with the caller Service as entity: Hubble retention is unknown,
 RPC error intervals are aggregate observations, and a unique enforcing policy
 object or individual frontend HTTP request has not been identified. Never
@@ -844,6 +1018,13 @@ observation that would confirm or reject each hypothesis. The status rules
 above are unchanged, so an explanation without inspected positive Evidence is
 unresolved, and a localization candidate is never by itself supporting Evidence
 for a cause.
+Every field ending in _ko is the Korean translation of the field it is named
+after: summary_ko of summary, and each _ko array of its English array with the
+same number of items in the same order. Write the English field first and
+translate it faithfully into natural Korean; add, drop, soften or strengthen
+nothing. Keep Evidence and reference IDs, entity and service names, metric
+names, taxonomy IDs and status values exactly as written in English. The
+English fields remain authoritative.
 """.strip()
 
 
@@ -1489,7 +1670,7 @@ class AgentRCAService:
             gate_failure = (
                 isinstance(error, ContractViolation) and model_run is not None
             )
-            if isinstance(error, MaxTurnsExceeded):
+            if isinstance(error, AgentModelBudgetExceeded):
                 status = "BUDGET_EXHAUSTED"
                 reason_code = "MODEL_BUDGET_EXCEEDED"
             elif isinstance(error, EvidenceGateViolation):
@@ -1565,6 +1746,7 @@ class AgentRCAService:
             root_cause = {
                 "cause_id": root["cause_id"],
                 "summary": root["summary"],
+                **_korean_text(root, "summary"),
                 "entity": entities[root["entity_id"]],
                 "supporting_evidence_ids": list(root["supporting_evidence_ids"]),
                 "reference_document_ids": list(root["reference_document_ids"]),
@@ -1574,6 +1756,7 @@ class AgentRCAService:
                 "rank": item["rank"],
                 "cause_id": item["cause_id"],
                 "summary": item["summary"],
+                **_korean_text(item, "summary"),
                 "entity": entities[item["entity_id"]],
                 "confidence": item["confidence"],
                 "status": item["status"],
@@ -1583,24 +1766,61 @@ class AgentRCAService:
                 ),
                 "reference_document_ids": list(item["reference_document_ids"]),
                 "missing_evidence": list(item["missing_evidence"]),
+                **_korean_items(item, "missing_evidence"),
             }
             for item in draft["hypotheses"]
         ]
-        limitations = list(draft["limitations"])
+        # Platform-added limitations carry their own Korean wording so the two
+        # lists stay aligned item for item.
+        added_limitations: List[Tuple[str, str]] = []
         if root is not None and root["cause_id"] == NETWORK_POLICY_CAUSE:
-            limitations.append(
-                "Observed policy denial and aggregate caller RPC errors identify an affected dependency; "
-                "Hubble retention, individual HTTP-request causation and enforcing policy identity remain unproven."
+            added_limitations.append(
+                (
+                    "Observed policy denial and aggregate caller RPC errors identify an affected dependency; "
+                    "Hubble retention, individual HTTP-request causation and enforcing policy identity remain unproven.",
+                    "관측된 정책 차단과 호출 측 RPC 오류 집계는 영향받은 의존성을 가리킵니다. "
+                    "Hubble 보존 기간, 개별 HTTP 요청과의 인과, 차단을 수행한 정책 객체는 증명되지 않았습니다.",
+                )
             )
         if context["missing_evidence"]:
-            limitations.append("Frozen Context records missing Evidence.")
-        if context["collector_failures"]:
-            limitations.append("One or more Evidence collectors were incomplete.")
-        if audit["knowledge_status"] != "SUCCEEDED":
-            limitations.append(
-                "Operational Knowledge retrieval ended as "
-                f"{audit['knowledge_status']}; runtime Evidence remained authoritative."
+            added_limitations.append(
+                (
+                    "Frozen Context records missing Evidence.",
+                    "Frozen Context에 수집되지 않은 Evidence가 기록되어 있습니다.",
+                )
             )
+        if context["collector_failures"]:
+            added_limitations.append(
+                (
+                    "One or more Evidence collectors were incomplete.",
+                    "하나 이상의 Evidence 수집기가 수집을 완료하지 못했습니다.",
+                )
+            )
+        if audit["knowledge_status"] != "SUCCEEDED":
+            added_limitations.append(
+                (
+                    "Operational Knowledge retrieval ended as "
+                    f"{audit['knowledge_status']}; runtime Evidence remained authoritative.",
+                    "운영 지식 검색이 "
+                    f"{audit['knowledge_status']} 상태로 끝났습니다. 판단 기준은 runtime Evidence입니다.",
+                )
+            )
+        limitations = list(draft["limitations"]) + [
+            english for english, _ in added_limitations
+        ]
+        korean_limitations = _korean_items(draft, "limitations")
+        if korean_limitations:
+            korean_limitations["limitations_ko"] += [
+                korean for _, korean in added_limitations
+            ]
+        remediation = {
+            "suggestions": list(draft["remediation"]["suggestions"]),
+            "verification_conditions": list(
+                draft["remediation"]["verification_conditions"]
+            ),
+            **_korean_items(draft["remediation"], "suggestions"),
+            **_korean_items(draft["remediation"], "verification_conditions"),
+        }
         identity = {
             "agent_run_id": audit["agent_run_id"],
             "decision": draft["decision"],
@@ -1616,7 +1836,7 @@ class AgentRCAService:
             "generated_at": format_time(completed_at),
             "root_cause": root_cause,
             "hypotheses": hypotheses,
-            "remediation": copy.deepcopy(dict(draft["remediation"])),
+            "remediation": remediation,
             "budget": {
                 "applicable": True,
                 "llm_calls": audit["usage"]["llm_calls"],
@@ -1629,11 +1849,17 @@ class AgentRCAService:
             },
             "read_only": True,
             "limitations": limitations,
+            **korean_limitations,
         }
         declared_symptom = symptom is not None and symptom["sli"] != "unspecified"
-        if declared_symptom or fault_localization is not None:
+        if (
+            declared_symptom
+            or fault_localization is not None
+            or draft["schema_version"] == LOCALIZED_REPORT_SCHEMA_VERSION
+        ):
             # Earlier Reports keep their version; only one that carries the
-            # symptom or the localization uses the contract that defines them.
+            # symptom, the localization or Korean prose uses the contract
+            # that defines them.
             report["schema_version"] = LOCALIZED_REPORT_SCHEMA_VERSION
             report["symptom"] = dict(symptom or {"sli": "unspecified"})
             report["fault_localization"] = copy.deepcopy(

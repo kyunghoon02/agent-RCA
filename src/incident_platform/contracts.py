@@ -38,16 +38,15 @@ def _schema_assets() -> Tuple[Dict[str, Dict[str, Any]], Registry]:
 def validate_contract(schema_name: str, instance: Any) -> None:
     """Validate one value and raise a stable domain error on failure."""
 
-    if isinstance(instance, dict) and instance.get("schema_version") == "1.2.0" and schema_name in {
+    if isinstance(instance, dict) and schema_name in {
         "agent-rca-draft.schema.json", "rca-report.schema.json"
     }:
-        schema_name = schema_name.replace(".schema.json", "-v1.2.schema.json")
-    if (
-        isinstance(instance, dict)
-        and instance.get("schema_version") == "1.3.0"
-        and schema_name == "rca-report.schema.json"
-    ):
-        schema_name = "rca-report-v1.3.schema.json"
+        # Each later contract version is a separate frozen file.
+        suffix = {"1.2.0": "-v1.2", "1.3.0": "-v1.3"}.get(
+            instance.get("schema_version")
+        )
+        if suffix is not None:
+            schema_name = schema_name.replace(".schema.json", f"{suffix}.schema.json")
     schemas, registry = _schema_assets()
     try:
         schema = schemas[schema_name]

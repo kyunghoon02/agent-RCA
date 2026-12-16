@@ -629,9 +629,9 @@ _MARKDOWN_LABELS: Dict[str, Dict[str, str]] = {
         "remediation": "조치 제안 (참고용)",
         "recovery": "복구 확인 조건",
         "limitations": "한계",
-        # Only the fixed wording is translated; say so inside the document.
+        # Shown only when some prose had no Korean rendering to use.
         "language_note": (
-            "고정 항목만 한글이며, 분석 중 작성된 문장은 원문 그대로 표시합니다."
+            "한글 번역이 없는 분석 문장은 작성된 원문 그대로 표시합니다."
         ),
     },
 }
@@ -641,8 +641,9 @@ MARKDOWN_LANGUAGES = frozenset(_MARKDOWN_LABELS)
 def render_markdown(report: Mapping[str, Any], *, language: str = "en") -> str:
     """Render a schema-valid RCA Report as safe, stable Markdown.
 
-    ``language`` selects the fixed wording only. Identifiers, enum values and
-    prose written during analysis are rendered exactly as the Report holds them.
+    ``language`` selects the fixed wording, and for prose the ``*_ko`` rendering
+    when the Report carries one. Prose without one is shown as written, and the
+    document then says so. Identifiers and enum values are never translated.
     """
 
     validate_contract("rca-report.schema.json", report)
@@ -653,7 +654,22 @@ def render_markdown(report: Mapping[str, Any], *, language: str = "en") -> str:
     def ids(values: Sequence[str]) -> str:
         return ", ".join(f"`{_markdown_text(item)}`" for item in values) or text["none"]
 
-    lines = [
+    untranslated = []
+
+    def prose(source: Mapping[str, Any], field_name: str) -> Any:
+        """Return the field in the requested language, else as written."""
+
+        original = source[field_name]
+        if language == "en":
+            return original
+        rendering = source.get(f"{field_name}_{language}")
+        if rendering is None:
+            if original:
+                untranslated.append(field_name)
+            return original
+        return rendering
+
+    header = [
         f"# RCA Report: {_markdown_text(report['report_id'])}",
         "",
         f"- {text['incident']}: `{_markdown_text(report['incident_id'])}`",
@@ -661,16 +677,14 @@ def render_markdown(report: Mapping[str, Any], *, language: str = "en") -> str:
         f"- {text['status']}: `{_markdown_text(report['status'])}`",
         f"- {text['generated_at']}: `{_markdown_text(report['generated_at'])}`",
     ]
-    if "language_note" in text:
-        lines.extend(["", f"> {text['language_note']}"])
-    lines.extend(["", f"## {text['root_cause']}", ""])
+    lines = ["", f"## {text['root_cause']}", ""]
     if report["root_cause"] is None:
         lines.append(text["no_root_cause"])
     else:
         root = report["root_cause"]
         lines.extend(
             [
-                _markdown_text(root["summary"]),
+                _markdown_text(prose(root, "summary")),
                 "",
                 f"{text['taxonomy_id']}: `{_markdown_text(root['cause_id'])}`",
                 "",
@@ -742,7 +756,8 @@ def render_markdown(report: Mapping[str, Any], *, language: str = "en") -> str:
     for hypothesis in report["hypotheses"]:
         lines.extend(
             [
-                f"### {hypothesis['rank']}. {_markdown_text(hypothesis['summary'])}",
+                f"### {hypothesis['rank']}. "
+                f"{_markdown_text(prose(hypothesis, 'summary'))}",
                 "",
                 f"- {text['status']}: `{_markdown_text(hypothesis['status'])}`",
                 f"- {text['taxonomy_id']}: "
@@ -762,7 +777,7 @@ def render_markdown(report: Mapping[str, Any], *, language: str = "en") -> str:
                 + (
                     "; ".join(
                         _markdown_text(item)
-                        for item in hypothesis["missing_evidence"]
+                        for item in prose(hypothesis, "missing_evidence")
                     )
                     or text["none"]
                 ),
@@ -771,15 +786,18 @@ def render_markdown(report: Mapping[str, Any], *, language: str = "en") -> str:
         )
 
     lines.extend([f"## {text['remediation']}", ""])
+    remediation = report["remediation"]
     lines.extend(
-        _markdown_list(report["remediation"]["suggestions"], empty=text["none"])
+        _markdown_list(prose(remediation, "suggestions"), empty=text["none"])
     )
     lines.extend(["", f"## {text['recovery']}", ""])
     lines.extend(
         _markdown_list(
-            report["remediation"]["verification_conditions"], empty=text["none"]
+            prose(remediation, "verification_conditions"), empty=text["none"]
         )
     )
     lines.extend(["", f"## {text['limitations']}", ""])
-    lines.extend(_markdown_list(report["limitations"], empty=text["none"]))
-    return "\n".join(lines) + "\n"
+    lines.extend(_markdown_list(prose(report, "limitations"), empty=text["none"]))
+    if untranslated:
+        header.extend(["", f"> {text['language_note']}"])
+    return "\n".join(header + lines) + "\n"

@@ -68,8 +68,17 @@ root cause와 분리해 표시한다. 이 영역의 문구는 한글이고 Viewe
 
 Report 묶음은 저장된 영어 `markdown`과 함께 `markdown_ko`를 반환한다. `markdown_ko`는
 저장하지 않고 조회할 때 저장된 Report JSON에서 다시 렌더링하므로 DB 변경이 없고 과거
-Report에도 적용된다. 제목·항목명·고정 문장만 한글이며, ID와 enum 값, 그리고 Agent나
-결정적 규칙이 분석 중 작성한 문장은 Report에 저장된 원문 그대로다.
+Report에도 적용된다. 제목·항목명·고정 문장은 한글이고 ID와 enum 값은 번역하지 않는다.
+분석 중 작성한 문장은 Report에 `*_ko` 필드(`summary_ko`, `missing_evidence_ko`,
+`suggestions_ko`, `verification_conditions_ko`, `limitations_ko`)가 있으면 그 한글 문장을
+쓰고, 없으면 저장된 원문을 쓴 뒤 문서 머리에 "한글 번역이 없는 분석 문장은 작성된 원문
+그대로 표시합니다."를 넣는다. `*_ko` 필드는 RCA Report v1.3의 선택 필드다. Agent 초안
+v1.3에서는 필수이지만, 영어 목록과 항목 수가 다른 한글 목록은 Report에 싣지 않는다.
+platform이 덧붙이는 한계 문장은 두 언어 문구를 함께 가진다.
+
+Report 탭은 `*_ko` 필드가 하나라도 있는 Report에만 `한국어`/`English` 선택을 보여 주고
+기본값은 한국어다. 선택은 분석 문장에만 적용되며 한글 문장이 없는 항목은 원문으로
+표시한다. 영어 필드가 Evidence Gate가 판정한 원본이고 한글은 그 번역이다.
 
 `EVIDENCE_OBSERVED` event의 `occurred_at`은 Evidence `observed_at`이며 signal이 나타내는
 시각이다. 수집 실행 시각이 아니므로 Incident 생성보다 앞설 수 있다. 같은 event의

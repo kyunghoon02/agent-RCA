@@ -4,9 +4,15 @@ import copy
 import json
 import unittest
 from dataclasses import replace
+from pathlib import Path
 from unittest.mock import patch
 
-from incident_platform.agent_rca import AgentModelRun, _agent_input
+from incident_platform.agent_rca import (
+    AgentModelRun,
+    AgentRCADraft,
+    ClaudeMessagesRunner,
+    _agent_input,
+)
 from incident_platform.contracts import validate_contract
 from incident_platform.errors import ContractViolation
 from incident_platform.fault_localization import (
@@ -21,6 +27,7 @@ from incident_platform.viewer import IncidentViewerQueryService
 import tests.test_downstream_collection as downstream
 from tests.test_agent_rca import (
     AbstainingFakeRunner,
+    PartialProofFakeRunner,
     SuccessfulFakeRunner,
     prepared_repository,
     service,
@@ -60,6 +67,47 @@ class LocalizedAbstainingRunner(AbstainingFakeRunner):
             supporting_evidence_ids=[feature_id],
             missing_evidence=["CPU throttling and rollout history for checkoutservice."],
         )
+        return replace(model_run, draft=draft)
+
+
+def with_korean(draft):
+    """Upgrade a fake draft to the bilingual v1.3 contract."""
+
+    draft = copy.deepcopy(dict(draft))
+    draft["schema_version"] = "1.3.0"
+    if draft["root_cause"] is not None:
+        draft["root_cause"]["summary_ko"] = "런타임 상태와 지표가 워크로드 장애를 뒷받침합니다."
+    for hypothesis in draft["hypotheses"]:
+        hypothesis["summary_ko"] = "호출 측 지연이 오를 때 checkout 응답도 함께 느려졌습니다."
+        hypothesis["missing_evidence_ko"] = [
+            f"부족한 근거 {index}"
+            for index, _ in enumerate(hypothesis["missing_evidence"], start=1)
+        ]
+    remediation = draft["remediation"]
+    remediation["suggestions_ko"] = [
+        f"조치 제안 {index}"
+        for index, _ in enumerate(remediation["suggestions"], start=1)
+    ]
+    remediation["verification_conditions_ko"] = [
+        "워크로드가 Ready가 되고 알림이 해소됩니다."
+        for _ in remediation["verification_conditions"]
+    ]
+    draft["limitations_ko"] = [
+        "Agent는 고정되고 범위가 제한된 Context만 사용했습니다."
+        for _ in draft["limitations"]
+    ]
+    return draft
+
+
+class BilingualAbstainingRunner(LocalizedAbstainingRunner):
+    def __init__(self, change=lambda draft: None) -> None:
+        super().__init__()
+        self.change = change
+
+    def run(self, invocation):
+        model_run = super().run(invocation)
+        draft = with_korean(model_run.draft)
+        self.change(draft)
         return replace(model_run, draft=draft)
 
 
@@ -241,7 +289,7 @@ class LocalizedReportTests(KRCAContextFixture):
         self.assertEqual(detail["reports"][0]["report"], report)
         self.assertEqual(detail["reports"][0]["markdown"], run.markdown)
 
-    def test_korean_markdown_translates_fixed_wording_and_nothing_else(self):
+    def test_korean_markdown_shows_untranslated_prose_as_written(self):
         run = self.run_agent(LocalizedAbstainingRunner())
         korean = render_markdown(run.report, language="ko")
 
@@ -255,7 +303,7 @@ class LocalizedReportTests(KRCAContextFixture):
             "- 전파 경로: `frontend::POST` → `checkoutservice::PlaceOrder`",
             "- 원인 분류 ID: 미등록",
             "- 반박하는 Evidence: 없음",
-            "분석 중 작성된 문장은 원문 그대로 표시합니다.",
+            "> 한글 번역이 없는 분석 문장은 작성된 원문 그대로 표시합니다.",
         ):
             self.assertIn(expected, korean)
         # Identifiers, enum values and analysis prose stay as the Report holds them.
@@ -320,6 +368,87 @@ class LocalizedReportTests(KRCAContextFixture):
         self.assertEqual(self.incidents.get(self.incident_id)["status"], "FAILED")
 
 
+class BilingualReportTests(KRCAContextFixture):
+    def run_agent(self, runner):
+        return service(self.incidents, runner).run(
+            self.incident_id,
+            context_id=self.context["context_id"],
+            generated_at=self.now,
+        )
+
+    def test_korean_prose_is_stored_beside_the_original_and_rendered(self):
+        run = self.run_agent(BilingualAbstainingRunner())
+        report = run.report
+        (hypothesis,) = report["hypotheses"]
+
+        self.assertEqual(report["schema_version"], "1.3.0")
+        self.assertEqual(
+            hypothesis["summary"],
+            "Checkout responses slowed while its caller's latency rose with it.",
+        )
+        self.assertEqual(
+            hypothesis["summary_ko"],
+            "호출 측 지연이 오를 때 checkout 응답도 함께 느려졌습니다.",
+        )
+        self.assertEqual(hypothesis["missing_evidence_ko"], ["부족한 근거 1"])
+        self.assertEqual(report["remediation"]["suggestions_ko"], [])
+        self.assertEqual(
+            report["remediation"]["verification_conditions_ko"],
+            ["워크로드가 Ready가 되고 알림이 해소됩니다."],
+        )
+        validate_contract("rca-report.schema.json", report)
+
+        # English is unchanged by the Korean prose and carries none of it.
+        self.assertNotIn("호출 측", run.markdown)
+        self.assertIn(f"### 1. {hypothesis['summary']}", run.markdown)
+
+        korean = render_markdown(report, language="ko")
+        self.assertIn(f"### 1. {hypothesis['summary_ko']}", korean)
+        self.assertIn("- 부족한 근거: 부족한 근거 1", korean)
+        self.assertIn("- 워크로드가 Ready가 되고 알림이 해소됩니다.", korean)
+        self.assertIn("- Agent는 고정되고 범위가 제한된 Context만 사용했습니다.", korean)
+        self.assertNotIn(hypothesis["summary"], korean)
+        self.assertNotIn("원문 그대로 표시합니다", korean)
+        self.assertEqual(len(korean.splitlines()), len(run.markdown.splitlines()))
+
+        detail = IncidentViewerQueryService(self.incidents).get_incident_detail(
+            self.incident_id
+        )
+        validate_contract("viewer-incident-detail.schema.json", detail)
+        self.assertEqual(detail["reports"][0]["markdown_ko"], korean)
+        self.assertEqual(detail["reports"][0]["markdown"], run.markdown)
+
+    def test_misaligned_translation_is_dropped_not_rejected(self):
+        def drop_one(draft):
+            draft["hypotheses"][0]["missing_evidence_ko"] = []
+            draft["limitations_ko"] = draft["limitations_ko"] + ["짝이 없는 문장"]
+
+        run = self.run_agent(BilingualAbstainingRunner(drop_one))
+        (hypothesis,) = run.report["hypotheses"]
+
+        self.assertEqual(self.incidents.get(self.incident_id)["status"], "REPORTED")
+        self.assertNotIn("missing_evidence_ko", hypothesis)
+        self.assertNotIn("limitations_ko", run.report)
+        self.assertIn("summary_ko", hypothesis)
+        korean = render_markdown(run.report, language="ko")
+        self.assertIn(
+            "- 부족한 근거: CPU throttling and rollout history for checkoutservice.",
+            korean,
+        )
+        self.assertIn("> 한글 번역이 없는 분석 문장은 작성된 원문 그대로 표시합니다.", korean)
+        self.assertNotIn("짝이 없는 문장", korean)
+
+    def test_current_draft_contract_requires_the_korean_fields(self):
+        def forget(draft):
+            del draft["hypotheses"][0]["summary_ko"]
+
+        with self.assertRaises(ContractViolation) as raised:
+            self.run_agent(BilingualAbstainingRunner(forget))
+
+        self.assertEqual(raised.exception.reason_code, "GATE_DRAFT_CONTRACT_INVALID")
+        self.assertEqual(self.incidents.get(self.incident_id)["status"], "FAILED")
+
+
 class UndeclaredSymptomTests(KRCAContextFixture):
     payload = staticmethod(plain_payload)
 
@@ -353,6 +482,93 @@ class SymptomAndContractTests(unittest.TestCase):
         self.assertEqual(
             incident_symptom(incident({"alertname": "SlowResponses"})),
             {"sli": "unspecified"},
+        )
+
+    def test_model_output_schema_matches_the_bilingual_draft_contract(self):
+        output_format = ClaudeMessagesRunner("offline-schema-check").output_format
+        generated = AgentRCADraft.model_json_schema()
+        frozen = json.loads(
+            (
+                Path(__file__).resolve().parents[1]
+                / "contracts/schemas/agent-rca-draft-v1.3.schema.json"
+            ).read_text(encoding="utf-8")
+        )
+
+        self.assertIs(output_format["schema"]["additionalProperties"], False)
+        self.assertIn("summary_ko", output_format["schema"]["$defs"]["DraftHypothesis"]["required"])
+        self.assertEqual(generated["properties"]["schema_version"]["const"], "1.3.0")
+        self.assertEqual(set(generated["required"]), set(frozen["required"]))
+        for generated_name, frozen_name in (
+            ("DraftRootCause", "rootCause"),
+            ("DraftHypothesis", "hypothesis"),
+            ("DraftRemediation", "remediation"),
+        ):
+            self.assertEqual(
+                set(generated["$defs"][generated_name]["required"]),
+                set(frozen["$defs"][frozen_name]["required"]),
+            )
+        for name in ("suggestions_ko", "verification_conditions_ko"):
+            self.assertEqual(
+                generated["$defs"]["DraftRemediation"]["properties"][name]["maxItems"],
+                frozen["$defs"]["remediation"]["properties"][name]["maxItems"],
+            )
+
+    def test_bilingual_draft_without_localization_reports_a_proven_cause(self):
+        class BilingualProvenRunner(SuccessfulFakeRunner):
+            def run(self, invocation):
+                model_run = super().run(invocation)
+                return replace(model_run, draft=with_korean(model_run.draft))
+
+        repository, incident_id, context_id = prepared_repository()
+        run = service(repository, BilingualProvenRunner()).run(
+            incident_id, context_id=context_id
+        )
+
+        self.assertEqual(run.report["schema_version"], "1.3.0")
+        self.assertEqual(run.report["status"], "conclusive")
+        self.assertEqual(run.report["symptom"], {"sli": "unspecified"})
+        self.assertIsNone(run.report["fault_localization"])
+        self.assertEqual(
+            run.report["root_cause"]["summary_ko"],
+            "런타임 상태와 지표가 워크로드 장애를 뒷받침합니다.",
+        )
+        self.assertEqual(run.report["remediation"]["suggestions_ko"], ["조치 제안 1"])
+        korean = render_markdown(run.report, language="ko")
+        self.assertIn("런타임 상태와 지표가 워크로드 장애를 뒷받침합니다.", korean)
+        self.assertIn("- 조치 제안 1", korean)
+        self.assertNotIn("원문 그대로 표시합니다", korean)
+
+    def test_platform_added_limitations_stay_aligned_in_both_languages(self):
+        class BilingualPartialRunner(PartialProofFakeRunner):
+            def run(self, invocation):
+                model_run = super().run(invocation)
+                return replace(model_run, draft=with_korean(model_run.draft))
+
+        repository, incident_id, context_id = prepared_repository(
+            collector_failures=(
+                {
+                    "collector": "kubernetes",
+                    "error": "bounded Event coverage was partial",
+                },
+            )
+        )
+        report = (
+            service(repository, BilingualPartialRunner())
+            .run(incident_id, context_id=context_id)
+            .report
+        )
+
+        self.assertEqual(len(report["limitations"]), len(report["limitations_ko"]))
+        self.assertEqual(
+            report["limitations"][-1],
+            "One or more Evidence collectors were incomplete.",
+        )
+        self.assertEqual(
+            report["limitations_ko"][-1],
+            "하나 이상의 Evidence 수집기가 수집을 완료하지 못했습니다.",
+        )
+        self.assertNotIn(
+            "원문 그대로 표시합니다", render_markdown(report, language="ko")
         )
 
     def test_report_without_symptom_or_localization_keeps_its_contract(self):

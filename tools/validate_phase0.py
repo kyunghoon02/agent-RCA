@@ -1336,7 +1336,7 @@ def validate_incident_platform_manifest() -> None:
         },
         "agent_worker": {
             "enabled": True,
-            "model": "gpt-5.6-luna",
+            "model": "claude-fable-5-2",
             "poll_interval_seconds": 2,
             "lease_seconds": 180,
             "max_attempts": 3,
@@ -1350,7 +1350,7 @@ def validate_incident_platform_manifest() -> None:
             "max_llm_calls": 6,
             "max_tool_calls": 12,
             "max_evidence_candidates": 8,
-            "max_output_tokens": 2000,
+            "max_output_tokens": 4000,
             "max_wall_time_ms": 60000,
         },
     }
@@ -1761,13 +1761,13 @@ def validate_incident_platform_manifest() -> None:
         )
         != "300"
         or agent_env.get("AGENT_WORKER_METRICS_PORT", {}).get("value") != "9090"
-        or agent_env.get("AGENT_RCA_MODEL", {}).get("value") != "gpt-5.6-luna"
+        or agent_env.get("AGENT_RCA_MODEL", {}).get("value") != "claude-fable-5-2"
         or agent_env.get("AGENT_RCA_MAX_TOOL_CALLS", {}).get("value") != "12"
         or agent_env.get("AGENT_RCA_MAX_EVIDENCE_CANDIDATES", {}).get("value")
         != "8"
         or agent_env.get("AGENT_RCA_MAX_WALL_TIME_MS", {}).get("value")
         != "60000"
-        or agent_env.get("OPENAI_API_KEY", {})
+        or agent_env.get("ANTHROPIC_API_KEY", {})
         .get("valueFrom", {})
         .get("secretKeyRef")
         != {"name": "incident-agent-auth", "key": "api-key"}

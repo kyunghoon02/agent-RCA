@@ -4,6 +4,7 @@ import copy
 import hashlib
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from tools.run_evaluation_matrix import MatrixError
 from tools.verify_structured_output_evaluation import (
@@ -37,7 +38,17 @@ class StructuredOutputEvaluationTests(unittest.TestCase):
         boundary = registration["implementation_boundary"]
         runtime_path = Path(__file__).resolve().parents[1] / boundary["agent_runtime_path"]
         boundary["agent_runtime_sha256"] = hashlib.sha256(runtime_path.read_bytes()).hexdigest()
-        result = verify_current_boundary(registration)
+        # The registered SDK versions belong to the historical evaluation; the
+        # current runtime does not install them.
+        registered = {
+            "openai-agents": boundary["agents_sdk_version"],
+            "openai": boundary["openai_sdk_version"],
+        }
+        with mock.patch(
+            "tools.verify_structured_output_evaluation.importlib.metadata.version",
+            side_effect=registered.__getitem__,
+        ):
+            result = verify_current_boundary(registration)
 
         self.assertEqual(result["status"], "BOUNDARY_VERIFIED")
         self.assertTrue(result["strict_json_schema"])

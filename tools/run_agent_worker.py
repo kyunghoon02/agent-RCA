@@ -20,7 +20,7 @@ from incident_platform.agent_rca import (
     AgentRCAPolicy,
     AgentRCAService,
     AgentRCAServiceRun,
-    OpenAIAgentsSDKRunner,
+    ClaudeMessagesRunner,
 )
 from incident_platform.incident_work import (
     IncidentAnalysisWorkClaim,
@@ -221,7 +221,7 @@ class AgentWorkerRuntimeConfig:
             ),
             metrics_host=os.environ.get("AGENT_WORKER_METRICS_HOST", "0.0.0.0"),
             metrics_port=int(os.environ.get("AGENT_WORKER_METRICS_PORT", "9090")),
-            model_name=os.environ.get("AGENT_RCA_MODEL", "gpt-5.6-luna"),
+            model_name=os.environ.get("AGENT_RCA_MODEL", "claude-fable-5-2"),
             max_turns=int(os.environ.get("AGENT_RCA_MAX_TURNS", "6")),
             max_llm_calls=int(os.environ.get("AGENT_RCA_MAX_LLM_CALLS", "6")),
             max_tool_calls=int(os.environ.get("AGENT_RCA_MAX_TOOL_CALLS", "12")),
@@ -229,7 +229,7 @@ class AgentWorkerRuntimeConfig:
                 os.environ.get("AGENT_RCA_MAX_EVIDENCE_CANDIDATES", "8")
             ),
             max_output_tokens=int(
-                os.environ.get("AGENT_RCA_MAX_OUTPUT_TOKENS", "2000")
+                os.environ.get("AGENT_RCA_MAX_OUTPUT_TOKENS", "4000")
             ),
             max_wall_time_ms=int(
                 os.environ.get("AGENT_RCA_MAX_WALL_TIME_MS", "60000")
@@ -655,8 +655,8 @@ def start_metrics_server(
 def build_worker(
     config: AgentWorkerRuntimeConfig,
 ) -> tuple[AgentWorker, IncidentWorkQueueTelemetryRepository]:
-    if not os.environ.get("OPENAI_API_KEY", "").strip():
-        raise ValueError("OPENAI_API_KEY is required")
+    if not os.environ.get("ANTHROPIC_API_KEY", "").strip():
+        raise ValueError("ANTHROPIC_API_KEY is required")
     connect = _postgres_connection_factory(config)
     apply_migrations(connect)
     # The worker polls every few seconds; keep one connection across polls.
@@ -671,7 +671,7 @@ def build_worker(
     service = AgentRCAService(
         incident_repository,
         BoundedKnowledgeRetriever(knowledge_repository),
-        OpenAIAgentsSDKRunner(config.model_name),
+        ClaudeMessagesRunner(config.model_name),
         policy=config.policy(),
     )
     queue_telemetry = PostgreSQLIncidentWorkQueueTelemetryRepository(
