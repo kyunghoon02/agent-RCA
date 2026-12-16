@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import atexit
 import json
 import os
 import signal
@@ -19,7 +20,7 @@ from incident_platform.agent_rca import (
     AgentRCAPolicy,
     AgentRCAService,
     AgentRCAServiceRun,
-    OpenAIAgentsSDKRunner,
+    ClaudeMessagesRunner,
 )
 from incident_platform.incident_work import (
     IncidentAnalysisWorkClaim,
@@ -35,9 +36,12 @@ from incident_platform.knowledge import (
     GitReferenceDocumentRepository,
 )
 from incident_platform.postgresql import (
+    ANALYSIS_WORK_CHANNEL,
     PostgreSQLIncidentAnalysisWorkRepository,
     PostgreSQLIncidentRepository,
     PostgreSQLIncidentWorkQueueTelemetryRepository,
+    ReusableConnectionFactory,
+    WorkNotificationListener,
     apply_migrations,
 )
 
@@ -114,6 +118,7 @@ class AgentWorkerRuntimeConfig:
     postgres_database: str
     postgres_username: str
     postgres_password: str
+    idle_poll_interval_seconds: float = 30.0
 
     def __post_init__(self) -> None:
         validate_claim_request(
@@ -124,6 +129,11 @@ class AgentWorkerRuntimeConfig:
         )
         if not 0.5 <= self.poll_interval_seconds <= 60:
             raise ValueError("Agent worker poll interval must be between 0.5 and 60")
+        if not self.poll_interval_seconds <= self.idle_poll_interval_seconds <= 300:
+            raise ValueError(
+                "Agent worker idle poll interval must be between the poll "
+                "interval and 300"
+            )
         if self.run_once != (self.target_incident_id is not None):
             raise ValueError(
                 "AGENT_WORKER_RUN_ONCE and AGENT_WORKER_TARGET_INCIDENT_ID "
@@ -191,6 +201,9 @@ class AgentWorkerRuntimeConfig:
             poll_interval_seconds=float(
                 os.environ.get("AGENT_WORKER_POLL_INTERVAL_SECONDS", "2")
             ),
+            idle_poll_interval_seconds=float(
+                os.environ.get("AGENT_WORKER_IDLE_POLL_INTERVAL_SECONDS", "30")
+            ),
             lease_seconds=int(os.environ.get("AGENT_WORKER_LEASE_SECONDS", "180")),
             max_attempts=int(os.environ.get("AGENT_WORKER_MAX_ATTEMPTS", "3")),
             eligibility_label=os.environ.get(
@@ -208,7 +221,7 @@ class AgentWorkerRuntimeConfig:
             ),
             metrics_host=os.environ.get("AGENT_WORKER_METRICS_HOST", "0.0.0.0"),
             metrics_port=int(os.environ.get("AGENT_WORKER_METRICS_PORT", "9090")),
-            model_name=os.environ.get("AGENT_RCA_MODEL", "gpt-5.6-luna"),
+            model_name=os.environ.get("AGENT_RCA_MODEL", "claude-fable-5-2"),
             max_turns=int(os.environ.get("AGENT_RCA_MAX_TURNS", "6")),
             max_llm_calls=int(os.environ.get("AGENT_RCA_MAX_LLM_CALLS", "6")),
             max_tool_calls=int(os.environ.get("AGENT_RCA_MAX_TOOL_CALLS", "12")),
@@ -216,7 +229,7 @@ class AgentWorkerRuntimeConfig:
                 os.environ.get("AGENT_RCA_MAX_EVIDENCE_CANDIDATES", "8")
             ),
             max_output_tokens=int(
-                os.environ.get("AGENT_RCA_MAX_OUTPUT_TOKENS", "2000")
+                os.environ.get("AGENT_RCA_MAX_OUTPUT_TOKENS", "4000")
             ),
             max_wall_time_ms=int(
                 os.environ.get("AGENT_RCA_MAX_WALL_TIME_MS", "60000")
@@ -642,10 +655,13 @@ def start_metrics_server(
 def build_worker(
     config: AgentWorkerRuntimeConfig,
 ) -> tuple[AgentWorker, IncidentWorkQueueTelemetryRepository]:
-    if not os.environ.get("OPENAI_API_KEY", "").strip():
-        raise ValueError("OPENAI_API_KEY is required")
-    connection_factory = _postgres_connection_factory(config)
-    apply_migrations(connection_factory)
+    if not os.environ.get("ANTHROPIC_API_KEY", "").strip():
+        raise ValueError("ANTHROPIC_API_KEY is required")
+    connect = _postgres_connection_factory(config)
+    apply_migrations(connect)
+    # The worker polls every few seconds; keep one connection across polls.
+    connection_factory = ReusableConnectionFactory(connect)
+    atexit.register(connection_factory.close)
     incident_repository = PostgreSQLIncidentRepository(connection_factory)
     work_repository = PostgreSQLIncidentAnalysisWorkRepository(connection_factory)
     knowledge_repository = GitReferenceDocumentRepository(
@@ -655,13 +671,35 @@ def build_worker(
     service = AgentRCAService(
         incident_repository,
         BoundedKnowledgeRetriever(knowledge_repository),
-        OpenAIAgentsSDKRunner(config.model_name),
+        ClaudeMessagesRunner(config.model_name),
         policy=config.policy(),
     )
     queue_telemetry = PostgreSQLIncidentWorkQueueTelemetryRepository(
         connection_factory
     )
     return AgentWorker(config, work_repository, service), queue_telemetry
+
+
+def build_work_listener(
+    config: AgentWorkerRuntimeConfig,
+) -> WorkNotificationListener:
+    # LISTEN is session state, so the listener owns a connection of its own.
+    return WorkNotificationListener(
+        _postgres_connection_factory(config),
+        (ANALYSIS_WORK_CHANNEL,),
+        on_state_change=_report_listener_state,
+    )
+
+
+def _report_listener_state(unavailable_reason: str | None) -> None:
+    if unavailable_reason is None:
+        record = {"status": "WORK_LISTENER_READY"}
+    else:
+        record = {
+            "status": "WORK_LISTENER_UNAVAILABLE",
+            "error_code": unavailable_reason,
+        }
+    print(json.dumps(record, sort_keys=True), flush=True)
 
 
 def main() -> int:
@@ -701,14 +739,25 @@ def main() -> int:
         metrics_server.server_close()
         return 0 if result["status"] == "PROCESSED" else 1
 
+    listener = build_work_listener(config)
     try:
         while not stop.is_set():
             result = worker.process_one()
             metrics.observe(result, observed_at=datetime.now(UTC))
             if result["status"] not in {"IDLE", "RATE_LIMITED", "CIRCUIT_OPEN"} or result.get("reaped"):
                 print(json.dumps(result, sort_keys=True), flush=True)
-            stop.wait(config.poll_interval_seconds)
+            if result["status"] == "IDLE":
+                # Nothing to do: sleep until work is announced. The idle
+                # interval bounds how late expired leases are picked up.
+                listener.wait(
+                    stop,
+                    idle_seconds=config.idle_poll_interval_seconds,
+                    retry_seconds=config.poll_interval_seconds,
+                )
+            else:
+                stop.wait(config.poll_interval_seconds)
     finally:
+        listener.close()
         metrics_server.shutdown()
         metrics_server.server_close()
     return 0

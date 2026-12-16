@@ -13,11 +13,16 @@ from typing import Any, Dict, Mapping, Optional, Sequence, Tuple
 from .contracts import validate_contract
 from .deterministic import DeterministicDecision, RuleEvaluation
 from .errors import ContractViolation
+from .network_policy import NETWORK_POLICY_CAUSE
 
 
 _FAILED_COLLECTOR_STATUSES = frozenset({"PARTIAL", "FAILED", "TIMED_OUT"})
 
 _REMEDIATION_CATALOG = {
+    "network.policy-denied-dependency": {
+        "suggestions": ("Review policies affecting the registered dependency through the deployment source of truth; do not remove policies blindly.",),
+        "verification_conditions": ("The registered caller RPC succeeds and matching policy denials stop during a reviewed recovery window.",),
+    },
     "kubernetes.container-oomkilled": {
         "suggestions": (
             "Review the workload memory request and limit, then apply an approved "
@@ -313,7 +318,7 @@ class FastPathReportBuilder:
             }
 
         failures = context["collector_failures"]
-        if failures:
+        if failures or decision.root_cause_id == NETWORK_POLICY_CAUSE:
             status = "partial"
         elif decision.status == "PROVEN":
             status = "conclusive"
@@ -330,6 +335,8 @@ class FastPathReportBuilder:
             f"Collector {failure['collector']} was incomplete: {failure['error']}"
             for failure in failures
         )
+        if decision.root_cause_id == NETWORK_POLICY_CAUSE:
+            limitations.append("Hubble retention is unknown; aggregate RPC errors do not establish a unique policy object or individual HTTP-request cause.")
         if decision.status == "ABSTAIN":
             limitations.append(
                 "The available Evidence did not satisfy a complete deterministic rule."
@@ -347,7 +354,9 @@ class FastPathReportBuilder:
             "evidence_ids": context["evidence_ids"],
         }
         report = {
-            "schema_version": "1.1.0",
+            "schema_version": "1.2.0" if any(
+                item.get("cause_id") == NETWORK_POLICY_CAUSE for item in hypotheses
+            ) else "1.1.0",
             "report_id": _stable_id("rpt", report_identity),
             "incident_id": incident["incident_id"],
             "context_id": context["context_id"],
@@ -540,98 +549,255 @@ def _markdown_entity(entity: Mapping[str, Any]) -> str:
     )
 
 
-def render_markdown(report: Mapping[str, Any]) -> str:
-    """Render a schema-valid RCA Report as safe, stable Markdown."""
+_MARKDOWN_LABELS: Dict[str, Dict[str, str]] = {
+    "en": {
+        "incident": "Incident",
+        "path": "Path",
+        "status": "Status",
+        "generated_at": "Generated at",
+        "root_cause": "Root cause",
+        "no_root_cause": "No single root cause was proven.",
+        "taxonomy_id": "Taxonomy ID",
+        "unregistered": "Unregistered",
+        "affected_entity": "Affected entity",
+        "supporting_evidence": "Supporting Evidence",
+        "contradicting_evidence": "Contradicting Evidence",
+        "operational_references": "Operational References",
+        "missing_evidence": "Missing Evidence",
+        "none": "None",
+        "symptom": "Symptom",
+        "breached_indicator": "Breached indicator",
+        "fault_localization": "Fault localization",
+        "localization_note": (
+            "Propagation ranking of where the symptom originates. A candidate "
+            "is a place to investigate, not a proven cause."
+        ),
+        "method": "Method",
+        "alerting_api": "Alerting API",
+        "result": "Result",
+        "candidate": "Candidate",
+        "entity": "Entity",
+        "entity_not_frozen": "Not in the frozen Context",
+        "propagation_score": "Propagation score",
+        "propagation_path": "Path",
+        "failure_rate": "failure rate",
+        "latency": "latency",
+        "localization_evidence": "Evidence",
+        "no_candidate": "No downstream candidate was retained.",
+        "hypotheses": "Hypotheses",
+        "confidence": "Confidence encoding",
+        "remediation": "Advisory remediation",
+        "recovery": "Recovery verification",
+        "limitations": "Limitations",
+    },
+    "ko": {
+        "incident": "Incident",
+        "path": "분석 경로",
+        "status": "상태",
+        "generated_at": "생성 시각",
+        "root_cause": "근본 원인",
+        "no_root_cause": "단일 근본 원인이 증명되지 않았습니다.",
+        "taxonomy_id": "원인 분류 ID",
+        "unregistered": "미등록",
+        "affected_entity": "영향받은 Entity",
+        "supporting_evidence": "뒷받침하는 Evidence",
+        "contradicting_evidence": "반박하는 Evidence",
+        "operational_references": "운영 참고 문서",
+        "missing_evidence": "부족한 근거",
+        "none": "없음",
+        "symptom": "증상",
+        "breached_indicator": "위반된 지표",
+        "fault_localization": "진원지 후보",
+        "localization_note": (
+            "증상이 시작된 위치를 API 전파 순위로 추정한 결과입니다. 후보는 "
+            "조사할 위치이며 증명된 원인이 아닙니다."
+        ),
+        "method": "방법",
+        "alerting_api": "알림이 발생한 API",
+        "result": "결과",
+        "candidate": "후보",
+        "entity": "Entity",
+        "entity_not_frozen": "Frozen Context에 없음",
+        "propagation_score": "전파 점수",
+        "propagation_path": "전파 경로",
+        "failure_rate": "오류율",
+        "latency": "지연",
+        "localization_evidence": "근거 Evidence",
+        "no_candidate": "순위에 오른 하위 서비스가 없습니다.",
+        "hypotheses": "가설",
+        "confidence": "신뢰도 값",
+        "remediation": "조치 제안 (참고용)",
+        "recovery": "복구 확인 조건",
+        "limitations": "한계",
+        # Shown only when some prose had no Korean rendering to use.
+        "language_note": (
+            "한글 번역이 없는 분석 문장은 작성된 원문 그대로 표시합니다."
+        ),
+    },
+}
+MARKDOWN_LANGUAGES = frozenset(_MARKDOWN_LABELS)
+
+
+def render_markdown(report: Mapping[str, Any], *, language: str = "en") -> str:
+    """Render a schema-valid RCA Report as safe, stable Markdown.
+
+    ``language`` selects the fixed wording, and for prose the ``*_ko`` rendering
+    when the Report carries one. Prose without one is shown as written, and the
+    document then says so. Identifiers and enum values are never translated.
+    """
 
     validate_contract("rca-report.schema.json", report)
-    lines = [
+    if language not in _MARKDOWN_LABELS:
+        raise ValueError(f"unsupported RCA Report language: {language}")
+    text = _MARKDOWN_LABELS[language]
+
+    def ids(values: Sequence[str]) -> str:
+        return ", ".join(f"`{_markdown_text(item)}`" for item in values) or text["none"]
+
+    untranslated = []
+
+    def prose(source: Mapping[str, Any], field_name: str) -> Any:
+        """Return the field in the requested language, else as written."""
+
+        original = source[field_name]
+        if language == "en":
+            return original
+        rendering = source.get(f"{field_name}_{language}")
+        if rendering is None:
+            if original:
+                untranslated.append(field_name)
+            return original
+        return rendering
+
+    header = [
         f"# RCA Report: {_markdown_text(report['report_id'])}",
         "",
-        f"- Incident: `{_markdown_text(report['incident_id'])}`",
-        f"- Path: `{_markdown_text(report['path'])}`",
-        f"- Status: `{_markdown_text(report['status'])}`",
-        f"- Generated at: `{_markdown_text(report['generated_at'])}`",
-        "",
-        "## Root cause",
-        "",
+        f"- {text['incident']}: `{_markdown_text(report['incident_id'])}`",
+        f"- {text['path']}: `{_markdown_text(report['path'])}`",
+        f"- {text['status']}: `{_markdown_text(report['status'])}`",
+        f"- {text['generated_at']}: `{_markdown_text(report['generated_at'])}`",
     ]
+    lines = ["", f"## {text['root_cause']}", ""]
     if report["root_cause"] is None:
-        lines.append("No single root cause was proven.")
+        lines.append(text["no_root_cause"])
     else:
         root = report["root_cause"]
-        entity = root["entity"]
         lines.extend(
             [
-                _markdown_text(root["summary"]),
+                _markdown_text(prose(root, "summary")),
                 "",
-                f"Taxonomy ID: `{_markdown_text(root['cause_id'])}`",
+                f"{text['taxonomy_id']}: `{_markdown_text(root['cause_id'])}`",
                 "",
-                f"Affected entity: `{_markdown_entity(entity)}`",
+                f"{text['affected_entity']}: `{_markdown_entity(root['entity'])}`",
                 "",
-                "Supporting Evidence:",
-                *_markdown_list(root["supporting_evidence_ids"]),
+                f"{text['supporting_evidence']}:",
+                *_markdown_list(root["supporting_evidence_ids"], empty=text["none"]),
                 "",
-                "Operational References:",
-                *_markdown_list(root["reference_document_ids"]),
+                f"{text['operational_references']}:",
+                *_markdown_list(root["reference_document_ids"], empty=text["none"]),
             ]
         )
 
-    lines.extend(["", "## Hypotheses", ""])
+    if "symptom" in report:
+        lines.extend(
+            [
+                "",
+                f"## {text['symptom']}",
+                "",
+                f"{text['breached_indicator']}: "
+                f"`{_markdown_text(report['symptom']['sli'])}`",
+            ]
+        )
+    localization = report.get("fault_localization")
+    if localization is not None:
+        alerting = localization["alerting_api"]
+        lines.extend(
+            [
+                "",
+                f"## {text['fault_localization']}",
+                "",
+                text["localization_note"],
+                "",
+                f"- {text['method']}: `{_markdown_text(localization['method'])}`",
+                f"- {text['alerting_api']}: "
+                f"`{_markdown_text(alerting['service'])}::"
+                f"{_markdown_text(alerting['operation'])}`",
+                f"- {text['result']}: `{_markdown_text(localization['status'])}`",
+            ]
+        )
+        for candidate in localization["candidates"]:
+            lines.extend(
+                [
+                    "",
+                    f"### {text['candidate']} {candidate['rank']}: "
+                    f"`{_markdown_text(candidate['api']['service'])}`",
+                    "",
+                    f"- {text['entity']}: "
+                    + (
+                        f"`{_markdown_entity(candidate['entity'])}`"
+                        if candidate["entity"] is not None
+                        else text["entity_not_frozen"]
+                    ),
+                    f"- {text['propagation_score']}: `{candidate['score']}` "
+                    f"({text['failure_rate']} `{candidate['failure_rate_score']}`, "
+                    f"{text['latency']} `{candidate['latency_score']}`)",
+                    f"- {text['propagation_path']}: "
+                    + " → ".join(
+                        f"`{_markdown_text(item)}`" for item in candidate["path"]
+                    ),
+                    f"- {text['localization_evidence']}: "
+                    + ids(candidate["evidence_ids"]),
+                ]
+            )
+        if not localization["candidates"]:
+            lines.extend(["", text["no_candidate"]])
+
+    lines.extend(["", f"## {text['hypotheses']}", ""])
     for hypothesis in report["hypotheses"]:
         lines.extend(
             [
-                f"### {hypothesis['rank']}. {_markdown_text(hypothesis['summary'])}",
+                f"### {hypothesis['rank']}. "
+                f"{_markdown_text(prose(hypothesis, 'summary'))}",
                 "",
-                f"- Status: `{_markdown_text(hypothesis['status'])}`",
-                "- Taxonomy ID: "
+                f"- {text['status']}: `{_markdown_text(hypothesis['status'])}`",
+                f"- {text['taxonomy_id']}: "
                 + (
                     f"`{_markdown_text(hypothesis['cause_id'])}`"
                     if hypothesis["cause_id"] is not None
-                    else "Unregistered"
+                    else text["unregistered"]
                 ),
-                f"- Confidence encoding: `{hypothesis['confidence']}`",
-                "- Supporting Evidence: "
-                + (
-                    ", ".join(
-                        f"`{_markdown_text(item)}`"
-                        for item in hypothesis["supporting_evidence_ids"]
-                    )
-                    or "None"
-                ),
-                "- Contradicting Evidence: "
-                + (
-                    ", ".join(
-                        f"`{_markdown_text(item)}`"
-                        for item in hypothesis["contradicting_evidence_ids"]
-                    )
-                    or "None"
-                ),
-                "- Operational References: "
-                + (
-                    ", ".join(
-                        f"`{_markdown_text(item)}`"
-                        for item in hypothesis["reference_document_ids"]
-                    )
-                    or "None"
-                ),
-                "- Missing Evidence: "
+                f"- {text['confidence']}: `{hypothesis['confidence']}`",
+                f"- {text['supporting_evidence']}: "
+                + ids(hypothesis["supporting_evidence_ids"]),
+                f"- {text['contradicting_evidence']}: "
+                + ids(hypothesis["contradicting_evidence_ids"]),
+                f"- {text['operational_references']}: "
+                + ids(hypothesis["reference_document_ids"]),
+                f"- {text['missing_evidence']}: "
                 + (
                     "; ".join(
                         _markdown_text(item)
-                        for item in hypothesis["missing_evidence"]
+                        for item in prose(hypothesis, "missing_evidence")
                     )
-                    or "None"
+                    or text["none"]
                 ),
                 "",
             ]
         )
 
-    lines.extend(["## Advisory remediation", ""])
-    lines.extend(_markdown_list(report["remediation"]["suggestions"]))
-    lines.extend(["", "## Recovery verification", ""])
+    lines.extend([f"## {text['remediation']}", ""])
+    remediation = report["remediation"]
     lines.extend(
-        _markdown_list(report["remediation"]["verification_conditions"])
+        _markdown_list(prose(remediation, "suggestions"), empty=text["none"])
     )
-    lines.extend(["", "## Limitations", ""])
-    lines.extend(_markdown_list(report["limitations"]))
-    return "\n".join(lines) + "\n"
+    lines.extend(["", f"## {text['recovery']}", ""])
+    lines.extend(
+        _markdown_list(
+            prose(remediation, "verification_conditions"), empty=text["none"]
+        )
+    )
+    lines.extend(["", f"## {text['limitations']}", ""])
+    lines.extend(_markdown_list(prose(report, "limitations"), empty=text["none"]))
+    if untranslated:
+        header.extend(["", f"> {text['language_note']}"])
+    return "\n".join(header + lines) + "\n"

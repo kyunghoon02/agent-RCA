@@ -269,6 +269,7 @@ def test_cases() -> list:
                                         "rca_enabled": "true",
                                         "agent_rca_enabled": "true",
                                         "krca_profile": "checkout-full",
+                                        "sli": "error-rate",
                                     },
                                     "exp_annotations": {
                                         "summary": "Online Boutique checkout failure rate is above 5 percent",
@@ -283,7 +284,132 @@ def test_cases() -> list:
                 ],
             }
         )
+    tests.extend(latency_cases())
     return tests
+
+
+def latency_cases() -> list:
+    """Latency SLI: twice the earlier baseline, above 100 ms, with traffic."""
+
+    scope = {
+        "cluster_id": CLUSTER,
+        "namespace": "online-boutique",
+        "service_name": "frontend",
+        "span_name": "GET /product/{id}",
+    }
+    alert = "OnlineBoutiqueProductDetailHighLatency"
+    firing = {
+        "exp_labels": {
+            "cluster_id": CLUSTER,
+            "namespace": "online-boutique",
+            "service_name": "frontend",
+            "service": "frontend",
+            "severity": "warning",
+            "rca_enabled": "true",
+            "agent_rca_enabled": "true",
+            "krca_profile": "product-detail",
+            "sli": "latency",
+        },
+        "exp_annotations": {
+            "summary": "Online Boutique product detail p95 latency is above twice its earlier baseline",
+            "description": "The remote product detail route has sustained slow responses with active traffic.",
+        },
+    }
+
+    def latency_case(
+        name: str,
+        *,
+        latency: str,
+        baseline: str | None,
+        requests: str = "2+0x80",
+        at: str = "13m",
+        expected: bool = False,
+        route: dict | None = None,
+    ) -> dict:
+        labels = route or scope
+        samples = [
+            metric("agent_rca_api_latency_p95_milliseconds", labels, latency),
+            metric("agent_rca_api_request_rate", labels, requests),
+        ]
+        if baseline is not None:
+            samples.append(
+                metric(
+                    "agent_rca_api_latency_baseline_p95_milliseconds", labels, baseline
+                )
+            )
+        return {
+            "name": name,
+            "interval": "15s",
+            "input_series": samples,
+            "alert_rule_test": [
+                {
+                    "eval_time": at,
+                    "alertname": alert,
+                    "exp_alerts": [firing] if expected else [],
+                }
+            ],
+        }
+
+    # 15-second samples: "80+0x40" covers 0s..10m, so the slowdown starts at
+    # 10m15s and has been held for more than two minutes at 13m.
+    slow = "80+0x40 400+0x40"
+    return [
+        latency_case(
+            "sustained slowdown above twice the earlier baseline fires",
+            latency=slow,
+            baseline="80+0x80",
+            expected=True,
+        ),
+        latency_case(
+            "slowdown shorter than the two-minute hold does not fire",
+            latency="80+0x40 400+0x4 80+0x36",
+            baseline="80+0x80",
+        ),
+        latency_case(
+            "a baseline already raised by the slowdown cannot silence the alert",
+            latency=slow,
+            baseline="80+0x40 400+0x40",
+            expected=True,
+        ),
+        latency_case(
+            "less than twice the earlier baseline does not fire",
+            latency="80+0x40 150+0x40",
+            baseline="80+0x80",
+        ),
+        latency_case(
+            "a fast route that doubles below 100 ms does not fire",
+            latency="20+0x40 60+0x40",
+            baseline="20+0x80",
+        ),
+        latency_case(
+            "slow responses without active traffic do not fire",
+            latency=slow,
+            baseline="80+0x80",
+            requests="0.05+0x80",
+        ),
+        latency_case(
+            "a route with no earlier baseline fails closed",
+            latency=slow,
+            baseline=None,
+        ),
+        latency_case(
+            "a route that was always slow does not fire",
+            latency="400+0x80",
+            baseline="400+0x80",
+        ),
+        latency_case(
+            "another route's slowdown does not fire this route's alert",
+            latency=slow,
+            baseline="80+0x80",
+            route={**scope, "span_name": "GET /cart"},
+        ),
+        latency_case(
+            "another cluster's slowdown is excluded",
+            latency=slow,
+            baseline="80+0x80",
+            route={**scope, "cluster_id": "different-cluster"},
+        ),
+    ]
 
 
 def main() -> None:

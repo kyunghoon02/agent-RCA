@@ -8,10 +8,12 @@ import {
   Info,
   Lightbulb,
   Lock,
+  MapPin,
   PauseCircle,
   ShieldQuestion,
   XCircle,
 } from "lucide-react";
+import { useState } from "react";
 import { EmptyState } from "@/components/empty-state";
 import { EntityRefLabel } from "@/components/entity-ref";
 import { Notice } from "@/components/notices";
@@ -21,15 +23,36 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { formatMillis, formatRatio, formatTimestamp } from "@/lib/format";
 import type {
   AgentRunAudit,
+  FaultLocalization,
   Incident,
   IncidentWorkState,
   RcaHypothesis,
   ReportBundle,
 } from "@/lib/types";
 import { deriveDiagnosis, outcomeFromReport } from "@/lib/diagnosis";
+import {
+  hasKoreanProse,
+  proseItems,
+  proseText,
+  type ProseLanguage,
+} from "@/lib/report-language";
 import { isWaitingForAgentRuntime } from "@/lib/work";
 import { cn } from "@/lib/utils";
 import { HypothesisChart } from "./hypothesis-chart";
+
+const SLI_LABEL: Record<NonNullable<ReportBundle["report"]["symptom"]>["sli"], string> = {
+  latency: "지연 시간",
+  "error-rate": "오류율",
+  unspecified: "알림에 명시되지 않음",
+};
+
+const LOCALIZATION_EMPTY: Record<FaultLocalization["status"], string> = {
+  TOP_N_READY: "순위에 오른 하위 서비스가 없습니다.",
+  NO_SUSPICIOUS_DOWNSTREAM:
+    "두드러진 하위 호출이 없어, 이 순위는 알림이 발생한 서비스보다 아래를 가리키지 않습니다.",
+  DRILLDOWN_BUDGET_EXHAUSTED:
+    "서비스 순위를 내기 전에 탐색 한도에 도달했습니다.",
+};
 
 const HYPOTHESIS_TONE: Record<
   RcaHypothesis["status"],
@@ -55,6 +78,7 @@ export function ReportTab({
   onFocusEvidence: (evidenceId: string) => void;
 }) {
   const bundle = reports.at(0);
+  const [chosenLanguage, setChosenLanguage] = useState<ProseLanguage>("ko");
 
   if (!bundle) {
     return (
@@ -63,6 +87,9 @@ export function ReportTab({
   }
 
   const report = bundle.report;
+  // Korean is the default reading language, but only where the Report has it.
+  const bilingual = hasKoreanProse(report);
+  const language: ProseLanguage = bilingual ? chosenLanguage : "en";
   const run = agentRuns.find((item) => item.context_id === report.context_id) ?? agentRuns.at(0);
   const outcome = outcomeFromReport(bundle);
   const isAbstain = outcome === "ABSTAIN";
@@ -79,6 +106,30 @@ export function ReportTab({
               <Lock aria-hidden="true" />
               read-only
             </Badge>
+            {bilingual && (
+              <div
+                role="group"
+                aria-label="Language of the analysis sentences"
+                className="flex items-center gap-1"
+              >
+                {(["ko", "en"] as const).map((option) => (
+                  <button
+                    key={option}
+                    type="button"
+                    aria-pressed={language === option}
+                    onClick={() => setChosenLanguage(option)}
+                    className={cn(
+                      "rounded border px-1.5 py-0.5 text-[11px]",
+                      language === option
+                        ? "border-foreground/40 bg-accent text-foreground"
+                        : "border-border text-muted-foreground hover:bg-accent",
+                    )}
+                  >
+                    {option === "ko" ? "한국어" : "English"}
+                  </button>
+                ))}
+              </div>
+            )}
             <span className="tabular ml-auto text-[11px] text-muted-foreground">
               generated {formatTimestamp(report.generated_at)}
             </span>
@@ -109,7 +160,9 @@ export function ReportTab({
                 <CheckCircle2 className="size-3" aria-hidden="true" />
                 Root cause
               </h3>
-              <p className="mt-1 text-sm leading-relaxed">{report.root_cause.summary}</p>
+              <p className="mt-1 text-sm leading-relaxed">
+                {proseText(report.root_cause.summary, report.root_cause.summary_ko, language)}
+              </p>
               {report.root_cause.cause_id && (
                 <p className="mt-1 font-mono text-[11px] text-status-success">
                   {report.root_cause.cause_id}
@@ -137,6 +190,14 @@ export function ReportTab({
             </section>
           )}
 
+          {report.symptom && (
+            <SymptomSection
+              symptom={report.symptom}
+              localization={report.fault_localization ?? null}
+              onFocusEvidence={onFocusEvidence}
+            />
+          )}
+
           <section>
             <h3 className="mb-1.5 text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
               Ranked hypotheses ({report.hypotheses.length})
@@ -153,6 +214,7 @@ export function ReportTab({
                   <li key={hypothesis.rank}>
                     <HypothesisCard
                       hypothesis={hypothesis}
+                      language={language}
                       onFocusEvidence={onFocusEvidence}
                     />
                   </li>
@@ -173,8 +235,12 @@ export function ReportTab({
                 <p className="mt-1.5 text-xs text-muted-foreground">None proposed.</p>
               ) : (
                 <ul className="mt-1.5 flex list-disc flex-col gap-1 pl-4 text-xs">
-                  {report.remediation.suggestions.map((suggestion) => (
-                    <li key={suggestion}>{suggestion}</li>
+                  {proseItems(
+                    report.remediation.suggestions,
+                    report.remediation.suggestions_ko,
+                    language,
+                  ).map((suggestion, index) => (
+                    <li key={`${index}:${suggestion}`}>{suggestion}</li>
                   ))}
                 </ul>
               )}
@@ -185,8 +251,12 @@ export function ReportTab({
                 Verification conditions
               </h3>
               <ul className="mt-1.5 flex list-disc flex-col gap-1 pl-4 text-xs">
-                {report.remediation.verification_conditions.map((condition) => (
-                  <li key={condition}>{condition}</li>
+                {proseItems(
+                  report.remediation.verification_conditions,
+                  report.remediation.verification_conditions_ko,
+                  language,
+                ).map((condition, index) => (
+                  <li key={`${index}:${condition}`}>{condition}</li>
                 ))}
               </ul>
             </section>
@@ -199,8 +269,8 @@ export function ReportTab({
                 Limitations
               </h3>
               <ul className="mt-1.5 flex list-disc flex-col gap-1 pl-4 text-xs">
-                {report.limitations.map((limitation) => (
-                  <li key={limitation}>{limitation}</li>
+                {proseItems(report.limitations, report.limitations_ko, language).map((limitation, index) => (
+                  <li key={`${index}:${limitation}`}>{limitation}</li>
                 ))}
               </ul>
             </section>
@@ -213,11 +283,111 @@ export function ReportTab({
   );
 }
 
+/**
+ * What was breached and where it most likely starts. The ranking narrows the
+ * search; it is kept visually apart from the root cause because it proves none.
+ */
+function SymptomSection({
+  symptom,
+  localization,
+  onFocusEvidence,
+}: {
+  symptom: NonNullable<ReportBundle["report"]["symptom"]>;
+  localization: FaultLocalization | null;
+  onFocusEvidence: (evidenceId: string) => void;
+}) {
+  return (
+    // The page is declared English; this section's wording is Korean.
+    <section lang="ko" className="rounded border border-border px-3 py-2.5">
+      <h3 className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
+        <MapPin className="size-3" aria-hidden="true" />
+        어디를 볼 것인가
+      </h3>
+      <dl className="mt-1.5 flex flex-wrap gap-x-6 gap-y-1 text-xs">
+        <div>
+          <dt className="text-[11px] text-muted-foreground">위반된 지표</dt>
+          <dd>{SLI_LABEL[symptom.sli]}</dd>
+        </div>
+        {localization && (
+          <div>
+            <dt className="text-[11px] text-muted-foreground">알림이 발생한 API</dt>
+            <dd className="font-mono">
+              {localization.alerting_api.service} · {localization.alerting_api.operation}
+            </dd>
+          </div>
+        )}
+      </dl>
+
+      {localization === null ? (
+        <p className="mt-1.5 text-xs text-muted-foreground">
+          순위를 낼 수 없습니다. Frozen Context에 이 알림에 사용할 호출 경로 지표가
+          없습니다.
+        </p>
+      ) : (
+        <>
+          <p className="mt-1.5 text-[11px] text-muted-foreground">
+            알림이 발생한 API와 오류·지연이 얼마나 함께 움직였는지로 서비스 순위를
+            매겼습니다. 순위에 오른 서비스는 조사할 위치이며 증명된 원인이 아닙니다.
+          </p>
+          {localization.status === "DRILLDOWN_BUDGET_EXHAUSTED" &&
+            localization.candidates.length > 0 && (
+              <p className="mt-1 text-[11px] text-status-warning">
+                탐색 한도에 도달해 더 아래 서비스는 평가하지 못했습니다.
+              </p>
+            )}
+          {localization.candidates.length === 0 ? (
+            <p className="mt-1.5 text-xs">{LOCALIZATION_EMPTY[localization.status]}</p>
+          ) : (
+            <ol className="mt-1.5 flex flex-col gap-1.5">
+              {localization.candidates.map((candidate) => (
+                <li
+                  key={candidate.rank}
+                  className="rounded border border-border bg-surface-sunken px-2.5 py-2"
+                >
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="tabular text-xs font-semibold">#{candidate.rank}</span>
+                    <span className="font-mono text-xs">{candidate.api.service}</span>
+                    <span className="tabular text-[11px] text-muted-foreground">
+                      점수 {candidate.score.toFixed(2)} · 오류율{" "}
+                      {candidate.failure_rate_score.toFixed(2)} · 지연{" "}
+                      {candidate.latency_score.toFixed(2)}
+                    </span>
+                  </div>
+                  <p className="mt-1 break-words font-mono text-[11px] text-muted-foreground">
+                    {candidate.path.join(" → ")}
+                  </p>
+                  <div className="mt-1">
+                    {candidate.entity ? (
+                      <EntityRefLabel entity={candidate.entity} />
+                    ) : (
+                      <span className="text-[11px] text-muted-foreground">
+                        Frozen Context에 이 서비스의 Entity가 없습니다.
+                      </span>
+                    )}
+                  </div>
+                  <EvidenceIdList
+                    label="순위 근거"
+                    ids={candidate.evidence_ids}
+                    onFocus={onFocusEvidence}
+                    tone="neutral"
+                  />
+                </li>
+              ))}
+            </ol>
+          )}
+        </>
+      )}
+    </section>
+  );
+}
+
 function HypothesisCard({
   hypothesis,
+  language,
   onFocusEvidence,
 }: {
   hypothesis: RcaHypothesis;
+  language: ProseLanguage;
   onFocusEvidence: (evidenceId: string) => void;
 }) {
   return (
@@ -251,7 +421,9 @@ function HypothesisCard({
         </div>
       </div>
 
-      <p className="mt-1.5 text-sm leading-relaxed">{hypothesis.summary}</p>
+      <p className="mt-1.5 text-sm leading-relaxed">
+        {proseText(hypothesis.summary, hypothesis.summary_ko, language)}
+      </p>
       <div className="mt-1">
         <EntityRefLabel entity={hypothesis.entity} />
       </div>
@@ -273,8 +445,12 @@ function HypothesisCard({
         <div className="mt-1.5">
           <p className="text-[11px] font-medium text-muted-foreground">Missing Evidence</p>
           <ul className="mt-0.5 flex list-disc flex-col gap-0.5 pl-4 text-[11px] text-muted-foreground">
-            {hypothesis.missing_evidence.map((entry) => (
-              <li key={entry}>{entry}</li>
+            {proseItems(
+              hypothesis.missing_evidence,
+              hypothesis.missing_evidence_ko,
+              language,
+            ).map((entry, index) => (
+              <li key={`${index}:${entry}`}>{entry}</li>
             ))}
           </ul>
         </div>
@@ -292,7 +468,7 @@ function EvidenceIdList({
   label: string;
   ids: string[];
   onFocus: (evidenceId: string) => void;
-  tone: "support" | "contradict";
+  tone: "support" | "contradict" | "neutral";
 }) {
   if (ids.length === 0) return null;
   return (
@@ -306,9 +482,9 @@ function EvidenceIdList({
           title="Open this Evidence item"
           className={cn(
             "rounded border px-1.5 py-0.5 font-mono text-[11px] hover:bg-accent",
-            tone === "support"
-              ? "border-status-success/40 text-status-success"
-              : "border-status-critical/40 text-status-critical",
+            tone === "support" && "border-status-success/40 text-status-success",
+            tone === "contradict" && "border-status-critical/40 text-status-critical",
+            tone === "neutral" && "border-border text-muted-foreground",
           )}
         >
           {id}

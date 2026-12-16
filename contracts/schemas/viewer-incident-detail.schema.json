@@ -25,8 +25,16 @@
         "type": "object", "additionalProperties": false,
         "required": ["report", "markdown"],
         "properties": {
-          "report": {"$ref": "urn:agent-rca:schema:rca-report"},
-          "markdown": {"type": "string", "minLength": 1, "maxLength": 200000}
+          "report": {"oneOf": [
+            {"$ref": "urn:agent-rca:schema:rca-report"},
+            {"$ref": "urn:agent-rca:schema:rca-report-v1.2"},
+            {"$ref": "urn:agent-rca:schema:rca-report-v1.3"}
+          ]},
+          "markdown": {"type": "string", "minLength": 1, "maxLength": 200000},
+          "markdown_ko": {
+            "description": "Korean rendering of the same Report. Only fixed wording is translated.",
+            "type": "string", "minLength": 1, "maxLength": 200000
+          }
         }
       }
     },

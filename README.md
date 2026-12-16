@@ -33,6 +33,42 @@ Incident를 `REPORTED`로 전환한다. 근거 부족을 명시한 `INCONCLUSIVE
 반대로 근거 없는 확정 결론이나 허용되지 않은 인용은 자동 보정하지 않고 거절한다.
 이 경우 Gate rejection 감사 기록을 남기고 Incident를 `FAILED`로 처리한다.
 
+Report는 "왜"와 "어디"를 따로 기록한다. `root_cause`는 위 Gate를 통과한 등록 원인만
+담는다. `fault_localization`은 Frozen Context의 KRCA feature Evidence로 API 전파 순위를
+모델 없이 다시 계산한 결과로, 증상이 시작됐을 가능성이 큰 서비스를 점수·경로·근거
+Evidence와 함께 최대 3개 제시한다. 순위에 오른 서비스는 조사할 위치이며 원인 증명이
+아니다. 그래서 원인을 증명하지 못해 `ABSTAIN`한 Report에도 위반된 지표(`symptom`),
+진원지 후보, 그리고 Agent가 검사한 Evidence로 뒷받침한 순위 가설과 부족한 근거가 남는다.
+feature Evidence가 없거나 알림이 발생한 API를 하나로 특정할 수 없으면 순위를 만들지 않고
+`null`로 기록한다. 이 두 필드는 RCA Report v1.3에만 있으며 v1.1·v1.2 Report는 그대로
+읽는다.
+
+Agent 초안 v1.3은 분석 문장(원인·가설 요약, 부족한 근거, 조치 제안, 복구 확인 조건,
+한계)을 영어와 한글로 함께 쓴다. 한글은 `*_ko` 필드에 담기는 영어 문장의 번역이며,
+Evidence Gate가 판정하는 것은 영어 필드와 ID·상태뿐이다. 항목 수가 영어와 맞지 않는
+한글 목록은 분석을 실패시키지 않고 Report에서 뺀다. 번역이 원문과 같은 뜻인지는 계약이
+확인하지 못한다. 두 언어를 쓰는 만큼 Agent 출력 한도는 4,000 token이다(이전 2,000).
+Viewer API는 영어 Markdown과 함께 한글 Markdown(`markdown_ko`)을 반환하고, Viewer Report
+탭은 한글 문장이 있는 Report에서 한국어/English를 고를 수 있다. 한글 문장이 없는
+항목과 v1.2 이하 Report는 원문 그대로 보여 준다.
+
+Agent 모델은 Claude Fable 5.2(`claude-fable-5-2`)이며 worker가 Claude Messages API를 직접
+호출한다. tool은 `inspect_evidence`, `inspect_reference` 둘뿐이고 tool 호출 루프와 turn·
+token·시간 한도는 worker 안에서 실행한다. 최종 답은 초안 schema로 제한하고, API가 표현하지
+못하는 길이·개수 제한은 Evidence Gate의 초안 계약이 검사한다. 모델 호출부는
+`AgentModelRunner` 인터페이스 뒤에 있어 Gate·계약·Report를 바꾸지 않고 교체할 수 있다.
+실행에는 `ANTHROPIC_API_KEY`가 필요하고, effort 기본값은 `low`이며 `AGENT_RCA_EFFORT`로
+바꾼다. 이 모델은 항상 thinking을 수행하고 그 token도 출력 한도에 포함된다. 모델이 요청을
+거절하면 다른 모델로 넘기지 않고 해당 분석을 실패로 기록한다. `OPENAI_API_KEY`는 운영 지식
+vector 동기화 도구에만 쓰인다.
+
+실제 모델 실행은 `make smoke-agent-rca`로 한 번 확인했다(2026-12-15, effort `low`). Evidence
+2개를 가진 fixture Incident 하나에서 모델 호출 2회·tool 호출 2회, 입력 17,038 token·출력
+1,928 token, 21.9초가 걸렸고 한글 문장을 포함한 v1.3 Report가 Evidence Gate를 통과했다.
+한도(출력 4,000 token, 60초) 안이지만 1회·1건의 측정이며, Evidence가 많은 Incident나 더
+높은 effort에서의 여유는 확인하지 않았다. 아래의 과거 runtime 평가 수치는 이전 모델
+(`gpt-5.6-luna`)로 얻은 것이고 Claude로 재평가하지 않았다.
+
 ## Runtime Walkthrough
 
 아래 세 Viewer 화면은 GCP 검증 환경에서 실제 Incident를 read-only로 조회해 저장한 캡처다.
@@ -191,22 +227,29 @@ Incident만 webhook으로 전달하게 하고, `agent_rca_enabled=true`는 연�
 호출하지 않고 PostgreSQL에 durable work를 먼저 저장하므로, Alertmanager 응답과 Evidence
 수집 실패가 서로 영향을 주지 않는다.
 
-서비스 오류율 Alert는 기존 `5% 초과 + 2분 유지` 조건을 사용한다. 별도
+서비스 오류율 Alert는 기존 `5% 초과 + 2분 유지` 조건을 사용한다. 같은 6개 경로에
+지연 Alert `OnlineBoutique<Route>HighLatency`가 있다. 2분 p95가 100ms를 넘고, 10분 전
+시점의 15분 baseline p95의 2배를 넘고, traffic이 있는 상태가 2분 유지되면 `warning`으로
+발생한다. baseline을 10분 전 값으로 읽는 이유는 지금 판정 중인 느린 요청이 비교 기준을
+끌어올리지 못하게 하기 위해서이며, baseline이 없으면 발생하지 않는다. 100ms와 2배는
+promtool 시나리오로만 검증한 초기값이고 실제 runtime traffic으로 보정하지 않았다. 별도
 `OnlineBoutiqueRecentOOMRestart`는 최근 5분 OOM 종료 시각과 restart count를 확인하고
 Pod → ReplicaSet → Deployment 소유 관계로 Service를 결정한다. 이는 조사 시작 신호이며
 OOM root cause 확정은 여전히 수집된 Evidence와 Gate가 담당한다.
 
 Alert 이름을 원인에 대응시키는 분기는 없으며, 원본 Alert 이름은 현재 모델 입력에도 직접
 포함하지 않는다. Service·namespace와 선택적 `krca_profile` label은 수집·조사 범위를
-결정한다. 다만 확정 가능한 원인 ID는 등록된 세 종류로 제한되므로, 범용적인 미지의 원인
-발견 시스템은 아니다.
+결정한다. `sli` label(`latency`, `error-rate`)은 위반된 지표만 알려 주는 값으로 Report의
+`symptom`과 모델 입력에 전달되며, 원인 선택에는 쓰이지 않는다. 과거 runtime 평가는 Kubernetes 원인 세 종류로 제한했다. 현재 코드는
+`network.policy-denied-dependency`를 추가했으며, 이 경로는 로컬 fixture 검증만 완료했다.
+미지의 원인을 자유롭게 확정하는 시스템은 아니다.
 
 ## Core Components
 
 | Component | Input | Responsibility | Output |
 |---|---|---|---|
 | Alert Receiver | Alertmanager webhook | 인증, payload 검증, 정규화, 중복 제거 | `RECEIVED` Incident와 collection work |
-| Incident Workers | PostgreSQL work row | lease/fencing 기반 claim과 lifecycle 진행 | collection/localization result |
+| Incident Workers | PostgreSQL work row | lease/fencing 기반 claim과 lifecycle 진행. enqueue 시 `NOTIFY`로 즉시 깨어나고, lease 만료 복구는 30초 fallback polling이 담당 | collection/localization result |
 | Providers | Incident scope와 time window | bounded read-only telemetry 조회 | `EvidenceDraft` batch |
 | EvidenceBuilder | Provider draft | scope, provenance, redaction, hash, schema 검증 | immutable `EvidenceItem` |
 | Projectors | validated Evidence | domain Evidence를 temporal Entity와 relation으로 변환 | versioned Graph records |
@@ -230,7 +273,7 @@ StateGraph record로 변환한다. Persistent graph는 JSON 파일이 아니라 
 | Loki/Alloy | 부분 연결 | Pod UID에 귀속된 kernel memcg OOM Evidence |
 | Deployment history | 연결됨 | retained ReplicaSet 기반 image/resource 변경과 변경 부재 |
 | Tempo | telemetry 검증 연결 | trace 저장과 service graph 생성, Incident trace Provider는 미연결 |
-| Cilium/Hubble | 정책 차단 Evidence 경로 검증, 원인 확정은 미구현 | bounded flow·정책 차단/drop 관측과 수집 품질 구분. 중앙 Grafana network dashboard 연결. 원본 flow, IP와 L7 payload는 저장하지 않음 |
+| Cilium/Hubble | 정책 차단 Evidence 경로 runtime 검증; 신규 dependency 진단은 로컬 검증 | 기존 서비스 집계와 별도로 opt-in path Provider가 caller/destination/등록 port/TCP를 대조하고 Prometheus CLIENT RPC error와 연결함. retention UNKNOWN으로 신규 Report는 PARTIAL만 허용 |
 | Application log | 계획 | 일반 application/container log Incident Provider는 미연결 |
 
 새 Provider도 동일한 `EvidenceDraft → EvidenceBuilder → EvidenceItem` 경계를 사용한다.
@@ -351,13 +394,35 @@ native 검증의 첫 OOM 실행에서는 기존 오류율 규칙의 `for: 2m`을
   구간의 mTLS는 아직 구성하지 않았다.
 - Prometheus alert rule은 있지만 실제 운영 notification channel은 아직 연결하지 않았다.
 - public Viewer ingress, session authentication과 role authorization이 없다.
-- 현재 root-cause taxonomy는 OOMKilled, image pull failure와 missing ConfigMap 세 종류만 등록돼 있다.
+- 현재 taxonomy는 Kubernetes 세 원인군과 `network.policy-denied-dependency`를 포함한다.
+  신규 네트워크 경로는 로컬 fixture로만 검증했고 runtime에서 활성화하지 않았다.
+  특정 정책 객체나 개별 HTTP 요청에 대한 인과관계는 입증하지 않는다.
 - 평가는 한 reference environment의 작은 표본이다. 알려지지 않은 장애, multi-factor 원인,
   다른 cluster topology와 production 정확도는 검증하지 않았다.
 - 과거 schema 위반 1건은 당시 validation 좌표가 없어 실패 field를 사후 구분할 수 없다.
   현재 새 실패는 원본 draft나 값을 저장하지 않고 JSON/schema Pointer와 keyword만 audit와
   Viewer에 남긴다. 후속 8회 통과도 장기 production reliability를 입증하지 않는다.
 - 자동 remediation은 의도적으로 지원하지 않는다.
+
+### Network dependency diagnosis extension
+
+신규 코드는 trusted dependency config의 `frontend → productcatalogservice:3550/TCP`
+경로에서 Hubble `DROPPED` + `POLICY_DENIED/POLICY_DENY` 관측과 동일 caller RPC의
+Prometheus CLIENT error increase를 대조한다. 같은 Incident·cluster·namespace·directed
+path·operation과 실제 denial 시각이 RPC의 2분 집계 구간 안에서 일치해야 한다.
+관련 Evidence는 StateGraph → Frozen Context → Agent inspection → Evidence Gate → Report로
+연결된다. aggregate 관측의 한계와 retention UNKNOWN 때문에 `PARTIAL`로만 보고한다.
+이 변경을 과거 20/20·12/12·11/12·8/8 또는 native OOM 결과에 합산하지 않는다.
+
+```bash
+make test-network-policy-rca
+```
+
+worker의 `INCIDENT_WORKER_NETWORK_PATHS_CONFIG`를 설정해야 신규 Provider가 활성화된다.
+기본값은 비활성이고, 새 image에는 `/app/config/network-dependency-paths.json`이 포함된다.
+실제 CLIENT span name·status label·수집 주기를 확인한 후 새 runtime을 검증해야 한다.
+기존 네트워크 Evidence harness는 계속 LLM을 호출하지 않으며 native 감지 성능도 포함하지 않는다.
+[설계와 runtime 검증 조건](contracts/network-policy-rca.md)을 참고한다.
 
 ## Quick Start
 

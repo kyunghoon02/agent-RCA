@@ -243,13 +243,16 @@ export type HypothesisStatus = "supported" | "competing" | "rejected" | "unresol
 export type RootCauseId =
   | "kubernetes.container-oomkilled"
   | "kubernetes.image-pull-failure"
-  | "kubernetes.missing-configmap";
+  | "kubernetes.missing-configmap"
+  | "network.policy-denied-dependency";
 
 export interface RcaHypothesis {
   rank: number;
   /** Absent only on reports persisted before RCA Report schema 1.1.0. */
   cause_id?: RootCauseId | null;
   summary: string;
+  /** Korean rendering written with the original; from RCA Report schema 1.3.0. */
+  summary_ko?: string;
   entity: EntityRef;
   confidence: number;
   status: HypothesisStatus;
@@ -257,11 +260,37 @@ export interface RcaHypothesis {
   contradicting_evidence_ids: string[];
   reference_document_ids: string[];
   missing_evidence: string[];
+  missing_evidence_ko?: string[];
+}
+
+export interface ApiRef {
+  service: string;
+  operation: string;
+}
+
+/** One ranked place to investigate. It is not a proven cause. */
+export interface FaultLocalizationCandidate {
+  rank: number;
+  /** Null when the Frozen Context holds no Entity for the service. */
+  entity: EntityRef | null;
+  api: ApiRef;
+  score: number;
+  failure_rate_score: number;
+  latency_score: number;
+  path: string[];
+  evidence_ids: string[];
+}
+
+export interface FaultLocalization {
+  method: "krca-api-propagation";
+  alerting_api: ApiRef;
+  status: "TOP_N_READY" | "NO_SUSPICIOUS_DOWNSTREAM" | "DRILLDOWN_BUDGET_EXHAUSTED";
+  candidates: FaultLocalizationCandidate[];
 }
 
 /** contracts/schemas/rca-report.schema.json */
 export interface RcaReport {
-  schema_version: "1.0.0" | "1.1.0";
+  schema_version: "1.0.0" | "1.1.0" | "1.2.0" | "1.3.0";
   report_id: string;
   incident_id: string;
   context_id: string;
@@ -272,6 +301,7 @@ export interface RcaReport {
     /** Absent only on reports persisted before RCA Report schema 1.1.0. */
     cause_id?: RootCauseId;
     summary: string;
+    summary_ko?: string;
     entity: EntityRef;
     supporting_evidence_ids: string[];
     reference_document_ids: string[];
@@ -280,6 +310,8 @@ export interface RcaReport {
   remediation: {
     suggestions: string[];
     verification_conditions: string[];
+    suggestions_ko?: string[];
+    verification_conditions_ko?: string[];
   };
   budget: {
     applicable: boolean;
@@ -291,11 +323,18 @@ export interface RcaReport {
   };
   read_only: true;
   limitations: string[];
+  limitations_ko?: string[];
+  /** Present from RCA Report schema 1.3.0. */
+  symptom?: { sli: "latency" | "error-rate" | "unspecified" };
+  /** Present from RCA Report schema 1.3.0; null when no ranking was possible. */
+  fault_localization?: FaultLocalization | null;
 }
 
 export interface ReportBundle {
   report: RcaReport;
   markdown: string;
+  /** Korean rendering of the same Report; only fixed wording is translated. */
+  markdown_ko?: string;
 }
 
 export type AgentRunStatus =

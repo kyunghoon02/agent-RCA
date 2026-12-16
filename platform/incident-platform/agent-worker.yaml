@@ -73,7 +73,7 @@ spec:
             - name: AGENT_WORKER_METRICS_PORT
               value: "9090"
             - name: AGENT_RCA_MODEL
-              value: gpt-5.6-luna
+              value: claude-fable-5-2
             - name: AGENT_RCA_MAX_TURNS
               value: "6"
             - name: AGENT_RCA_MAX_LLM_CALLS
@@ -83,14 +83,14 @@ spec:
             - name: AGENT_RCA_MAX_EVIDENCE_CANDIDATES
               value: "8"
             - name: AGENT_RCA_MAX_OUTPUT_TOKENS
-              value: "2000"
+              value: "4000"
             - name: AGENT_RCA_MAX_WALL_TIME_MS
               value: "60000"
             - name: AGENT_RCA_KNOWLEDGE_ROOT
               value: /app/knowledge
             - name: AGENT_RCA_KNOWLEDGE_INDEX
               value: /app/knowledge/index.yaml
-            - name: OPENAI_API_KEY
+            - name: ANTHROPIC_API_KEY
               valueFrom:
                 secretKeyRef:
                   name: incident-agent-auth

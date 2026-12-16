@@ -174,6 +174,7 @@ StateGraph의 탐색 seed, depth와 entity budget만 제한적으로 확장한�
 | Top-N 하위 서비스 Evidence 추가 수집 → 최종 Context | worker 연결·로컬 fixture 검증, GCP fault runtime 미검증 |
 | feature Evidence → logical Service `CALLS` projection | Incident Context에서 profile 9개 edge live 검증 |
 | Top-N 불완전 또는 무후보 시 exact source fallback | 무 recent traffic 제어 Incident에서 live 검증 |
+| Frozen Context feature Evidence → Report `fault_localization` | Agent worker 연결·로컬 fixture 검증, GCP runtime 미검증 |
 
 정상 traffic의 live smoke는 Prometheus 연결성과 feature 생성만 증명한다. Top-N 결과는
 root cause가 아니며 fault-RCA 정확도는 별도 controlled-fault 평가가 필요하다.
@@ -214,6 +215,27 @@ ANALYZING: 기존 bounded Agent → Evidence Gate
 이는 한 번의 bounded 추가 수집이다. Agent가 Provider를 호출하거나 Frozen Context를
 다시 수정하는 adaptive investigation loop는 포함하지 않는다. 로컬 Agent/Gate 연결
 테스트는 fake model을 사용하며 실제 LLM 정답률·native 감지 성공을 증명하지 않는다.
+
+## Report의 진원지 후보
+
+Agent worker는 모델을 호출하기 전에 Frozen Context의 `evidence_ids`에 포함된 `HAS_DATA`
+feature Evidence만으로 같은 scorer와 traversal을 다시 실행한다
+([fault_localization.py](../src/incident_platform/fault_localization.py)). 시작점은
+Incident의 원래 source Service에 속하면서 다른 edge의 child가 아닌 API다. KRCA가 좁힌
+Context는 `source_entity`가 이미 하위 서비스일 수 있으므로 Context가 아니라 Incident에서
+읽는다.
+
+- 결과는 RCA Report v1.3의 `fault_localization`에 Top-N 순위 그대로 저장한다. 후보마다
+  API, 최종 점수와 failure-rate·latency 점수, 전파 경로, 계산에 쓴 `evidence_ids`를 담는다.
+- 후보 서비스의 Entity가 Frozen Context에 없으면 `entity`를 `null`로 두고 순위는 유지한다.
+  아래 순위 후보를 위로 올리지 않는다.
+- 사용할 feature가 없거나, 시작 API가 하나로 정해지지 않거나, feature가 잘못된 형식이면
+  `fault_localization`은 `null`이다. 이는 "장애 없음"이 아니라 "순위를 낼 수 없음"이다.
+- 모델에는 같은 순위를 Evidence ID 대신 catalog의 `candidate_ref`로, Entity는 주장 가능한
+  `entity_id`만 전달한다. 모델은 이 순위를 인용 근거로 쓸 수 없고, 검사한 Evidence만
+  인용한다. `root_cause` 증명 조건과 Gate는 바뀌지 않았다.
+- 알림의 `sli` label은 Report `symptom`으로 저장된다. label이 없거나 등록되지 않은 값이면
+  `unspecified`다.
 
 ## Runtime 미구현 경계
 
