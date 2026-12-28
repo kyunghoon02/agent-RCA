@@ -31,6 +31,8 @@ from .repository import context_evidence_ids
 SLI_ASSESSMENT_VERSION = "sli-edge-v1"
 SLI_KINDS: Tuple[str, ...] = ("failure_rate", "latency")
 SLI_UNITS: Mapping[str, str] = {"failure_rate": "ratio", "latency": "milliseconds"}
+# Hops that regressed together with the entrypoint, in the order they are reported.
+RANKED_HOP_STATUSES: Tuple[str, ...] = ("ASSOCIATED", "PROPAGATING")
 # The Alertmanager normalizer fixes the investigation baseline at 30 minutes.
 MAXIMUM_LOOKBACK_SECONDS = 1800
 
@@ -554,7 +556,7 @@ def sli_hypotheses(
     ranked = [
         hop
         for hop in assessment["hops"]
-        if hop["status"] in {"ASSOCIATED", "PROPAGATING"}
+        if hop["status"] in RANKED_HOP_STATUSES
     ][:5]
     hypotheses: List[Dict[str, Any]] = []
     for hop in ranked:

@@ -85,7 +85,8 @@ SLI 판정 없이 기존 Service 수집만 한다.
 
 [KRCA contract](../../contracts/krca-drilldown.md#user-facing-sli-assessment)가 계산 규칙을
 정의한다. Report의 `sli_assessment`와 1순위 가설에 영향받은 진입점, 기준값과 장애값,
-traffic, 표본 coverage, 순위가 매겨진 hop, Evidence ID, 부족한 근거가 남는다.
+traffic, 표본 coverage, hop별 비교, Evidence ID, 부족한 근거가 남는다. 의심 서비스 순위는
+`fault_localization`에 `sli-association` 방식으로 들어가 Viewer의 `어디를 볼 것인가`에 표시된다.
 
 | `outcome` | 의미 |
 |---|---|
@@ -99,8 +100,11 @@ traffic, 표본 coverage, 순위가 매겨진 hop, Evidence ID, 부족한 근거
 OOMKilled, image pull failure, missing ConfigMap 증명 조건을 만족할 때만 기록된다.
 
 모델 호출이 실패하거나 초안이 거부되어도 SLI Evidence가 있으면 규칙 기반 Report를 저장한다.
-OpenAI를 쓰지 않으려면 Agent worker에 `AGENT_RCA_MODEL_ENABLED=false`를 설정한다. 이때
-`OPENAI_API_KEY`는 필요 없고 모든 Report가 규칙 기반으로 만들어진다.
+모델을 쓰지 않으려면 Agent worker에 `AGENT_RCA_MODEL_ENABLED=false`를 설정한다. 이때
+`ANTHROPIC_API_KEY`는 필요 없고 모든 Report가 규칙 기반으로 만들어진다. Ansible로 배포할 때는
+[group_vars/all.yml](../../automation/ansible/group_vars/all.yml)의
+`incident_platform_agent_model_enabled`를 `false`로 바꾼다. 배포가 worker에 이 값을 설정하고
+API key를 요구하지 않는다.
 
 ## 정책 조정
 

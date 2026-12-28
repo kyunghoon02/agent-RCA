@@ -10,9 +10,9 @@ from datetime import datetime, timedelta
 from threading import RLock
 from typing import Any, Dict, Mapping, Optional, Protocol, Sequence, Tuple
 
-from .errors import InvalidTransition
+from .errors import InvalidTransition, WorkLeaseLost
 from .evidence import EvidenceWindow
-from .repository import IncidentRepository
+from .repository import IncidentRepository, InMemoryIncidentRepository
 
 
 _WORKER_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
@@ -221,6 +221,21 @@ class IncidentWorkRepository(Protocol):
         ...
 
 
+class IncidentCollectionWorkRepository(IncidentWorkRepository, Protocol):
+    """Initial collection result persistence fenced by the current lease."""
+
+    def commit_collection(
+        self,
+        claim: IncidentWorkClaim,
+        *,
+        collector_statuses: Sequence[Mapping[str, Any]],
+        evidence_items: Sequence[Mapping[str, Any]],
+        outcome: str,
+        now: datetime,
+    ) -> None:
+        ...
+
+
 class IncidentLocalizationWorkRepository(IncidentWorkRepository, Protocol):
     """Durable LOCALIZING work boundary using the shared fenced claim contract."""
 
@@ -323,10 +338,28 @@ class IncidentAnalysisWorkRepository(Protocol):
 class InMemoryIncidentWorkRepository:
     """Thread-safe claim adapter used by deterministic worker contract tests."""
 
-    def __init__(self, incident_repository: IncidentRepository) -> None:
+    def __init__(self, incident_repository: InMemoryIncidentRepository) -> None:
         self._incidents = incident_repository
         self._items: Dict[str, Dict[str, Any]] = {}
         self._lock = RLock()
+
+    def commit_collection(
+        self,
+        claim: IncidentWorkClaim,
+        *,
+        collector_statuses: Sequence[Mapping[str, Any]],
+        evidence_items: Sequence[Mapping[str, Any]],
+        outcome: str,
+        now: datetime,
+    ) -> None:
+        if now.tzinfo is None:
+            raise ValueError("collection completion time must be timezone-aware")
+        with self._lock:
+            self._leased_item(claim, now)
+            self._incidents._commit_collection(
+                claim.incident_id, collector_statuses=collector_statuses,
+                evidence_items=evidence_items, outcome=outcome, now=now,
+            )
 
     def enqueue(self, incident_id: str, *, available_at: datetime) -> None:
         if available_at.tzinfo is None:
@@ -456,7 +489,7 @@ class InMemoryIncidentWorkRepository:
         if now.tzinfo is None or not error_code.strip():
             raise ValueError("failure metadata is invalid")
         with self._lock:
-            item = self._current_item(claim)
+            item = self._leased_item(claim, now)
             incident = self._incidents.get(claim.incident_id)
             if incident["status"] == "COLLECTING":
                 self._incidents.transition(
@@ -520,7 +553,13 @@ class InMemoryIncidentWorkRepository:
             or item["claim_token"] != claim.claim_token
             or item["worker_id"] != claim.worker_id
         ):
-            raise InvalidTransition("Incident work claim is stale")
+            raise WorkLeaseLost("Incident work claim is stale")
+        return item
+
+    def _leased_item(self, claim: IncidentWorkClaim, now: datetime) -> Dict[str, Any]:
+        item = self._current_item(claim)
+        if item["lease_expires_at"] <= now:
+            raise WorkLeaseLost("Incident collection work lease expired")
         return item
 
 
@@ -542,10 +581,10 @@ class InMemoryIncidentLocalizationWorkRepository:
         evidence_items: Sequence[Mapping[str, Any]],
         now: datetime,
     ) -> Dict[str, Any]:
+        if now.tzinfo is None:
+            raise ValueError("collection completion time must be timezone-aware")
         with self._lock:
-            item = self._current_item(claim)
-            if now.tzinfo is None or item["lease_expires_at"] <= now:
-                raise InvalidTransition("Incident localization work lease expired")
+            self._leased_item(claim, now)
             return self._incidents.store_localization_collection(
                 claim.incident_id,
                 selection=selection,
@@ -650,7 +689,7 @@ class InMemoryIncidentLocalizationWorkRepository:
             raise ValueError("localization completion metadata is invalid")
         with self._lock:
             item = self._current_item(claim)
-            if self._incidents.get(claim.incident_id)["status"] != "ANALYZING":
+            if self._incidents.get(claim.incident_id)["status"] not in {"ANALYZING", "REPORTED"}:
                 raise InvalidTransition(
                     "localization work can complete only after Incident localization"
                 )
@@ -667,7 +706,7 @@ class InMemoryIncidentLocalizationWorkRepository:
         if now.tzinfo is None or not error_code.strip():
             raise ValueError("failure metadata is invalid")
         with self._lock:
-            item = self._current_item(claim)
+            item = self._leased_item(claim, now)
             incident = self._incidents.get(claim.incident_id)
             if incident["status"] == "LOCALIZING":
                 self._incidents.transition(
@@ -694,7 +733,7 @@ class InMemoryIncidentLocalizationWorkRepository:
                 ):
                     continue
                 incident = self._incidents.get(incident_id)
-                if incident["status"] == "ANALYZING":
+                if incident["status"] in {"ANALYZING", "REPORTED"}:
                     item["state"] = "SUCCEEDED"
                     item["error_code"] = None
                 elif incident["status"] == "FAILED":
@@ -726,7 +765,13 @@ class InMemoryIncidentLocalizationWorkRepository:
             or item["claim_token"] != claim.claim_token
             or item["worker_id"] != claim.worker_id
         ):
-            raise InvalidTransition("Incident localization work claim is stale")
+            raise WorkLeaseLost("Incident localization work claim is stale")
+        return item
+
+    def _leased_item(self, claim: IncidentWorkClaim, now: datetime) -> Dict[str, Any]:
+        item = self._current_item(claim)
+        if item["lease_expires_at"] <= now:
+            raise WorkLeaseLost("Incident localization work lease expired")
         return item
 
 

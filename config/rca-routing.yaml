@@ -106,7 +106,7 @@ knowledge_retrieval:
     activation_requirement: verified-rca-corpus-and-evaluation-baseline
 
 agent_runtime:
-  implementation: openai-agents-sdk-single-agent
+  implementation: claude-messages-api-single-agent
   tools:
     - inspect_evidence
     - inspect_reference
@@ -117,7 +117,7 @@ agent_runtime:
     max_turns: 6
     max_llm_calls: 6
     max_tool_calls: 12
-    max_output_tokens: 2000
+    max_output_tokens: 4000
     max_wall_time_seconds: 60
 
 fast_path:

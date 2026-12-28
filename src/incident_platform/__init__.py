@@ -11,7 +11,7 @@ from .agent_rca import (
     AgentToolRuntime,
     EvidenceCandidateSelector,
     EvidenceGate,
-    OpenAIAgentsSDKRunner,
+    ClaudeMessagesRunner,
 )
 from .errors import ContractViolation, InvalidAlert, InvalidTransition
 from .collectors import CollectorOrchestrator, CollectorSpec, IncidentCollectionService
@@ -287,7 +287,7 @@ __all__ = [
     "PostgreSQLIncidentRepository",
     "PostgreSQLStateGraphObservationRepository",
     "PostgreSQLVectorKnowledgeIndex",
-    "OpenAIAgentsSDKRunner",
+    "ClaudeMessagesRunner",
     "OpenAIEmbeddingProvider",
     "PrometheusHTTPAPI",
     "PrometheusMetricEvidenceProjector",
