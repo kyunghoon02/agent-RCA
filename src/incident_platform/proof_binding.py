@@ -121,28 +121,35 @@ def bind_decision(
 ) -> DeterministicDecision:
     """Hold a cause chosen without a model to the Evidence Gate's binding.
 
-    A rule proves a relation between Evidence items. The cause is accepted only
-    when some Entity of the frozen Context can claim that same proof.
+    A rule proves a relation between Evidence items and stops at the first pair
+    it finds, which may belong to a resource outside the frozen Context. The
+    cause is kept with the proof an Entity of the Context can claim, looked for
+    in all the Evidence, and withheld when there is none.
     """
 
     if decision.status != "PROVEN" or decision.root_cause_id is None:
         return decision
-    cited = [
-        item
-        for item in evidence
-        if item["evidence_id"] in decision.supporting_evidence_ids
-    ]
-    if any(
+    bound = (
         bound_root_proof(
             cause_id=decision.root_cause_id,
             context=context,
             entity=entity,
-            evidence=cited,
+            evidence=evidence,
             proof_engine=proof_engine,
         )
         for entity in _frozen_entities(context).values()
-    ):
-        return decision
+    )
+    proof = next((item for item in bound if item is not None), None)
+    if proof is not None:
+        return replace(
+            decision,
+            statement=proof.statement,
+            supporting_evidence_ids=proof.supporting_evidence_ids,
+            evaluations=tuple(
+                proof if item.rule_id == proof.rule_id else item
+                for item in decision.evaluations
+            ),
+        )
     return replace(
         decision,
         status="ABSTAIN",
