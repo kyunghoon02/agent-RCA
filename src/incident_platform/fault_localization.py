@@ -17,7 +17,12 @@ import copy
 from typing import AbstractSet, Any, Dict, List, Mapping, Optional, Sequence
 
 from .errors import ContractViolation
-from .krca import KRCADrilldownLocalizer, KRCADrilldownRun
+from .krca import (
+    KRCACandidate,
+    KRCADrilldownLocalizer,
+    KRCADrilldownRun,
+    KRCAScoredEdge,
+)
 from .krca_pipeline import APIEdgeEvidenceProjector
 from .sli import RANKED_HOP_STATUSES
 from .stategraph import EntityIdentity
@@ -147,7 +152,7 @@ def propagation_localization(
     entities = _context_entities(context)
     candidates: List[Dict[str, Any]] = []
     for rank, candidate in enumerate(run.top_services, start=1):
-        edge = _strongest_edge_into(run, candidate.api)
+        edge = _adopted_edge(run, candidate)
         candidates.append(
             {
                 "rank": rank,
@@ -244,12 +249,16 @@ def _context_entities(context: Mapping[str, Any]) -> Dict[str, Dict[str, Any]]:
     return entities
 
 
-def _strongest_edge_into(run: KRCADrilldownRun, api: Any) -> Any:
-    return max(
-        (
-            edge
-            for edge in run.scored_edges
-            if edge.retained and edge.signal.child == api
-        ),
-        key=lambda edge: edge.score,
+def _adopted_edge(run: KRCADrilldownRun, candidate: KRCACandidate) -> KRCAScoredEdge:
+    """Return the edge that ends the candidate's path, not a stronger one.
+
+    Another edge into the same API, such as one closing a cycle, scores a call
+    the candidate was not ranked by.
+    """
+
+    parent, child = candidate.path[-2:]
+    return next(
+        edge
+        for edge in run.scored_edges
+        if (edge.signal.parent, edge.signal.child) == (parent, child)
     )
