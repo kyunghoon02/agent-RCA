@@ -66,6 +66,15 @@ def _facts(item: Mapping[str, Any]) -> Mapping[str, Any]:
     return facts if isinstance(facts, Mapping) else {}
 
 
+def _same_identity(first: Mapping[str, Any], second: Mapping[str, Any], key: str) -> bool:
+    """Compare an optional identity; a value on one side must match the other."""
+
+    first_value, second_value = first.get(key), second.get(key)
+    if first_value is None and second_value is None:
+        return True
+    return bool(first_value) and first_value == second_value
+
+
 def _same_subject(first: Mapping[str, Any], second: Mapping[str, Any]) -> bool:
     first_subject = first.get("subject", {})
     second_subject = second.get("subject", {})
@@ -79,13 +88,10 @@ def _same_subject(first: Mapping[str, Any], second: Mapping[str, Any]) -> bool:
         second_subject.get("name"),
     ):
         return False
-    for identity_key in ("cluster_id", "uid"):
-        first_value = first_subject.get(identity_key)
-        second_value = second_subject.get(identity_key)
-        if first_value is not None or second_value is not None:
-            if not first_value or first_value != second_value:
-                return False
-    return True
+    return all(
+        _same_identity(first_subject, second_subject, key)
+        for key in ("cluster_id", "uid")
+    )
 
 
 def _at_least(value: object, threshold: float) -> bool:
@@ -271,6 +277,7 @@ class MissingConfigMapRule:
                 and _facts(item).get("missing_name") == subject.get("name")
                 and item.get("subject", {}).get("namespace")
                 == subject.get("namespace")
+                and _same_identity(item.get("subject", {}), subject, "cluster_id")
             ]
             if events:
                 return RuleEvaluation(

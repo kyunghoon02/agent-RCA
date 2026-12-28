@@ -6,9 +6,10 @@ proof. Graph proximity, extra citations and matching resource names do not.
 
 from __future__ import annotations
 
-from typing import Any, Mapping, Optional, Sequence
+from dataclasses import replace
+from typing import Any, Dict, Mapping, Optional, Sequence
 
-from .deterministic import DeterministicRCAEngine, RuleEvaluation
+from .deterministic import DeterministicDecision, DeterministicRCAEngine, RuleEvaluation
 from .network_policy import NETWORK_POLICY_CAUSE
 from .stategraph import EntityIdentity
 
@@ -98,6 +99,70 @@ def _descendants(context: Mapping[str, Any], target_id: str) -> set[str]:
     return eligible
 
 
+def _frozen_entities(context: Mapping[str, Any]) -> Dict[str, Mapping[str, Any]]:
+    source = context["source_entity"]
+    entities = {source["entity_id"]: source} if "entity_id" in source else {}
+    for path in context["state_paths"]:
+        entities.update((item["entity_id"], item) for item in path["entities"])
+    return entities
+
+
+UNBOUND_PROOF_REQUIREMENT = (
+    "An Entity in the frozen Context that the proving Evidence belongs to"
+)
+
+
+def bind_decision(
+    decision: DeterministicDecision,
+    *,
+    context: Mapping[str, Any],
+    evidence: Sequence[Mapping[str, Any]],
+    proof_engine: DeterministicRCAEngine,
+) -> DeterministicDecision:
+    """Hold a cause chosen without a model to the Evidence Gate's binding.
+
+    A rule proves a relation between Evidence items. The cause is accepted only
+    when some Entity of the frozen Context can claim that same proof.
+    """
+
+    if decision.status != "PROVEN" or decision.root_cause_id is None:
+        return decision
+    cited = [
+        item
+        for item in evidence
+        if item["evidence_id"] in decision.supporting_evidence_ids
+    ]
+    if any(
+        bound_root_proof(
+            cause_id=decision.root_cause_id,
+            context=context,
+            entity=entity,
+            evidence=cited,
+            proof_engine=proof_engine,
+        )
+        for entity in _frozen_entities(context).values()
+    ):
+        return decision
+    return replace(
+        decision,
+        status="ABSTAIN",
+        root_cause_id=None,
+        statement=None,
+        supporting_evidence_ids=(),
+        missing_requirements=(UNBOUND_PROOF_REQUIREMENT,),
+        evaluations=tuple(
+            replace(
+                item,
+                status="INSUFFICIENT",
+                missing_requirements=(UNBOUND_PROOF_REQUIREMENT,),
+            )
+            if item.status == "PROVEN"
+            else item
+            for item in decision.evaluations
+        ),
+    )
+
+
 def bound_root_proof(
     *,
     cause_id: str,
@@ -111,10 +176,7 @@ def bound_root_proof(
     Future cause IDs need an explicit binding policy here. A predicate's
     PROVEN status alone must never authorize an arbitrary Context entity.
     """
-    source = context["source_entity"]
-    entities = {source["entity_id"]: source} if "entity_id" in source else {}
-    for path in context["state_paths"]:
-        entities.update((item["entity_id"], item) for item in path["entities"])
+    entities = _frozen_entities(context)
     # The catalog may compact display fields; binding uses full frozen data.
     entity = entities.get(entity["entity_id"])
     if entity is None:

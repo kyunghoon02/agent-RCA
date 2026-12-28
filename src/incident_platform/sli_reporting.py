@@ -23,6 +23,7 @@ from .deterministic import DeterministicRCAEngine
 from .errors import ContractViolation, InvalidTransition
 from .fault_localization import association_localization, incident_symptom
 from .knowledge import BoundedKnowledgeRetriever
+from .proof_binding import bind_decision
 from .reporting import FastPathReportBuilder
 from .repository import IncidentRepository, context_evidence_ids
 from .sli import apply_sli_assessment, assess_sli, has_associated_sli
@@ -278,12 +279,18 @@ class SLIAwareRCAService(AgentRCAService):
         assessment = self._state.assessment
         if require_sli and assessment is None:
             raise ContractViolation("Incident has no SLI Evidence to report")
+        engine = DeterministicRCAEngine()
         completed_at = datetime.now(timezone.utc)
         report, markdown = FastPathReportBuilder().build_for_context(
             incident=incident,
             context=context,
             evidence=evidence,
-            decision=DeterministicRCAEngine().evaluate(evidence),
+            decision=bind_decision(
+                engine.evaluate(evidence),
+                context=context,
+                evidence=evidence,
+                proof_engine=engine,
+            ),
             generated_at=completed_at,
             minimum_context_completeness=(
                 self._policy.minimum_conclusive_context_completeness
