@@ -1530,7 +1530,12 @@
 - name: Require all migrations and durable observation Evidence
   ansible.builtin.assert:
     that:
-      - incident_platform_postgresql_journal_result.migration_count | int == 6
+      - >-
+        incident_platform_postgresql_journal_result.migration_count | int
+        == query(
+          'ansible.builtin.fileglob',
+          playbook_dir + '/../../../db/migrations/[0-9][0-9][0-9]_*.sql'
+        ) | length
       - incident_platform_postgresql_journal_result.cycle_count | int >= 1
       - incident_platform_postgresql_journal_result.evidence_count | int >= 10
       - incident_platform_postgresql_journal_result.latest_status == 'APPLIED'
