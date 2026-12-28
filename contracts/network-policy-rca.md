@@ -29,7 +29,9 @@
    만든다. configured relation은 실제 RPC 발생 증거로 사용할 수 없다.
 6. Gate는 인용·inspection·Frozen Context 검사에 더해 Incident/cluster/namespace/path/
    caller operation이 일치하는지 검증한다. 실제 denial timestamp 하나 이상이 양수 RPC error
-   sample의 2분 lookback 안에 있어야 한다. 전체 시간창의 maximum 두 개만 비교하지 않는다.
+   sample의 2분 lookback 안에 있어야 한다. Prometheus 3의 range와 같이 구간의 시작 시각은
+   제외하고 sample 시각은 포함한다. Hubble의 나노초는 마이크로초로 올림해, sample보다 늦은
+   denial이 같은 시각으로 처리되지 않게 한다. 전체 시간창의 maximum 두 개만 비교하지 않는다.
 7. Root-cause Entity는 caller Service여야 한다. retention UNKNOWN과 aggregate attribution
    한계 때문에 `CONCLUSIVE`는 거절하고, matching proof가 있을 때 `PARTIAL`을 허용한다.
 
