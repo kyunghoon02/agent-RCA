@@ -291,6 +291,11 @@ export interface RcaReport {
   };
   read_only: true;
   limitations: string[];
+  /** Present only for service-adapter Incidents; never a verified cause. */
+  sli_assessment?: {
+    evidence_ids: string[];
+    hops: { evidence_ids: string[] }[];
+  };
 }
 
 export interface ReportBundle {

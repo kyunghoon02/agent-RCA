@@ -178,6 +178,39 @@ StateGraph의 탐색 seed, depth와 entity budget만 제한적으로 확장한�
 정상 traffic의 live smoke는 Prometheus 연결성과 feature 생성만 증명한다. Top-N 결과는
 root cause가 아니며 fault-RCA 정확도는 별도 controlled-fault 평가가 필요하다.
 
+## User-facing SLI Assessment
+
+`krca-runtime-config` 1.1.0 어댑터에서만 실행한다. 새 collector나 Evidence 종류를 만들지
+않고, 기존 `krca-api-edge-v1` Evidence의 `facts.sli_assessment`에 진입점과 child의 비교
+결과, 연관성, 사용한 policy를 함께 저장한다. 추가 PromQL은 없으며 edge/query budget도 같다.
+
+1. **구간 고정.** 조회 구간은 `startsAt - onset_lead - baseline`에서 시작하고
+   `window_seconds`와 Incident 종료 시각 중 빠른 쪽에서 끝난다. worker가 늦게 처리해도
+   기준 구간이 사라지지 않는다. `onset_lead` 구간은 이미 장애일 수 있어 기준값에서 제외한다.
+2. **악화 판정.** 기준값은 기준 구간의 median이다. 실패율은 절대 최소값과 증가폭을 모두,
+   latency는 증가폭(ms)과 증가율을 모두 넘는 표본이 `minimum_incident_samples`개 이상
+   연속해야 `DEGRADED`다. 장애값은 그 표본만의 median이라 회복 후 표본이 섞이지 않는다.
+   시계열 누락, 기준 표본 부족, 낮은 coverage나 traffic은 `INSUFFICIENT_DATA`다.
+3. **연관성.** 진입점과 child가 각각 `DEGRADED`이고, 위의 최대 시차 Pearson correlation과
+   p-value 기준을 넘고, child의 시작이 진입점보다 허용 오차 이상 늦지 않아야 한다. child는
+   실패율과 latency를 모두 평가하므로 하위 latency가 상위 오류로 나타난 경우도 다룬다.
+4. **순위.** 연관된 edge만 기존 `KRCADrilldownLocalizer`로 탐색해 끊기지 않은 경로만
+   후보로 남긴다. 연관된 하위 hop이 또 있으면 `PROPAGATING`으로 낮춘다. 선두와
+   correlation 차이가 `association_tie_margin` 이내인 다른 서비스가 있으면 동률로 남긴다.
+
+시계열 표본은 서로 독립이 아니므로 p-value는 실제보다 작게 나올 수 있다. 결과는 조사
+순서이며 원인 증명이 아니다. `causality_verified`는 항상 `false`이고, Evidence Gate와 등록된
+원인별 증명 조건은 바뀌지 않는다. 확정 원인이 없는 Report에서는 모델이 `supported`로 적은
+가설도 `unresolved`로 낮춘다.
+
+Agent worker는 Frozen Context의 Evidence만으로 이 판정을 다시 구성한다. 모델 실행이
+실패하거나 초안이 거부되면 등록된 규칙과 SLI 판정만으로 `path: fast` Report를 저장하고,
+실패한 Agent Run audit은 그대로 남긴다. SLI Evidence가 없는 Incident는 기존처럼 fail-closed한다.
+
+하위 서비스 상세 수집 대상은 여전히 KRCA edge score가 정한다. 따라서 SLI hop이 Top-N에
+없으면 그 서비스의 Kubernetes Evidence가 Context에 없을 수 있다. fixture로만 검증했으며
+live 환경과 threshold 보정은 검증하지 않았다.
+
 ## 최종 Context 이전의 하위 서비스 수집
 
 Incident worker는 profiled Incident에서 다음 순서를 사용한다.

@@ -231,7 +231,44 @@ def _postgres_connection_factory(
     return connect
 
 
-def _prometheus_query_specs() -> tuple[PrometheusQuerySpec, ...]:
+def _prometheus_query_specs(
+    krca_config: KRCARuntimeConfig | None = None,
+) -> tuple[PrometheusQuerySpec, ...]:
+    if krca_config is not None and krca_config.is_service_adapter:
+        # A service adapter owns every service-metric name; no built-in rule applies.
+        query_spec = krca_config.query_spec
+        return tuple(
+            PrometheusQuerySpec(
+                query_id=query_id,
+                expression_template=template,
+                namespace_label=query_spec.namespace_label,
+                resource_label=query_spec.service_label,
+                step_seconds=query_spec.step_seconds,
+                max_samples=query_spec.max_samples_per_query,
+                peak_fact=peak_fact,
+                maximum_scope_slots=query_spec.maximum_scope_slots,
+                cluster_label=query_spec.cluster_label,
+                cluster_id=query_spec.cluster_id,
+            )
+            for query_id, template, peak_fact in (
+                ("api.request-rate", query_spec.qps_template, "peak_request_rate"),
+                (
+                    "api.failure-rate",
+                    query_spec.failure_rate_template,
+                    "peak_failure_rate",
+                ),
+                (
+                    "api.latency-p95-milliseconds",
+                    query_spec.latency_template,
+                    "peak_latency_milliseconds",
+                ),
+                (
+                    "api.latency-baseline-p95-milliseconds",
+                    query_spec.latency_baseline_template,
+                    "peak_baseline_latency_milliseconds",
+                ),
+            )
+        )
     common = {
         "namespace_label": "namespace",
         "resource_label": "service_name",
@@ -270,7 +307,38 @@ def _prometheus_query_specs() -> tuple[PrometheusQuerySpec, ...]:
     )
 
 
-def _prometheus_workload_query_specs() -> tuple[PrometheusQuerySpec, ...]:
+def _prometheus_workload_query_specs(
+    krca_config: KRCARuntimeConfig | None = None,
+) -> tuple[PrometheusQuerySpec, ...]:
+    if krca_config is not None and krca_config.is_service_adapter:
+        queries = krca_config.workload_queries
+        if queries is None:
+            return ()
+        query_spec = krca_config.query_spec
+        return tuple(
+            PrometheusQuerySpec(
+                query_id=query_id,
+                expression_template=template,
+                namespace_label="namespace",
+                resource_label="pod",
+                subject_kind="Pod",
+                uid_label="uid",
+                step_seconds=query_spec.step_seconds,
+                max_samples=query_spec.max_samples_per_query,
+                peak_fact=peak_fact,
+                maximum_scope_slots=query_spec.maximum_scope_slots,
+                cluster_label=query_spec.cluster_label,
+                cluster_id=query_spec.cluster_id,
+            )
+            for query_id, template, peak_fact in (
+                (
+                    "memory_working_set_ratio",
+                    queries.memory_working_set_ratio,
+                    "peak_ratio",
+                ),
+                ("restart_count_delta", queries.restart_count_delta, "peak_delta"),
+            )
+        )
     return (
         PrometheusQuerySpec(
             query_id="memory_working_set_ratio",
@@ -332,6 +400,7 @@ def _selected_krca_profile(
         raise ValueError("KRCA profile namespace does not match the Incident")
     if source["kind"] != "Service" or source["name"] != profile.alerting_api.service:
         raise ValueError("KRCA profile alerting Service does not match the Incident")
+    config.sli_request(profile, incident)
     return profile
 
 
@@ -361,10 +430,11 @@ class ProfileAwareIncidentCollectionService:
         profile = _selected_krca_profile(incident, self._krca_config)
         specs = list(self._rooted_specs(scope))
         if profile is not None:
+            sli = self._krca_config.sli_request(profile, incident)
             specs.append(
                 CollectorSpec(
                     "prometheus-api",
-                    self._krca_config.provider(self._prometheus_client, profile),
+                    self._krca_config.provider(self._prometheus_client, profile, sli),
                     timeout_seconds=self._krca_config.collection.timeout_seconds,
                     max_attempts=2,
                     request_scope=ResourceScope(
@@ -372,7 +442,14 @@ class ProfileAwareIncidentCollectionService:
                         resource_names=profile.resource_names,
                         max_items=self._krca_config.collection.max_evidence_items,
                     ),
-                    lookback_seconds=self._krca_config.collection.window_seconds,
+                    lookback_seconds=(
+                        self._krca_config.collection.window_seconds
+                        if sli is None
+                        else None
+                    ),
+                    request_window=(
+                        self._krca_config.sli_window(sli) if sli is not None else None
+                    ),
                 )
             )
         service = IncidentCollectionService(
@@ -516,13 +593,25 @@ def build_collection_service(
     prometheus_client = PrometheusHTTPAPI(config.prometheus_base_url)
     prometheus_provider = PrometheusMetricProvider(
         prometheus_client,
-        _prometheus_query_specs(),
+        _prometheus_query_specs(krca_config),
         cluster_id=config.cluster_id,
     )
-    prometheus_workload_provider = PrometheusWorkloadMetricProvider(
-        prometheus_client,
-        _prometheus_workload_query_specs(),
-        cluster_id=config.cluster_id,
+    workload_specs = _prometheus_workload_query_specs(krca_config)
+    workload_collectors = (
+        (
+            CollectorSpec(
+                "prometheus-workload",
+                PrometheusWorkloadMetricProvider(
+                    prometheus_client,
+                    workload_specs,
+                    cluster_id=config.cluster_id,
+                ),
+                timeout_seconds=config.provider_timeout_seconds,
+                max_attempts=2,
+            ),
+        )
+        if workload_specs
+        else ()
     )
     loki_kernel_oom_provider = LokiKernelOOMProvider(
         LokiHTTPAPI(config.loki_base_url),
@@ -553,12 +642,7 @@ def build_collection_service(
                 timeout_seconds=config.provider_timeout_seconds,
                 max_attempts=2,
             ),
-            CollectorSpec(
-                "prometheus-workload",
-                prometheus_workload_provider,
-                timeout_seconds=config.provider_timeout_seconds,
-                max_attempts=2,
-            ),
+            *workload_collectors,
             CollectorSpec(
                 "loki-kernel-oom",
                 loki_kernel_oom_provider,

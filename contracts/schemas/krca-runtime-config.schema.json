@@ -13,7 +13,7 @@
     "profiles"
   ],
   "properties": {
-    "schema_version": {"const": "1.0.0"},
+    "schema_version": {"enum": ["1.0.0", "1.1.0"]},
     "cluster_id": {"type": "string", "pattern": "^[a-z][a-z0-9-]{2,62}$"},
     "namespace": {"type": "string", "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"},
     "prometheus": {
@@ -28,7 +28,8 @@
           "properties": {
             "namespace": {"type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"},
             "service": {"type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"},
-            "operation": {"type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"}
+            "operation": {"type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"},
+            "cluster": {"type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"}
           }
         },
         "queries": {
@@ -40,6 +41,15 @@
             "latency": {"type": "string", "minLength": 10, "maxLength": 2000},
             "qps": {"type": "string", "minLength": 10, "maxLength": 2000},
             "latency_baseline": {"type": "string", "minLength": 10, "maxLength": 2000}
+          }
+        },
+        "workload_queries": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["memory_working_set_ratio", "restart_count_delta"],
+          "properties": {
+            "memory_working_set_ratio": {"type": "string", "minLength": 10, "maxLength": 2000},
+            "restart_count_delta": {"type": "string", "minLength": 10, "maxLength": 2000}
           }
         },
         "step_seconds": {"type": "integer", "minimum": 5, "maximum": 300},
@@ -60,6 +70,26 @@
         "max_queries": {"type": "integer", "minimum": 4, "maximum": 400}
       }
     },
+    "sli": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "baseline_seconds": {"type": "integer", "minimum": 60, "maximum": 1800},
+        "onset_lead_seconds": {"type": "integer", "minimum": 0, "maximum": 1740},
+        "minimum_baseline_samples": {"type": "integer", "minimum": 3, "maximum": 1000},
+        "minimum_incident_samples": {"type": "integer", "minimum": 3, "maximum": 1000},
+        "minimum_coverage": {"type": "number", "exclusiveMinimum": 0, "maximum": 1},
+        "minimum_request_rate": {"type": "number", "exclusiveMinimum": 0},
+        "failure_rate_minimum": {"type": "number", "exclusiveMinimum": 0, "maximum": 1},
+        "failure_rate_minimum_increase": {"type": "number", "exclusiveMinimum": 0, "maximum": 1},
+        "latency_minimum_increase_milliseconds": {"type": "number", "exclusiveMinimum": 0},
+        "latency_minimum_increase_ratio": {"type": "number", "exclusiveMinimum": 0},
+        "association_minimum_correlation": {"type": "number", "exclusiveMinimum": 0, "maximum": 1},
+        "association_significance_alpha": {"type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 1},
+        "association_onset_tolerance_seconds": {"type": "integer", "minimum": 0, "maximum": 600},
+        "association_tie_margin": {"type": "number", "minimum": 0, "maximum": 1}
+      }
+    },
     "profiles": {
       "type": "array",
       "minItems": 1,
@@ -71,6 +101,20 @@
         "properties": {
           "profile_id": {"type": "string", "pattern": "^[a-z][a-z0-9-]{2,63}$"},
           "alerting_api": {"$ref": "#/$defs/apiRef"},
+          "alert_bindings": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 10,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["alertname", "sli"],
+              "properties": {
+                "alertname": {"type": "string", "minLength": 1, "maxLength": 255},
+                "sli": {"enum": ["failure_rate", "latency"]}
+              }
+            }
+          },
           "resource_names": {
             "type": "array",
             "minItems": 2,
@@ -97,6 +141,29 @@
       }
     }
   },
+  "allOf": [
+    {
+      "if": {"properties": {"schema_version": {"const": "1.1.0"}}},
+      "then": {
+        "required": ["sli"],
+        "properties": {
+          "profiles": {"items": {"required": ["alert_bindings"]}}
+        }
+      },
+      "else": {
+        "properties": {
+          "sli": false,
+          "prometheus": {
+            "properties": {
+              "labels": {"properties": {"cluster": false}},
+              "workload_queries": false
+            }
+          },
+          "profiles": {"items": {"properties": {"alert_bindings": false}}}
+        }
+      }
+    }
+  ],
   "$defs": {
     "apiRef": {
       "type": "object",

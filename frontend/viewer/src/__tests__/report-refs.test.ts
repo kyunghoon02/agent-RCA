@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import { FixtureViewerAdapter } from "@/lib/adapter/fixture-adapter";
-import { reportRequirementGaps } from "@/lib/report-refs";
+import { reportEvidenceIds, reportRequirementGaps } from "@/lib/report-refs";
 import type { EntityRef, RcaReport } from "@/lib/types";
 
 let report: RcaReport;
@@ -12,6 +12,18 @@ beforeEach(async () => {
   report.hypotheses[0].cause_id = "kubernetes.missing-configmap";
   report.hypotheses[1].missing_evidence = ["alternative proof", "alternative proof"];
   report.hypotheses[2].missing_evidence = ["alternative proof", "another requirement"];
+});
+
+describe("Report Evidence references", () => {
+  it("includes Evidence cited only by the SLI assessment", () => {
+    const before = reportEvidenceIds(report);
+    report.sli_assessment = {
+      evidence_ids: ["ev-sli-entrypoint"], hops: [{ evidence_ids: ["ev-sli-hop"] }],
+    };
+    expect(reportEvidenceIds(report)).toEqual(
+      [...before, "ev-sli-entrypoint", "ev-sli-hop"].sort(),
+    );
+  });
 });
 
 describe("Report requirement gaps", () => {
