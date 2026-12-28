@@ -165,6 +165,11 @@ def report_evidence_ids(report: Mapping[str, Any]) -> Set[str]:
     for hypothesis in report["hypotheses"]:
         referenced.update(hypothesis["supporting_evidence_ids"])
         referenced.update(hypothesis["contradicting_evidence_ids"])
+    assessment = report.get("sli_assessment")
+    if assessment is not None:
+        referenced.update(assessment["evidence_ids"])
+        for hop in assessment["hops"]:
+            referenced.update(hop["evidence_ids"])
     return referenced
 
 

@@ -106,7 +106,9 @@ time window, edge/query/sample limit을 강제한다. 호출 전에 예상 query
 `APIEdgeSignal`로 바꾼다. 필수 series 누락, sample truncation과 정렬 표본 부족은
 `INSUFFICIENT_DATA` Evidence로 남고 KRCA signal이 되지 않는다. Incident worker는 Alert의
 명시적 `krca_profile`만 버전 관리되는 profile로 해석하며, `prometheus-api` collector에
-profile 전용 Service scope, 15분 lookback, edge/query/sample budget을 부여한다. profile
+profile 전용 Service scope, 15분 lookback, edge/query/sample budget을 부여한다. 1.1.0
+어댑터는 lookback 대신 Alert 시작 시각에 고정한 구간을 쓰고, 같은 Evidence에
+[SLI 판정](krca-drilldown.md#user-facing-sli-assessment)을 추가한다. profile
 누락 시 기존 Service 수집만 수행하고, 알 수 없는 profile이나 Alert source와 alerting API가
 다르면 fail-closed한다.
 

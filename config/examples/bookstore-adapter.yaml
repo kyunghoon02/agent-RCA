@@ -1,0 +1,106 @@
+# Example service adapter for a workload that is not Online Boutique.
+# Onboarding steps and the alert contract: config/examples/README.md
+schema_version: "1.1.0"
+cluster_id: bookstore-prod
+namespace: bookstore
+
+prometheus:
+  labels:
+    namespace: namespace
+    service: service
+    operation: route
+    # cluster: cluster_id   # Add when one Prometheus stores several clusters.
+  # {scope} expands to exact label matchers. Each result must keep the labels above,
+  # one series per operation. failure_rate is a 0-1 ratio and latency is in ms.
+  # `>= 0` drops the NaN that an idle histogram produces.
+  queries:
+    failure_rate: >-
+      (sum by (namespace, service, route) (rate(http_requests_total{code=~"5..",{scope}}[2m]))
+      or 0 * sum by (namespace, service, route) (rate(http_requests_total{{scope}}[2m])))
+      / (sum by (namespace, service, route) (rate(http_requests_total{{scope}}[2m])) > 0)
+    latency: >-
+      1000 * histogram_quantile(0.95, sum by (namespace, service, route, le)
+      (rate(http_request_duration_seconds_bucket{{scope}}[2m]))) >= 0
+    qps: sum by (namespace, service, route) (rate(http_requests_total{{scope}}[2m]))
+    latency_baseline: >-
+      1000 * histogram_quantile(0.95, sum by (namespace, service, route, le)
+      (rate(http_request_duration_seconds_bucket{{scope}}[10m] offset 1h))) >= 0
+  # Optional. Standard kube-state-metrics and cAdvisor series; results need
+  # namespace, pod and uid. Without this block OOM proof is unavailable.
+  workload_queries:
+    memory_working_set_ratio: >-
+      max by (namespace, pod) (
+      max by (namespace, pod, container) (container_memory_working_set_bytes{container!="",container!="POD",{scope}})
+      / (max by (namespace, pod, container) (kube_pod_container_resource_limits{resource="memory",unit="byte",{scope}}) > 0))
+      * on (namespace, pod) group_left(uid) max by (namespace, pod, uid) (kube_pod_info{{scope}})
+    restart_count_delta: >-
+      max by (namespace, pod, uid)
+      (round(increase(kube_pod_container_status_restarts_total{{scope}}[30m])))
+  step_seconds: 15
+  max_samples_per_query: 4000
+  minimum_aligned_samples: 8
+  maximum_time_lag: 5
+
+collection:
+  # Anchored at startsAt - (baseline_seconds + onset_lead_seconds).
+  window_seconds: 2400
+  timeout_seconds: 30
+  max_evidence_items: 16
+  max_edges: 16
+  max_queries: 64
+
+# Reversible policy choices. Every report records the values it used.
+sli:
+  baseline_seconds: 1200
+  # Must cover the alert's `for` duration plus its rate() window.
+  onset_lead_seconds: 300
+  minimum_baseline_samples: 40
+  minimum_incident_samples: 4
+  minimum_coverage: 0.7
+  minimum_request_rate: 0.1
+  failure_rate_minimum: 0.05
+  failure_rate_minimum_increase: 0.03
+  latency_minimum_increase_milliseconds: 50
+  latency_minimum_increase_ratio: 0.5
+  association_minimum_correlation: 0.8
+  association_significance_alpha: 0.05
+  association_onset_tolerance_seconds: 30
+  association_tie_margin: 0.05
+
+profiles:
+  - profile_id: place-order
+    alerting_api:
+      service: storefront
+      operation: POST /orders
+    alert_bindings:
+      - alertname: BookstorePlaceOrderHighErrorRate
+        sli: failure_rate
+      - alertname: BookstorePlaceOrderHighLatency
+        sli: latency
+    resource_names:
+      - inventory
+      - orders
+      - payments
+      - storefront
+    dependencies:
+      - edge_id: storefront-orders
+        parent:
+          service: storefront
+          operation: POST /orders
+        child:
+          service: orders
+          operation: POST /internal/orders
+      - edge_id: orders-payments
+        parent:
+          service: orders
+          operation: POST /internal/orders
+        child:
+          service: payments
+          operation: POST /charges
+      - edge_id: orders-inventory
+        parent:
+          service: orders
+          operation: POST /internal/orders
+        child:
+          service: inventory
+          operation: POST /reservations
