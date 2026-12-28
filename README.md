@@ -36,7 +36,9 @@ Incident를 `REPORTED`로 전환한다. 근거 부족을 명시한 `INCONCLUSIVE
 Report는 "왜"와 "어디"를 따로 기록한다. `root_cause`는 위 Gate를 통과한 등록 원인만
 담는다. `fault_localization`은 Frozen Context의 KRCA feature Evidence로 API 전파 순위를
 모델 없이 다시 계산한 결과로, 증상이 시작됐을 가능성이 큰 서비스를 점수·경로·근거
-Evidence와 함께 최대 3개 제시한다. 순위에 오른 서비스는 조사할 위치이며 원인 증명이
+Evidence와 함께 최대 3개 제시한다. 서비스 어댑터로 연결한 Incident에서는 이 순위 대신
+장애 전 기준값과 비교한 SLI 연관 순위를 담고 `method`로 구분한다. 한 Report에 순위는
+하나만 있다. 순위에 오른 서비스는 조사할 위치이며 원인 증명이
 아니다. 그래서 원인을 증명하지 못해 `ABSTAIN`한 Report에도 위반된 지표(`symptom`),
 진원지 후보, 그리고 Agent가 검사한 Evidence로 뒷받침한 순위 가설과 부족한 근거가 남는다.
 feature Evidence가 없거나 알림이 발생한 API를 하나로 특정할 수 없으면 순위를 만들지 않고

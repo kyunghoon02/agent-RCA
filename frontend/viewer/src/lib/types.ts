@@ -270,21 +270,31 @@ export interface ApiRef {
 
 /** One ranked place to investigate. It is not a proven cause. */
 export interface FaultLocalizationCandidate {
+  /** Candidates that could not be separated share a rank. */
   rank: number;
   /** Null when the Frozen Context holds no Entity for the service. */
   entity: EntityRef | null;
   api: ApiRef;
+  /** Propagation score, or the correlation with the alerting API for sli-association. */
   score: number;
-  failure_rate_score: number;
-  latency_score: number;
+  /** Present for krca-api-propagation only. */
+  failure_rate_score?: number;
+  latency_score?: number;
   path: string[];
   evidence_ids: string[];
 }
 
 export interface FaultLocalization {
-  method: "krca-api-propagation";
+  method: "krca-api-propagation" | "sli-association";
   alerting_api: ApiRef;
-  status: "TOP_N_READY" | "NO_SUSPICIOUS_DOWNSTREAM" | "DRILLDOWN_BUDGET_EXHAUSTED";
+  status:
+    | "TOP_N_READY"
+    | "NO_SUSPICIOUS_DOWNSTREAM"
+    | "DRILLDOWN_BUDGET_EXHAUSTED"
+    /** sli-association only: the alerted indicator never left its baseline. */
+    | "NO_SLI_REGRESSION"
+    /** sli-association only: the alerting API could not be compared. */
+    | "INSUFFICIENT_TELEMETRY";
   candidates: FaultLocalizationCandidate[];
 }
 

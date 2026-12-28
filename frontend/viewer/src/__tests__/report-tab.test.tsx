@@ -213,6 +213,67 @@ describe("Symptom and fault localization", () => {
     expect(screen.getByText(/순위를 낼 수 없습니다/)).toBeInTheDocument();
   });
 
+  describe("for a service-adapter Incident", () => {
+    const associated = (rank: number, service: string, score: number) => ({
+      rank,
+      entity: null,
+      api: { service, operation: "POST /charges" },
+      score,
+      path: ["storefront::POST /orders", `${service}::POST /charges`],
+      evidence_ids: ["ev-frontend-5xx-01"],
+    });
+    const association = {
+      method: "sli-association" as const,
+      alerting_api: { service: "storefront", operation: "POST /orders" },
+      status: "TOP_N_READY" as const,
+      candidates: [associated(1, "payments", 0.99), associated(2, "orders", 0.97)],
+    };
+
+    it("explains the comparison and shows one correlation per service", async () => {
+      const { detail, work } = await loadLocalized(association);
+      renderReport(detail, work);
+
+      expect(
+        screen.getByText(/장애 전보다 나빠졌고 알림이 발생한 API와 함께 움직인 서비스만/),
+      ).toBeInTheDocument();
+      expect(
+        screen.getByText(/순위에 오른 서비스는 조사할 위치이며 증명된 원인이 아닙니다/),
+      ).toBeInTheDocument();
+      expect(screen.getByText("상관계수 0.99")).toBeInTheDocument();
+      expect(screen.queryByText(/점수 /)).toBeNull();
+      expect(screen.queryByText(/동률/)).toBeNull();
+    });
+
+    it("marks services that share a rank instead of implying an order", async () => {
+      const { detail, work } = await loadLocalized({
+        ...association,
+        candidates: [
+          associated(1, "inventory", 0.99),
+          associated(1, "payments", 0.99),
+          associated(3, "orders", 0.97),
+        ],
+      });
+      renderReport(detail, work);
+
+      expect(screen.getAllByText(/^#1 \(동률\)$/)).toHaveLength(2);
+      expect(screen.getByText("#3")).toBeInTheDocument();
+    });
+
+    it.each([
+      ["NO_SLI_REGRESSION" as const, /장애 전보다 나빠진 구간을 확인하지 못했습니다/],
+      ["INSUFFICIENT_TELEMETRY" as const, /지표가 부족해 장애 전과 비교하지 못했습니다/],
+    ])("says why nothing was ranked for %s", async (status, message) => {
+      const { detail, work } = await loadLocalized({
+        ...association,
+        status,
+        candidates: [],
+      });
+      renderReport(detail, work);
+
+      expect(screen.getByText(message)).toBeInTheDocument();
+    });
+  });
+
   it("adds nothing to a Report written before the localized contract", async () => {
     const { detail, work } = await load("inc-frontend-0003");
     renderReport(detail, work);

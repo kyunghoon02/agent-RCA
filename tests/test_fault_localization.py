@@ -16,18 +16,22 @@ from incident_platform.agent_rca import (
 from incident_platform.contracts import validate_contract
 from incident_platform.errors import ContractViolation
 from incident_platform.fault_localization import (
+    association_localization,
     incident_symptom,
     model_view,
     propagation_localization,
 )
+from incident_platform.knowledge import BoundedKnowledgeRetriever
 from incident_platform.reporting import render_markdown
 from incident_platform.repository import report_evidence_ids
+from incident_platform.sli_reporting import SLIAwareRCAService
 from incident_platform.viewer import IncidentViewerQueryService
 
 import tests.test_downstream_collection as downstream
 from tests.test_agent_rca import (
     AbstainingFakeRunner,
     PartialProofFakeRunner,
+    StaticKnowledgeRepository,
     SuccessfulFakeRunner,
     prepared_repository,
     service,
@@ -323,6 +327,24 @@ class LocalizedReportTests(KRCAContextFixture):
         with self.assertRaises(ValueError):
             render_markdown(run.report, language="ja")
 
+    def test_disabled_model_still_reports_the_propagation_ranking(self):
+        run = SLIAwareRCAService(
+            self.incidents,
+            BoundedKnowledgeRetriever(
+                StaticKnowledgeRepository(), utc_now=lambda: self.now
+            ),
+            None,
+        ).run(self.incident_id, context_id=self.context["context_id"])
+
+        self.assertEqual(run.analysis_mode, "deterministic")
+        self.assertNotIn("sli_assessment", run.report)
+        self.assertEqual(run.report["schema_version"], "1.3.0")
+        self.assertEqual(run.report["symptom"], {"sli": "latency"})
+        self.assertEqual(
+            run.report["fault_localization"],
+            propagation_localization(self.incident, self.context, self.evidence),
+        )
+
     def test_model_receives_the_symptom_and_the_localization(self):
         runner = LocalizedAbstainingRunner()
         self.run_agent(runner)
@@ -467,6 +489,90 @@ class UndeclaredSymptomTests(KRCAContextFixture):
         )
 
 
+class AssociationLocalizationTests(KRCAContextFixture):
+    def assessment(self, *hops, leading):
+        subject = self.features()[0]["subject"]
+        return {
+            "outcome": "TIED_HOPS" if len(leading) > 1 else "ASSOCIATED_HOP",
+            "sli_kind": "latency",
+            "cluster_id": subject["cluster_id"],
+            "namespace": subject["namespace"],
+            "entrypoint": {"service": "frontend", "operation": "POST"},
+            "leading_services": list(leading),
+            "hops": [
+                {
+                    "service": service,
+                    "operation": operation,
+                    "status": status,
+                    "correlation": 0.9,
+                    "path": [
+                        {"service": "frontend", "operation": "POST"},
+                        {"service": service, "operation": operation},
+                    ],
+                    "evidence_ids": [self.features()[0]["evidence_id"]],
+                }
+                for service, operation, status in hops
+            ],
+        }
+
+    def test_each_service_is_ranked_once_and_at_most_three_are_kept(self):
+        localization = association_localization(
+            self.assessment(
+                ("checkoutservice", "PlaceOrder", "ASSOCIATED"),
+                ("cartservice", "GetCart", "ASSOCIATED"),
+                ("checkoutservice", "Quote", "PROPAGATING"),
+                ("shippingservice", "Ship", "PROPAGATING"),
+                ("emailservice", "Send", "PROPAGATING"),
+                ("adservice", "GetAds", "NOT_DEGRADED"),
+                leading=("checkoutservice",),
+            ),
+            self.context,
+        )
+
+        self.assertEqual(
+            [
+                (item["rank"], item["api"]["service"], item["api"]["operation"])
+                for item in localization["candidates"]
+            ],
+            [
+                (1, "checkoutservice", "PlaceOrder"),
+                (2, "cartservice", "GetCart"),
+                (3, "shippingservice", "Ship"),
+            ],
+        )
+        # A service without a frozen Entity keeps its rank.
+        self.assertEqual(
+            [item["entity"] and item["entity"]["name"] for item in localization["candidates"]],
+            ["checkoutservice", None, None],
+        )
+
+    def test_only_the_propagation_method_must_split_its_score(self):
+        report = service(self.incidents, LocalizedAbstainingRunner()).run(
+            self.incident_id,
+            context_id=self.context["context_id"],
+            generated_at=self.now,
+        ).report
+        associated = association_localization(
+            self.assessment(
+                ("checkoutservice", "PlaceOrder", "ASSOCIATED"),
+                leading=("checkoutservice",),
+            ),
+            self.context,
+        )
+
+        validate_contract(
+            "rca-report.schema.json", dict(report, fault_localization=associated)
+        )
+        with self.assertRaises(ContractViolation):
+            validate_contract(
+                "rca-report.schema.json",
+                dict(
+                    report,
+                    fault_localization=dict(associated, method="krca-api-propagation"),
+                ),
+            )
+
+
 class SymptomAndContractTests(unittest.TestCase):
     def test_symptom_is_only_what_the_alert_declared(self):
         def incident(labels):
@@ -482,6 +588,14 @@ class SymptomAndContractTests(unittest.TestCase):
         self.assertEqual(
             incident_symptom(incident({"alertname": "SlowResponses"})),
             {"sli": "unspecified"},
+        )
+
+    def test_adapter_binding_decides_the_symptom_over_the_label(self):
+        incident = {"alert": {"labels": {"sli": "latency"}}}
+
+        self.assertEqual(
+            incident_symptom(incident, {"sli_kind": "failure_rate"}),
+            {"sli": "error-rate"},
         )
 
     def test_model_output_schema_matches_the_bilingual_draft_contract(self):

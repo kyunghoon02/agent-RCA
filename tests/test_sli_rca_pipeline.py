@@ -17,6 +17,7 @@ import tools.run_agent_worker as agent_runtime
 import tools.run_incident_worker as incident_runtime
 from incident_platform.agent_rca import AgentModelRun
 from incident_platform.errors import ContractViolation
+from incident_platform.fault_localization import propagation_localization
 from incident_platform.evidence import (
     CollectionRequest,
     EvidenceBuilder,
@@ -312,6 +313,22 @@ class KoreanAssociationClaimingRunner(AssociationClaimingRunner):
         return replace(model_run, draft=draft)
 
 
+class LocalizationRecordingRunner(KoreanAssociationClaimingRunner):
+    """Keep what the model was told about the symptom and where to look."""
+
+    def run(self, invocation):
+        self.symptom = invocation.symptom
+        self.fault_localization = invocation.fault_localization
+        return super().run(invocation)
+
+
+def ranked_services(localization):
+    return [
+        (candidate["rank"], candidate["api"]["service"])
+        for candidate in localization["candidates"]
+    ]
+
+
 class SLIRCAPipelineTests(unittest.TestCase):
     def setUp(self):
         self.reset()
@@ -519,6 +536,65 @@ class SLIRCAPipelineTests(unittest.TestCase):
         )
         self.assert_no_proof(report)
 
+    def test_report_holds_one_ranking_and_it_is_the_sli_ranking(self):
+        # Here the propagation score misses payments and ranks healthy inventory.
+        telemetry = failing("storefront", "orders")
+        telemetry[("payments", "latency")] = step(50.0, 5000.0)
+        for runner in (LocalizationRecordingRunner(), None):
+            with self.subTest("model" if runner else "deterministic"):
+                self.reset()
+                localized = self.localize(telemetry, ERROR_ALERT)
+                propagation = propagation_localization(
+                    self.incidents.get(self.incident_id),
+                    self.incidents.get_context(localized["context_id"]),
+                    self.incidents.list_evidence(self.incident_id),
+                )
+                self.assertEqual(
+                    ranked_services(propagation), [(1, "orders"), (2, "inventory")]
+                )
+
+                _, report = self.analyze(localized, runner)
+
+                self.assertEqual(report["schema_version"], "1.3.0")
+                # The adapter alert carries no ``sli`` label; its binding decides.
+                self.assertEqual(report["symptom"], {"sli": "error-rate"})
+                localization = report["fault_localization"]
+                self.assertEqual(localization["method"], "sli-association")
+                self.assertEqual(localization["status"], "TOP_N_READY")
+                self.assertEqual(
+                    localization["alerting_api"],
+                    report["sli_assessment"]["entrypoint"],
+                )
+                self.assertEqual(
+                    ranked_services(localization), [(1, "payments"), (2, "orders")]
+                )
+                leading, hop = (
+                    localization["candidates"][0],
+                    report["sli_assessment"]["hops"][0],
+                )
+                self.assertEqual(leading["entity"]["name"], "payments")
+                self.assertEqual(leading["score"], hop["correlation"])
+                self.assertEqual(leading["evidence_ids"], hop["evidence_ids"])
+                self.assertEqual(
+                    leading["path"],
+                    [
+                        "storefront::POST /orders",
+                        "orders::POST /internal/orders",
+                        "payments::POST /charges",
+                    ],
+                )
+                if runner is not None:
+                    self.assertEqual(runner.symptom, report["symptom"])
+                    self.assertEqual(runner.fault_localization, localization)
+                markdown = self.incidents.get_report_markdown(report["report_id"])
+                self.assertIn("### Candidate 1: `payments`", markdown)
+                self.assertIn("- Correlation with the alerting API:", markdown)
+                self.assertNotIn("Propagation score", markdown)
+                self.assertIn(
+                    "- 알림이 발생한 API와의 상관계수:",
+                    render_markdown(report, language="ko"),
+                )
+
     def test_equal_siblings_stay_tied(self):
         report = self.report_for(failing(*SERVICES), ERROR_ALERT)
 
@@ -529,6 +605,13 @@ class SLIRCAPipelineTests(unittest.TestCase):
             [item["status"] for item in report["hypotheses"][:3]],
             ["competing", "competing", "unresolved"],
         )
+        self.assertEqual(
+            ranked_services(report["fault_localization"]),
+            [(1, "inventory"), (1, "payments"), (3, "orders")],
+        )
+        markdown = self.incidents.get_report_markdown(report["report_id"])
+        self.assertIn("### Candidate 1 (tied): `payments`", markdown)
+        self.assertIn("### Candidate 3: `orders`", markdown)
         self.assert_no_proof(report)
 
     def test_cycle_between_direct_candidates_stays_tied(self):
@@ -580,6 +663,10 @@ class SLIRCAPipelineTests(unittest.TestCase):
         reasons = {hop["service"]: hop["reason_codes"] for hop in assessment["hops"]}
         self.assertIn("CHILD_ONSET_AFTER_ENTRYPOINT", reasons["orders"])
         self.assertIn("CALL_PATH_NOT_CONTIGUOUS", reasons["payments"])
+        self.assertEqual(
+            report["fault_localization"]["status"], "NO_SUSPICIOUS_DOWNSTREAM"
+        )
+        self.assertEqual(report["fault_localization"]["candidates"], [])
 
     def test_healthy_entrypoint_never_ranks_an_abnormal_child(self):
         report = self.report_for(failing("orders"), ERROR_ALERT)
@@ -587,6 +674,8 @@ class SLIRCAPipelineTests(unittest.TestCase):
         self.assertEqual(report["sli_assessment"]["outcome"], "NO_SLI_REGRESSION")
         self.assertEqual(report["sli_assessment"]["leading_services"], [])
         self.assertIn("not confirmed", report["hypotheses"][0]["summary"])
+        self.assertEqual(report["fault_localization"]["status"], "NO_SLI_REGRESSION")
+        self.assertEqual(report["fault_localization"]["candidates"], [])
         self.assert_no_proof(report)
 
     def test_unusable_entrypoint_telemetry_is_reported_as_missing(self):
@@ -615,6 +704,10 @@ class SLIRCAPipelineTests(unittest.TestCase):
                 self.assertIn(reason, assessment["impact"]["reason_codes"])
                 self.assertEqual(assessment["leading_services"], [])
                 self.assertIn(reason, assessment["missing_evidence"][0])
+                self.assertEqual(
+                    report["fault_localization"]["status"], "INSUFFICIENT_TELEMETRY"
+                )
+                self.assertEqual(report["fault_localization"]["candidates"], [])
                 self.assert_no_proof(report)
 
     def test_unobserved_sibling_is_listed_as_missing_evidence(self):
@@ -813,6 +906,8 @@ class UnprofiledIncidentTests(unittest.TestCase):
         self.assertEqual(
             run.report["root_cause"]["cause_id"], "kubernetes.container-oomkilled"
         )
+        # Nothing to say about the symptom or where to look, so no newer contract.
+        self.assertEqual(run.report["schema_version"], "1.1.0")
         self.assertEqual(repository.get(incident_id)["status"], "REPORTED")
 
 

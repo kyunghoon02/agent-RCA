@@ -85,7 +85,8 @@ SLI 판정 없이 기존 Service 수집만 한다.
 
 [KRCA contract](../../contracts/krca-drilldown.md#user-facing-sli-assessment)가 계산 규칙을
 정의한다. Report의 `sli_assessment`와 1순위 가설에 영향받은 진입점, 기준값과 장애값,
-traffic, 표본 coverage, 순위가 매겨진 hop, Evidence ID, 부족한 근거가 남는다.
+traffic, 표본 coverage, hop별 비교, Evidence ID, 부족한 근거가 남는다. 의심 서비스 순위는
+`fault_localization`에 `sli-association` 방식으로 들어가 Viewer의 `어디를 볼 것인가`에 표시된다.
 
 | `outcome` | 의미 |
 |---|---|

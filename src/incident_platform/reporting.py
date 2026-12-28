@@ -13,7 +13,9 @@ from typing import Any, Dict, Mapping, Optional, Sequence, Tuple
 from .contracts import validate_contract
 from .deterministic import DeterministicDecision, RuleEvaluation
 from .errors import ContractViolation
+from .fault_localization import ASSOCIATION_METHOD, attach_localization
 from .network_policy import NETWORK_POLICY_CAUSE
+from .repository import report_evidence_ids
 from .sli import (
     apply_sli_assessment,
     describe_hop,
@@ -180,6 +182,8 @@ class FastPathReportBuilder:
         decision: DeterministicDecision,
         generated_at: datetime,
         minimum_context_completeness: float,
+        symptom: Mapping[str, str],
+        fault_localization: Optional[Mapping[str, Any]],
         sli_assessment: Optional[Mapping[str, Any]] = None,
         limitations: Sequence[str] = (),
     ) -> Tuple[Dict[str, Any], str]:
@@ -204,6 +208,7 @@ class FastPathReportBuilder:
                 "Context completeness is below the minimum for a conclusive result."
             )
         report["limitations"].extend(limitations)
+        attach_localization(report, symptom, fault_localization)
         if sli_assessment is not None:
             # Two simultaneously proven rules stay ahead of statistical hops.
             apply_sli_assessment(
@@ -564,16 +569,7 @@ class FastPathReportBuilder:
     def _validate_cross_references(
         context: Mapping[str, Any], report: Mapping[str, Any]
     ) -> None:
-        context_ids = set(context["evidence_ids"])
-        report_ids = set()
-        root_cause = report["root_cause"]
-        if root_cause is not None:
-            report_ids.update(root_cause["supporting_evidence_ids"])
-        for hypothesis in report["hypotheses"]:
-            report_ids.update(hypothesis["supporting_evidence_ids"])
-            report_ids.update(hypothesis["contradicting_evidence_ids"])
-        report_ids.update(report.get("sli_assessment", {}).get("evidence_ids", ()))
-        unknown = sorted(report_ids - context_ids)
+        unknown = sorted(report_evidence_ids(report) - set(context["evidence_ids"]))
         if unknown:
             raise ContractViolation(
                 f"RCA Report references Evidence outside Context Package: {unknown}"
@@ -631,12 +627,19 @@ _MARKDOWN_LABELS: Dict[str, Dict[str, str]] = {
             "Propagation ranking of where the symptom originates. A candidate "
             "is a place to investigate, not a proven cause."
         ),
+        "association_note": (
+            "Services that regressed from their pre-incident baseline together "
+            "with the alerting API. A candidate is a place to investigate, not "
+            "a proven cause."
+        ),
         "method": "Method",
         "alerting_api": "Alerting API",
         "result": "Result",
         "candidate": "Candidate",
         "entity": "Entity",
         "entity_not_frozen": "Not in the frozen Context",
+        "tied": "tied",
+        "association_score": "Correlation with the alerting API",
         "propagation_score": "Propagation score",
         "propagation_path": "Path",
         "failure_rate": "failure rate",
@@ -676,12 +679,18 @@ _MARKDOWN_LABELS: Dict[str, Dict[str, str]] = {
             "증상이 시작된 위치를 API 전파 순위로 추정한 결과입니다. 후보는 "
             "조사할 위치이며 증명된 원인이 아닙니다."
         ),
+        "association_note": (
+            "장애 전 기준값보다 나빠졌고 알림이 발생한 API와 함께 움직인 "
+            "서비스입니다. 후보는 조사할 위치이며 증명된 원인이 아닙니다."
+        ),
         "method": "방법",
         "alerting_api": "알림이 발생한 API",
         "result": "결과",
         "candidate": "후보",
         "entity": "Entity",
         "entity_not_frozen": "Frozen Context에 없음",
+        "tied": "동률",
+        "association_score": "알림이 발생한 API와의 상관계수",
         "propagation_score": "전파 점수",
         "propagation_path": "전파 경로",
         "failure_rate": "오류율",
@@ -803,12 +812,14 @@ def render_markdown(report: Mapping[str, Any], *, language: str = "en") -> str:
     localization = report.get("fault_localization")
     if localization is not None:
         alerting = localization["alerting_api"]
+        associated = localization["method"] == ASSOCIATION_METHOD
+        ranks = [candidate["rank"] for candidate in localization["candidates"]]
         lines.extend(
             [
                 "",
                 f"## {text['fault_localization']}",
                 "",
-                text["localization_note"],
+                text["association_note" if associated else "localization_note"],
                 "",
                 f"- {text['method']}: `{_markdown_text(localization['method'])}`",
                 f"- {text['alerting_api']}: "
@@ -821,8 +832,9 @@ def render_markdown(report: Mapping[str, Any], *, language: str = "en") -> str:
             lines.extend(
                 [
                     "",
-                    f"### {text['candidate']} {candidate['rank']}: "
-                    f"`{_markdown_text(candidate['api']['service'])}`",
+                    f"### {text['candidate']} {candidate['rank']}"
+                    + (f" ({text['tied']})" if ranks.count(candidate["rank"]) > 1 else "")
+                    + f": `{_markdown_text(candidate['api']['service'])}`",
                     "",
                     f"- {text['entity']}: "
                     + (
@@ -830,7 +842,9 @@ def render_markdown(report: Mapping[str, Any], *, language: str = "en") -> str:
                         if candidate["entity"] is not None
                         else text["entity_not_frozen"]
                     ),
-                    f"- {text['propagation_score']}: `{candidate['score']}` "
+                    f"- {text['association_score']}: `{candidate['score']}`"
+                    if associated
+                    else f"- {text['propagation_score']}: `{candidate['score']}` "
                     f"({text['failure_rate']} `{candidate['failure_rate_score']}`, "
                     f"{text['latency']} `{candidate['latency_score']}`)",
                     f"- {text['propagation_path']}: "
