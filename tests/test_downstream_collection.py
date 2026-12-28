@@ -486,6 +486,26 @@ class DownstreamCollectionTests(unittest.TestCase):
         self.assertEqual(len(self.incidents.list_evidence(self.incident_id)), 3)
         self.assertIsNone(self.incidents.get_localization_collection(self.incident_id))
 
+    def test_localization_that_outlives_its_lease_is_retried_not_failed(self):
+        collect = self.collection.collect_localization_candidates
+
+        def slow(*args, **kwargs):
+            run = collect(*args, **kwargs)
+            self.now += timedelta(seconds=121)
+            return run
+
+        with patch.object(self.collection, "collect_localization_candidates", slow):
+            late = self.worker.process_one()
+
+        self.assertEqual((late["status"], late["stage"]), ("LEASE_LOST", "LOCALIZATION"))
+        self.assertEqual(self.incidents.get(self.incident_id)["status"], "LOCALIZING")
+        self.assertIsNone(self.incidents.get_localization_collection(self.incident_id))
+
+        retried = self.worker.process_one()
+
+        self.assertEqual((retried["status"], retried["attempt"]), ("PROCESSED", 2))
+        self.assertEqual(self.incidents.get(self.incident_id)["status"], "ANALYZING")
+
     def test_invalid_batch_is_atomic_and_does_not_replace_initial_statuses(self):
         claim = self.claim()
         self.worker._collect_krca_candidates(

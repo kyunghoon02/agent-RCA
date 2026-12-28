@@ -20,6 +20,7 @@ from incident_platform.collectors import (
     CollectorSpec,
     IncidentCollectionService,
 )
+from incident_platform.errors import WorkLeaseLost
 from incident_platform.evidence import EvidenceWindow, ResourceScope, format_time, parse_time
 from incident_platform.incident_work import (
     IncidentLocalizationWorkRepository,
@@ -812,6 +813,10 @@ class IncidentWorker:
                     now=self._clock(),
                     error_code=error_code,
                 )
+            except WorkLeaseLost:
+                return self._lease_lost(
+                    "COLLECTION", claim, reaped=collection_reaped + localization_reaped
+                )
             except Exception:
                 return {
                     "status": "FAILURE_PERSISTENCE_FAILED",
@@ -829,6 +834,19 @@ class IncidentWorker:
                 "error_code": error_code,
                 "reaped": collection_reaped + localization_reaped,
             }
+
+    @staticmethod
+    def _lease_lost(stage: str, claim: Any, *, reaped: int) -> Mapping[str, Any]:
+        # Recording a failure needs a live lease too, so every error after the
+        # lease is gone ends here and the Incident is left alone: the next claim
+        # retries the work, or the reaper fails it once its attempts are exhausted.
+        return {
+            "status": "LEASE_LOST",
+            "stage": stage,
+            "incident_id": claim.incident_id,
+            "attempt": claim.attempt_count,
+            "reaped": reaped,
+        }
 
     def _process_localization(
         self,
@@ -968,6 +986,8 @@ class IncidentWorker:
                     now=self._clock(),
                     error_code=error_code,
                 )
+            except WorkLeaseLost:
+                return self._lease_lost("LOCALIZATION", claim, reaped=reaped)
             except Exception:
                 return {
                     "status": "FAILURE_PERSISTENCE_FAILED",
@@ -1029,7 +1049,7 @@ class IncidentWorker:
             )
         now = self._clock()
         if now >= claim.lease_expires_at:
-            raise ValueError("localization work lease expired before Context freeze")
+            raise WorkLeaseLost("localization work lease expired before Context freeze")
         self._localization_work.renew(
             claim,
             now=now,

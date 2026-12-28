@@ -527,11 +527,65 @@ class IncidentWorkerRuntimeTests(unittest.TestCase):
 
         result = worker.process_one()
 
-        self.assertEqual(result["status"], "FAILURE_PERSISTENCE_FAILED")
-        self.assertEqual(result["error_code"], "INVALIDTRANSITION")
+        self.assertEqual((result["status"], result["stage"]), ("LEASE_LOST", "COLLECTION"))
         self.assertEqual(len(snapshots), 1)
         self.assertEqual(snapshot(), snapshots[0])
         self.assertEqual(work._items[incident_id]["worker_id"], "replacement-worker")
+
+    def test_collection_that_outlives_its_lease_is_retried_not_failed(self) -> None:
+        incidents = InMemoryIncidentRepository()
+        work = InMemoryIncidentWorkRepository(incidents)
+        incident = AlertmanagerIngestionService(incidents).ingest(payload(), received_at=NOW)[0].incident
+        incident_id = incident["incident_id"]
+        work.enqueue(incident_id, available_at=NOW)
+        clock_value = [NOW]
+        durations = [timedelta(seconds=121), timedelta(seconds=1)]
+        class SlowThenFastProvider(StaticProvider):
+            def collect(provider, request):
+                clock_value[0] += durations.pop(0)
+                return super().collect(request)
+        clock = lambda: clock_value[0]
+        collection = IncidentCollectionService(
+            incidents, CollectorOrchestrator([CollectorSpec("prometheus", SlowThenFastProvider())]), clock=clock,
+        )
+        worker = IncidentWorker(config(), incidents, work, collection, clock=clock)
+
+        late = worker.process_one()
+
+        self.assertEqual((late["status"], late["attempt"]), ("LEASE_LOST", 1))
+        self.assertEqual(incidents.get(incident_id)["status"], "COLLECTING")
+        self.assertEqual(incidents.list_evidence(incident_id), [])
+
+        retried = worker.process_one()
+
+        self.assertEqual((retried["status"], retried["attempt"]), ("PROCESSED", 2))
+        self.assertEqual(incidents.get(incident_id)["status"], "LOCALIZING")
+        self.assertEqual(len(incidents.list_evidence(incident_id)), 1)
+
+    def test_collection_that_always_outlives_its_lease_ends_as_exhausted(self) -> None:
+        incidents = InMemoryIncidentRepository()
+        work = InMemoryIncidentWorkRepository(incidents)
+        incident = AlertmanagerIngestionService(incidents).ingest(payload(), received_at=NOW)[0].incident
+        incident_id = incident["incident_id"]
+        work.enqueue(incident_id, available_at=NOW)
+        clock_value = [NOW]
+        class AlwaysSlowProvider(StaticProvider):
+            def collect(provider, request):
+                clock_value[0] += timedelta(seconds=121)
+                return super().collect(request)
+        clock = lambda: clock_value[0]
+        collection = IncidentCollectionService(
+            incidents, CollectorOrchestrator([CollectorSpec("prometheus", AlwaysSlowProvider())]), clock=clock,
+        )
+        worker = IncidentWorker(config(), incidents, work, collection, clock=clock)
+
+        attempts = [worker.process_one() for _ in range(config().max_attempts)]
+        final = worker.process_one()
+
+        self.assertEqual({item["status"] for item in attempts}, {"LEASE_LOST"})
+        self.assertEqual((final["status"], final["reaped"]), ("IDLE", 1))
+        self.assertEqual(incidents.get(incident_id)["status"], "FAILED")
+        self.assertEqual(work._items[incident_id]["error_code"], "LEASE_ATTEMPTS_EXHAUSTED")
 
     def test_worker_finishes_localization_before_claiming_more_collection(self) -> None:
         incidents = InMemoryIncidentRepository()

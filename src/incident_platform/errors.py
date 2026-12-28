@@ -17,6 +17,15 @@ class InvalidTransition(IncidentPlatformError):
     """An Incident status transition violates the lifecycle contract."""
 
 
+class WorkLeaseLost(InvalidTransition):
+    """A worker no longer holds the lease of the work it tries to write.
+
+    This says nothing about the work itself, so it must not fail the Incident:
+    another claim may retry it, and the reaper ends it once its attempts are
+    exhausted.
+    """
+
+
 class ContractViolation(IncidentPlatformError):
     """A runtime object does not satisfy a frozen JSON contract."""
 
