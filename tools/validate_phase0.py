@@ -1771,6 +1771,7 @@ def validate_incident_platform_manifest() -> None:
         )
         != "300"
         or agent_env.get("AGENT_WORKER_METRICS_PORT", {}).get("value") != "9090"
+        or agent_env.get("AGENT_RCA_MODEL_ENABLED", {}).get("value") != "true"
         or agent_env.get("AGENT_RCA_MODEL", {}).get("value") != "claude-fable-5-2"
         or agent_env.get("AGENT_RCA_MAX_TOOL_CALLS", {}).get("value") != "12"
         or agent_env.get("AGENT_RCA_MAX_EVIDENCE_CANDIDATES", {}).get("value")
@@ -1780,7 +1781,7 @@ def validate_incident_platform_manifest() -> None:
         or agent_env.get("ANTHROPIC_API_KEY", {})
         .get("valueFrom", {})
         .get("secretKeyRef")
-        != {"name": "incident-agent-auth", "key": "api-key"}
+        != {"name": "incident-agent-auth", "key": "api-key", "optional": True}
         or agent_env.get("POSTGRES_PASSWORD", {})
         .get("valueFrom", {})
         .get("secretKeyRef")

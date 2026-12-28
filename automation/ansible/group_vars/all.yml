@@ -200,6 +200,7 @@ incident_platform_viewer_frontend_network_policy: incident-viewer-frontend-netwo
 incident_platform_viewer_frontend_remote_directory: /etc/agent-rca/incident-viewer-frontend
 incident_platform_viewer_frontend_remote_manifest: /etc/agent-rca/incident-viewer-frontend/runtime.yaml
 incident_platform_agent_runtime_enabled: "{{ incident_platform.agent_worker.enabled }}"
+incident_platform_agent_model_enabled: true
 incident_platform_agent_worker_deployment: incident-agent-worker
 incident_platform_agent_secret: incident-agent-auth
 incident_platform_alertmanager_config: agent-rca-incidents

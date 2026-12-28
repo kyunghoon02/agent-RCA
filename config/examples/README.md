@@ -101,7 +101,10 @@ OOMKilled, image pull failure, missing ConfigMap 증명 조건을 만족할 때�
 
 모델 호출이 실패하거나 초안이 거부되어도 SLI Evidence가 있으면 규칙 기반 Report를 저장한다.
 모델을 쓰지 않으려면 Agent worker에 `AGENT_RCA_MODEL_ENABLED=false`를 설정한다. 이때
-`ANTHROPIC_API_KEY`는 필요 없고 모든 Report가 규칙 기반으로 만들어진다.
+`ANTHROPIC_API_KEY`는 필요 없고 모든 Report가 규칙 기반으로 만들어진다. Ansible로 배포할 때는
+[group_vars/all.yml](../../automation/ansible/group_vars/all.yml)의
+`incident_platform_agent_model_enabled`를 `false`로 바꾼다. 배포가 worker에 이 값을 설정하고
+API key를 요구하지 않는다.
 
 ## 정책 조정
 
