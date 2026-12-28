@@ -10,7 +10,7 @@ from incident_platform.collectors import (
     CollectorSpec,
     IncidentCollectionService,
 )
-from incident_platform.errors import ContractViolation, InvalidTransition
+from incident_platform.errors import ContractViolation, InvalidTransition, WorkLeaseLost
 from incident_platform.evidence import (
     CollectionRequest, EvidenceBuilder, EvidenceDraft, EvidenceWindow, ProviderBatch, ResourceScope,
 )
@@ -208,6 +208,18 @@ class IncidentWorkClaimTests(unittest.TestCase):
                                         outcome="SUCCEEDED", now=claim.lease_expires_at)
         self.assertEqual(self._collection_snapshot(claim.incident_id), before)
 
+    def test_expired_lease_cannot_fail_the_work_and_stays_retryable(self) -> None:
+        claim = self.claim()
+        before = self._collection_snapshot(claim.incident_id)
+        with self.assertRaisesRegex(WorkLeaseLost, "expired"):
+            self.work.fail(claim, now=claim.lease_expires_at, error_code="LATE_WORKER")
+        self.assertEqual(self._collection_snapshot(claim.incident_id), before)
+
+        retry = self.claim(worker_id="worker-b", now=claim.lease_expires_at)
+        self.assertEqual(retry.attempt_count, 2)
+        self.work.fail(retry, now=NOW + timedelta(seconds=31), error_code="REAL_FAILURE")
+        self.assertEqual(self.incidents.get(claim.incident_id)["status"], "FAILED")
+
     def test_collection_commit_uses_renewed_persisted_lease(self) -> None:
         claim = self.claim()
         self.work.renew(claim, now=NOW + timedelta(seconds=20), lease_duration=timedelta(seconds=30))
@@ -395,6 +407,15 @@ class IncidentLocalizationWorkClaimTests(unittest.TestCase):
             lease_duration=timedelta(seconds=30),
             max_attempts=3,
         )
+
+    def test_expired_lease_cannot_fail_the_work_and_stays_retryable(self) -> None:
+        claim = self.claim()
+        with self.assertRaisesRegex(WorkLeaseLost, "expired"):
+            self.work.fail(claim, now=claim.lease_expires_at, error_code="LATE_WORKER")
+        self.assertEqual(self.incidents.get(claim.incident_id)["status"], "LOCALIZING")
+
+        retry = self.claim(worker_id="worker-b", now=claim.lease_expires_at)
+        self.assertEqual(retry.attempt_count, 2)
 
     def test_claim_is_exclusive_and_fenced(self) -> None:
         stale = self.claim()

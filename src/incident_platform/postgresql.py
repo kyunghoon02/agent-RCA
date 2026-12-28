@@ -32,7 +32,7 @@ from typing import (
 from .collection_commit import prepare_collection_commit
 from .contracts import validate_contract
 from .evidence import EvidenceWindow, parse_time
-from .errors import InvalidTransition
+from .errors import InvalidTransition, WorkLeaseLost
 from .localization_collection import (
     LOCALIZATION_COLLECTION_EVENT,
     prepare_localization_collection,
@@ -1226,18 +1226,8 @@ class PostgreSQLIncidentWorkRepository:
         with _connection(self._connection_factory) as connection:
             with connection.cursor() as cursor:
                 # Lock order matches claim/ack: initial collection work first,
-                # then Incident. Use persisted expiry so renewals are honored.
-                cursor.execute(
-                    """SELECT lease_expires_at FROM incident_work_items
-                       WHERE incident_id = %s AND state = 'RUNNING'
-                         AND claim_token = %s AND worker_id = %s FOR UPDATE""",
-                    (claim.incident_id, claim.claim_token, claim.worker_id),
-                )
-                row = cursor.fetchone()
-                if row is None:
-                    raise InvalidTransition("Incident work claim is stale")
-                if row[0] <= now:
-                    raise InvalidTransition("Incident collection work lease expired")
+                # then Incident.
+                self._lock_current_claim(cursor, claim, leased_at=now)
                 incident = PostgreSQLIncidentRepository._locked_incident(cursor, claim.incident_id)
                 updated, candidates, details = prepare_collection_commit(
                     incident, collector_statuses=collector_statuses,
@@ -1365,7 +1355,7 @@ class PostgreSQLIncidentWorkRepository:
                 )
                 row = cursor.fetchone()
                 if row is None:
-                    raise InvalidTransition("Incident work claim is stale")
+                    raise WorkLeaseLost("Incident work claim is stale")
                 incident = PostgreSQLIncidentRepository._locked_incident(
                     cursor, claim.incident_id
                 )
@@ -1437,7 +1427,7 @@ class PostgreSQLIncidentWorkRepository:
             raise ValueError("failure metadata is invalid")
         with _connection(self._connection_factory) as connection:
             with connection.cursor() as cursor:
-                self._lock_current_claim(cursor, claim)
+                self._lock_current_claim(cursor, claim, leased_at=now)
                 incident = PostgreSQLIncidentRepository._locked_incident(
                     cursor, claim.incident_id
                 )
@@ -1575,18 +1565,28 @@ class PostgreSQLIncidentWorkRepository:
         return updated
 
     @staticmethod
-    def _lock_current_claim(cursor: Any, claim: IncidentWorkClaim) -> None:
+    def _lock_current_claim(
+        cursor: Any, claim: IncidentWorkClaim, *, leased_at: Optional[datetime] = None
+    ) -> None:
+        """Lock the claimed work, and with ``leased_at`` require a live lease.
+
+        The persisted expiry is compared so renewals are honored.
+        """
+
         cursor.execute(
             """
-            SELECT 1 FROM incident_work_items
+            SELECT lease_expires_at FROM incident_work_items
             WHERE incident_id = %s AND state = 'RUNNING'
               AND claim_token = %s AND worker_id = %s
             FOR UPDATE
             """,
             (claim.incident_id, claim.claim_token, claim.worker_id),
         )
-        if cursor.fetchone() is None:
-            raise InvalidTransition("Incident work claim is stale")
+        row = cursor.fetchone()
+        if row is None:
+            raise WorkLeaseLost("Incident work claim is stale")
+        if leased_at is not None and row[0] <= leased_at:
+            raise WorkLeaseLost("Incident collection work lease expired")
 
 
 class PostgreSQLIncidentLocalizationWorkRepository:
@@ -1609,17 +1609,7 @@ class PostgreSQLIncidentLocalizationWorkRepository:
             raise ValueError("collection completion time must be timezone-aware")
         with _connection(self._connection_factory) as connection:
             with connection.cursor() as cursor:
-                cursor.execute(
-                    """SELECT lease_expires_at FROM incident_localization_work_items
-                       WHERE incident_id = %s AND state = 'RUNNING'
-                         AND claim_token = %s AND worker_id = %s FOR UPDATE""",
-                    (claim.incident_id, claim.claim_token, claim.worker_id),
-                )
-                row = cursor.fetchone()
-                if row is None:
-                    raise InvalidTransition("Incident localization work claim is stale")
-                if row[0] <= now:
-                    raise InvalidTransition("Incident localization work lease expired")
+                self._lock_current_claim(cursor, claim, leased_at=now)
                 return PostgreSQLIncidentRepository._store_localization_collection(
                     cursor,
                     claim.incident_id,
@@ -1736,7 +1726,7 @@ class PostgreSQLIncidentLocalizationWorkRepository:
                 )
                 row = cursor.fetchone()
                 if row is None:
-                    raise InvalidTransition(
+                    raise WorkLeaseLost(
                         "Incident localization work claim is stale"
                     )
                 incident = PostgreSQLIncidentRepository._locked_incident(
@@ -1798,7 +1788,7 @@ class PostgreSQLIncidentLocalizationWorkRepository:
             raise ValueError("failure metadata is invalid")
         with _connection(self._connection_factory) as connection:
             with connection.cursor() as cursor:
-                self._lock_current_claim(cursor, claim)
+                self._lock_current_claim(cursor, claim, leased_at=now)
                 incident = PostgreSQLIncidentRepository._locked_incident(
                     cursor, claim.incident_id
                 )
@@ -1908,18 +1898,28 @@ class PostgreSQLIncidentLocalizationWorkRepository:
         return updated
 
     @staticmethod
-    def _lock_current_claim(cursor: Any, claim: IncidentWorkClaim) -> None:
+    def _lock_current_claim(
+        cursor: Any, claim: IncidentWorkClaim, *, leased_at: Optional[datetime] = None
+    ) -> None:
+        """Lock the claimed work, and with ``leased_at`` require a live lease.
+
+        The persisted expiry is compared so renewals are honored.
+        """
+
         cursor.execute(
             """
-            SELECT 1 FROM incident_localization_work_items
+            SELECT lease_expires_at FROM incident_localization_work_items
             WHERE incident_id = %s AND state = 'RUNNING'
               AND claim_token = %s AND worker_id = %s
             FOR UPDATE
             """,
             (claim.incident_id, claim.claim_token, claim.worker_id),
         )
-        if cursor.fetchone() is None:
-            raise InvalidTransition("Incident localization work claim is stale")
+        row = cursor.fetchone()
+        if row is None:
+            raise WorkLeaseLost("Incident localization work claim is stale")
+        if leased_at is not None and row[0] <= leased_at:
+            raise WorkLeaseLost("Incident localization work lease expired")
 
 
 class PostgreSQLIncidentAnalysisWorkRepository:

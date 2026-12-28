@@ -16,7 +16,7 @@ from incident_platform.evidence import (
     EvidenceDraft,
     EvidenceWindow,
 )
-from incident_platform.errors import ContractViolation, InvalidTransition
+from incident_platform.errors import ContractViolation, InvalidTransition, WorkLeaseLost
 from incident_platform.incidents import AlertmanagerNormalizer
 from incident_platform.postgresql import (
     ANALYSIS_WORK_CHANNEL,
@@ -1213,6 +1213,9 @@ class PostgreSQLLiveContractTests(unittest.TestCase):
             work.store_collection(
                 claim, **dict(kwargs, now=now + timedelta(seconds=31))
             )
+        with self.assertRaisesRegex(WorkLeaseLost, "expired"):
+            work.fail(claim, now=now + timedelta(seconds=31), error_code="LATE_WORKER")
+        self.assertEqual(repository.get(incident["incident_id"])["status"], "LOCALIZING")
         reclaimed = work.claim_next(
             worker_id="replacement-contract",
             now=now + timedelta(seconds=31),
@@ -1282,7 +1285,15 @@ class PostgreSQLLiveContractTests(unittest.TestCase):
             work.commit_collection(claim, collector_statuses=statuses, evidence_items=evidence,
                                    outcome="SUCCEEDED", now=claim.lease_expires_at)
         self.assertEqual(self._collection_snapshot(repository, claim.incident_id), before)
-        work.fail(claim, now=FIXED_TIME + timedelta(seconds=31), error_code="TEST_CLEANUP")
+        # Nor may the late worker fail it: the work stays claimable.
+        with self.assertRaisesRegex(WorkLeaseLost, "expired"):
+            work.fail(claim, now=claim.lease_expires_at, error_code="LATE_WORKER")
+        self.assertEqual(self._collection_snapshot(repository, claim.incident_id), before)
+        retry = work.claim_next(worker_id="collection-b", now=claim.lease_expires_at,
+                                lease_duration=timedelta(seconds=30), max_attempts=3)
+        self.assertEqual((retry.incident_id, retry.attempt_count), (claim.incident_id, 2))
+        work.fail(retry, now=FIXED_TIME + timedelta(seconds=31), error_code="TEST_CLEANUP")
+        self.assertEqual(repository.get(claim.incident_id)["status"], "FAILED")
 
     def test_collection_commit_honors_renewal_of_persisted_lease(self) -> None:
         repository, work, claim, statuses, evidence = self._collection_fixture()
