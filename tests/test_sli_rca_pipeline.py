@@ -799,6 +799,28 @@ class SLIRCAPipelineTests(unittest.TestCase):
         self.assertFalse(report["sli_assessment"]["causality_verified"])
         self.assertEqual(report["sli_assessment"]["leading_services"], ["payments"])
 
+    def test_report_without_a_model_needs_the_proof_to_bind_to_the_context(self):
+        localized = self.localize(
+            failing("storefront", "orders", "payments"), ERROR_ALERT, oom_service="payments"
+        )
+        context = self.incidents.get_context(localized["context_id"])
+        # The OOM Evidence stays frozen, but no Entity of the Context is its Pod.
+        for path in context["state_paths"]:
+            path["entities"] = [
+                item for item in path["entities"] if item["entity_type"] != "Pod"
+            ]
+        with patch.object(self.incidents, "get_context", lambda context_id: deepcopy(context)):
+            _, report = self.analyze(localized)
+
+        self.assert_no_proof(report)
+        unproven = next(
+            item
+            for item in report["hypotheses"]
+            if item["cause_id"] == "kubernetes.container-oomkilled"
+        )
+        self.assertEqual(unproven["status"], "unresolved")
+        self.assertIn("frozen Context", unproven["missing_evidence"][0])
+
     def test_model_cannot_turn_an_association_into_proof(self):
         localized = self.localize(
             failing("storefront", "orders", "payments"), ERROR_ALERT

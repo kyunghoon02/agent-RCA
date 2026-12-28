@@ -9,7 +9,7 @@ from incident_platform.deterministic import DeterministicRCAEngine
 from incident_platform.evidence import (
     CollectionRequest, EvidenceBuilder, EvidenceDraft, EvidenceWindow, ResourceScope,
 )
-from incident_platform.proof_binding import bound_root_proof
+from incident_platform.proof_binding import bind_decision, bound_root_proof
 from incident_platform.stategraph import EntityIdentity
 from tests.test_agent_rca import NOW, prepared_repository
 
@@ -225,6 +225,35 @@ class ProofBindingTests(unittest.TestCase):
         other_pod = subject(cluster="other-cluster")
         for target in (entity(cm), entity(other_pod)):
             self.assertIsNone(self.bind(target, self.missing_pair(pod=other_pod), cause=CONFIG, extra=[entity(self.pod_a), entity(other_pod)]))
+
+    def test_rule_itself_does_not_join_configmap_evidence_across_clusters(self):
+        engine = DeterministicRCAEngine()
+        self.assertEqual(engine.evaluate(self.missing_pair()).root_cause_id, CONFIG)
+        for pod in (subject(cluster="other-cluster"),
+                    {key: value for key, value in self.pod_a.items() if key != "cluster_id"}):
+            decision = engine.evaluate(self.missing_pair(pod=pod))
+            self.assertEqual((decision.status, decision.root_cause_id), ("ABSTAIN", None))
+
+    def test_decision_without_a_model_needs_an_entity_that_can_claim_it(self):
+        engine = DeterministicRCAEngine()
+        for evidence, cause in ((self.pair(self.pod_a), OOM), (self.missing_pair(), CONFIG)):
+            decision = engine.evaluate(evidence)
+            self.assertEqual((decision.status, decision.root_cause_id), ("PROVEN", cause))
+            for pod, bound in ((self.pod_a, True), (self.pod_b, False),
+                               (subject(cluster="other-cluster"), False)):
+                with self.subTest(cause=cause, pod=pod["name"], cluster=pod["cluster_id"]):
+                    context = copy.deepcopy(self.base)
+                    context["source_entity"] = entity(pod)
+                    context["state_paths"] = []
+                    result = bind_decision(decision, context=context, evidence=evidence, proof_engine=engine)
+                    if bound:
+                        self.assertIs(result, decision)
+                        continue
+                    self.assertEqual((result.status, result.root_cause_id), ("ABSTAIN", None))
+                    (evaluation,) = [item for item in result.evaluations if item.rule_id == cause]
+                    self.assertEqual(evaluation.status, "INSUFFICIENT")
+                    self.assertTrue(evaluation.missing_requirements)
+                    self.assertEqual(evaluation.supporting_evidence_ids, decision.supporting_evidence_ids)
 
     def test_missing_configmap_extra_event_does_not_authorize_wrong_pod(self):
         evidence = [*self.missing_pair(), self.evidence(self.pod_b, {
