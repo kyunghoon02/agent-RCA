@@ -180,6 +180,7 @@ def compare_sli(
     breaches = _sustained_breaches(
         [(item, values[item] >= threshold) for item in evaluated_times],
         policy.minimum_incident_samples,
+        step_seconds,
     )
     segment = breaches or evaluated_times
     baseline_rate = median(request_rate[item] for item in baseline_times)
@@ -220,19 +221,20 @@ def _ratio(observed: int, expected: int) -> float:
 
 
 def _sustained_breaches(
-    samples: Sequence[Tuple[float, bool]], minimum: int
+    samples: Sequence[Tuple[float, bool]], minimum: int, step_seconds: int
 ) -> List[float]:
-    """Return the timestamps of every run with enough consecutive breaches."""
+    """Return every long enough run of breaches; a missing step ends a run."""
 
     sustained: List[float] = []
     current: List[float] = []
     for timestamp, breached in (*samples, (math.inf, False)):
+        contiguous = not current or timestamp - current[-1] <= step_seconds
+        if not breached or not contiguous:
+            if len(current) >= minimum:
+                sustained.extend(current)
+            current = []
         if breached:
             current.append(timestamp)
-            continue
-        if len(current) >= minimum:
-            sustained.extend(current)
-        current = []
     return sustained
 
 
@@ -287,14 +289,9 @@ def assess_sli(
     degraded = impact["status"] == "DEGRADED"
     # NOT_DEGRADED or insufficient sources never rank a hop, whatever children show.
     candidates = _associated_candidates(source, items, policy) if degraded else ()
-    by_api = {candidate.api: candidate for candidate in candidates}
-    # A hop with an associated dependency of its own forwards the regression; the
-    # deepest associated hops are the better places to start verification.
-    propagating = set()
-    for item in items:
-        parent, child = _api(item["facts"]["parent"]), _api(item["facts"]["child"])
-        if parent in by_api and child in by_api and child not in by_api[parent].path:
-            propagating.add(parent)
+    # Only hops that precede another candidate on its selected path forward the
+    # regression. Other edges between candidates, such as cycles, give no order.
+    propagating = {api for candidate in candidates for api in candidate.path[1:-1]}
     ordered = sorted(
         candidates,
         key=lambda item: (item.api in propagating, -item.score, item.api.key),

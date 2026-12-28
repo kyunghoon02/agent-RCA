@@ -5,6 +5,7 @@ from __future__ import annotations
 import tempfile
 import unittest
 from contextlib import ExitStack
+from copy import deepcopy
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -34,12 +35,13 @@ from incident_platform.incidents import AlertmanagerIngestionService
 from incident_platform.knowledge import BoundedKnowledgeRetriever
 from incident_platform.krca_runtime import load_krca_runtime_config
 from incident_platform.projectors import KubernetesEvidenceProjector
+from incident_platform.providers.krca_metrics import _associate_with_entrypoint
 from incident_platform.providers.prometheus import PrometheusRangeResult
 from incident_platform.repository import (
     InMemoryIncidentRepository,
     report_evidence_ids,
 )
-from incident_platform.sli import SLIAssessmentPolicy, compare_sli
+from incident_platform.sli import SLIAssessmentPolicy, assess_sli, compare_sli
 from incident_platform.sli_reporting import SLIAwareRCAService
 from incident_platform.stategraph import InMemoryStateGraphRepository
 from tests.test_agent_rca import (
@@ -504,6 +506,43 @@ class SLIRCAPipelineTests(unittest.TestCase):
         )
         self.assert_no_proof(report)
 
+    def test_cycle_between_direct_candidates_stays_tied(self):
+        localized = self.localize(
+            failing("storefront", "orders", "payments"), ERROR_ALERT
+        )
+        context = self.incidents.get_context(localized["context_id"])
+        edges = {
+            item["facts"]["edge_id"]: item
+            for item in self.incidents.list_evidence(self.incident_id)
+            if "sli_assessment" in item["facts"]
+        }
+        to_orders, to_payments = edges["storefront-orders"], edges["orders-payments"]
+
+        def edge(template, parent, name):
+            item = deepcopy(template)
+            item["facts"].update(parent=deepcopy(parent), edge_id=name)
+            item["evidence_id"] = f"ev-cycle-{name}"
+            return item
+
+        storefront = to_orders["facts"]["parent"]
+        orders = to_orders["facts"]["child"]
+        payments = to_payments["facts"]["child"]
+        cycle = [
+            edge(to_orders, storefront, "storefront-orders"),
+            edge(to_payments, storefront, "storefront-payments"),
+            edge(to_payments, orders, "orders-payments"),
+            edge(to_orders, payments, "payments-orders"),
+        ]
+        context["evidence_ids"] = [item["evidence_id"] for item in cycle]
+
+        assessment = assess_sli(self.incidents.get(self.incident_id), context, cycle)
+
+        self.assertEqual(assessment["outcome"], "TIED_HOPS")
+        self.assertEqual(assessment["leading_services"], ["orders", "payments"])
+        self.assertEqual(
+            [hop["status"] for hop in assessment["hops"]], ["ASSOCIATED"] * 2
+        )
+
     def test_later_or_disconnected_child_is_not_ranked(self):
         telemetry = failing("storefront", "payments")
         telemetry[("orders", "failure_rate")] = step(0.001, 0.4, onset=ONSET + 90)
@@ -796,6 +835,72 @@ class SLIAdapterConfigTests(unittest.TestCase):
                 adapter.profiles[0].alerting_api,
             ),
         )
+
+    def test_overlapping_scope_labels_are_rejected(self):
+        for overlap in ({"operation": "service"}, {"cluster": "namespace"}):
+            with self.subTest(overlap), self.assertRaisesRegex(
+                ValueError, "must be distinct"
+            ):
+                self.load(lambda raw: raw["prometheus"]["labels"].update(overlap))
+
+    def test_missing_steps_do_not_join_short_spikes(self):
+        times = [float(item) for item in range(0, 1801, 15)]
+
+        def compare(breached, absent=()):
+            present = [item for item in times if item not in absent]
+            return compare_sli(
+                "failure_rate",
+                {item: 0.5 if item in breached else 0.0 for item in present},
+                {item: 10.0 for item in present},
+                start=0,
+                incident_start=1500,
+                end=1800,
+                step_seconds=15,
+                policy=SLIAssessmentPolicy(),
+            )
+
+        spikes = {1500.0, 1515.0, 1560.0, 1575.0}
+        split = compare(spikes, absent={1530.0, 1545.0})
+        self.assertGreater(split["coverage"], 0.7)
+        self.assertEqual(split["status"], "NOT_DEGRADED")
+        run = {1590.0, 1605.0, 1620.0, 1635.0}
+        sustained = compare(spikes | run, absent={1530.0, 1545.0, 1650.0})
+        self.assertEqual(sustained["status"], "DEGRADED")
+        self.assertEqual(sustained["incident_samples"], 6)
+        self.assertEqual(sustained["onset_at"], "1970-01-01T00:26:00Z")
+
+    def test_association_lag_uses_real_time_across_gaps(self):
+        # A pseudo-random signal correlates only at its true lag.
+        signal = [((index * index * 7 + index * 3) % 31) / 31 for index in range(40)]
+        absent = {9, 17, 26}
+
+        def associate(real_lag, maximum_lag):
+            degraded = {
+                "status": "DEGRADED",
+                "onset_at": "1970-01-01T00:05:00Z",
+                "last_breach_at": "1970-01-01T00:09:45Z",
+            }
+            return _associate_with_entrypoint(
+                {
+                    index * 15.0: signal[index - real_lag]
+                    for index in range(real_lag, 40)
+                    if index not in absent
+                },
+                {index * 15.0: signal[index] for index in range(40)},
+                degraded,
+                degraded,
+                policy=SLIAssessmentPolicy(),
+                maximum_lag=maximum_lag,
+                minimum_samples=8,
+                step_seconds=15,
+            )
+
+        matched = associate(real_lag=2, maximum_lag=5)
+        self.assertEqual(matched["status"], "ASSOCIATED")
+        self.assertEqual((matched["lag_samples"], matched["correlation"]), (2, 1.0))
+        outside = associate(real_lag=4, maximum_lag=2)
+        self.assertEqual(outside["status"], "NOT_ASSOCIATED")
+        self.assertIn("CORRELATION_TOO_WEAK", outside["reason_codes"])
 
     def test_short_spike_and_elevated_baseline_are_not_regressions(self):
         times = [float(item) for item in range(0, 1801, 15)]
