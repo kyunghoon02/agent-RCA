@@ -504,14 +504,19 @@
         not ((incident_platform_agent_worker_deployment_result.stdout | from_json).spec.template.spec.automountServiceAccountToken | bool)
       - >-
         ((incident_platform_agent_worker_deployment_result.stdout | from_json).spec.template.spec.containers[0].env
-        | selectattr('name', 'equalto', 'OPENAI_API_KEY')
+        | selectattr('name', 'equalto', 'ANTHROPIC_API_KEY')
         | map(attribute='valueFrom.secretKeyRef.name') | first)
         == incident_platform_agent_secret
       - >-
         ((incident_platform_agent_worker_deployment_result.stdout | from_json).spec.template.spec.containers[0].env
+        | selectattr('name', 'equalto', 'AGENT_RCA_MODEL_ENABLED')
+        | map(attribute='value') | first)
+        == (incident_platform_agent_model_enabled | bool | string | lower)
+      - >-
+        ((incident_platform_agent_worker_deployment_result.stdout | from_json).spec.template.spec.containers[0].env
         | selectattr('name', 'equalto', 'AGENT_RCA_MODEL')
         | map(attribute='value') | first)
-        == 'gpt-5.6-luna'
+        == 'claude-fable-5-2'
       - >-
         ((incident_platform_agent_worker_deployment_result.stdout | from_json).spec.template.spec.containers[0].env
         | selectattr('name', 'equalto', 'AGENT_RCA_MAX_EVIDENCE_CANDIDATES')
@@ -1530,7 +1535,12 @@
 - name: Require all migrations and durable observation Evidence
   ansible.builtin.assert:
     that:
-      - incident_platform_postgresql_journal_result.migration_count | int == 6
+      - >-
+        incident_platform_postgresql_journal_result.migration_count | int
+        == query(
+          'ansible.builtin.fileglob',
+          playbook_dir + '/../../../db/migrations/[0-9][0-9][0-9]_*.sql'
+        ) | length
       - incident_platform_postgresql_journal_result.cycle_count | int >= 1
       - incident_platform_postgresql_journal_result.evidence_count | int >= 10
       - incident_platform_postgresql_journal_result.latest_status == 'APPLIED'

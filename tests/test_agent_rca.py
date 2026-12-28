@@ -8,8 +8,6 @@ import unittest
 from datetime import datetime, timezone
 from pathlib import Path
 
-from agents import MaxTurnsExceeded
-
 from incident_platform.agent_rca import (
     AgentInvestigationView,
     AgentInvocation,
@@ -18,9 +16,13 @@ from incident_platform.agent_rca import (
     AgentRCAService,
     AgentToolRuntime,
     EvidenceCandidateSelector,
-    OpenAIAgentsSDKRunner,
+    AgentModelBudgetExceeded,
+    AgentModelRefused,
+    AgentRCADraft,
+    ClaudeMessagesRunner,
+    _AGENT_TOOLS,
+    _run_agent_tool,
     _agent_input,
-    inspect_evidence,
 )
 from incident_platform.evidence import (
     CollectionRequest,
@@ -36,11 +38,14 @@ from incident_platform.knowledge import (
     ReferenceDocument,
 )
 from incident_platform.repository import InMemoryIncidentRepository
+from incident_platform.stategraph import EntityIdentity
 
 
 UTC = timezone.utc
 NOW = datetime(2026, 8, 22, 2, 0, tzinfo=UTC)
-ENTITY_ID = "ent-checkoutservice-pod-0001"
+ENTITY_ID = EntityIdentity.kubernetes_resource(
+    cluster_id="gcp-dev-01", uid="pod-checkoutservice-0001"
+).entity_id
 
 
 class StaticKnowledgeRepository:
@@ -144,6 +149,48 @@ class SuccessfulFakeRunner:
         return AgentModelRun(draft, 3, 900, 240, 1140)
 
 
+class MisattributedFakeRunner(SuccessfulFakeRunner):
+    def __init__(self, *, decision="CONCLUSIVE", leading_only=False):
+        super().__init__()
+        self.decision = decision
+        self.leading_only = leading_only
+
+    def run(self, invocation: AgentInvocation) -> AgentModelRun:
+        model_run = super().run(invocation)
+        draft = copy.deepcopy(dict(model_run.draft))
+        unrelated = next(
+            item for item in invocation.investigation_view.package["entity_catalog"]
+            if item["name"] == "unrelated"
+        )
+        draft["decision"] = self.decision
+        if not self.leading_only:
+            draft["root_cause"]["entity_id"] = unrelated["entity_id"]
+        draft["hypotheses"][0]["entity_id"] = unrelated["entity_id"]
+        draft["root_cause"]["summary"] = "untrusted-draft-marker"
+        draft["hypotheses"][0]["summary"] = "untrusted-draft-marker"
+        return AgentModelRun(
+            draft, model_run.llm_calls, model_run.input_tokens,
+            model_run.output_tokens, model_run.total_tokens,
+        )
+
+
+class AbstainingFakeRunner(SuccessfulFakeRunner):
+    def run(self, invocation: AgentInvocation) -> AgentModelRun:
+        model_run = super().run(invocation)
+        draft = copy.deepcopy(dict(model_run.draft))
+        draft["decision"] = "INCONCLUSIVE"
+        draft["root_cause"] = None
+        draft["hypotheses"][0].update(
+            cause_id=None, status="unresolved", supporting_evidence_ids=[],
+            missing_evidence=["No accepted entity-bound root cause."],
+        )
+        draft["remediation"]["suggestions"] = []
+        return AgentModelRun(
+            draft, model_run.llm_calls, model_run.input_tokens,
+            model_run.output_tokens, model_run.total_tokens,
+        )
+
+
 class FailingFakeRunner:
     model_name = "fake-agent-model"
 
@@ -156,7 +203,7 @@ class MaxTurnsFakeRunner:
 
     def run(self, invocation: AgentInvocation) -> AgentModelRun:
         invocation.tool_runtime.inspect_evidence(invocation.evidence[0]["evidence_id"])
-        raise MaxTurnsExceeded("Maximum turns (6) exceeded")
+        raise AgentModelBudgetExceeded("Agent turn budget was exhausted")
 
 
 class UnsupportedRemediationFakeRunner(SuccessfulFakeRunner):
@@ -290,6 +337,7 @@ def prepared_repository(
     agent_enabled: bool = False,
     evidence_profile: str = "oom",
     collector_failures=(),
+    second_pod: bool = False,
 ) -> tuple[InMemoryIncidentRepository, str, str]:
     labels = {
         "alertname": "AgentRCAFixture",
@@ -442,7 +490,7 @@ def prepared_repository(
         "domain": "kubernetes",
         "name": "checkoutservice",
         "scope": {"cluster_id": "gcp-dev-01", "namespace": "online-boutique"},
-        "external_ref": "k8s://online-boutique/Pod/checkoutservice",
+        "external_ref": "pod-checkoutservice-0001",
         "exists": True,
     }
     context = {
@@ -483,6 +531,24 @@ def prepared_repository(
             "context_completeness": 1.0,
         },
     }
+    if second_pod:
+        unrelated = {
+            **entity,
+            "entity_id": EntityIdentity.kubernetes_resource(
+                cluster_id="gcp-dev-01", uid="pod-unrelated-0001"
+            ).entity_id,
+            "name": "unrelated",
+            "external_ref": "pod-unrelated-0001",
+        }
+        context["scope"]["max_entities"] = 2
+        context["localization"]["candidate_entities_before"] = 2
+        context["localization"]["candidate_entities_after"] = 2
+        context["state_paths"].append({
+            "path_id": "path-agent-unrelated-0001",
+            "entities": [unrelated],
+            "relations": [],
+            "evidence_ids": list(context["evidence_ids"]),
+        })
     repository.store_context(context)
     repository.transition(
         incident_id,
@@ -505,15 +571,15 @@ def service(repository, runner):
 
 class AgentRCAServiceTests(unittest.TestCase):
     def test_sdk_runner_disables_context_bearing_failure_logs(self) -> None:
-        OpenAIAgentsSDKRunner("fake-agent-model")
+        ClaudeMessagesRunner("fake-agent-model")
 
-        self.assertTrue(logging.getLogger("openai.agents").disabled)
+        self.assertTrue(logging.getLogger("anthropic").disabled)
 
     def test_sdk_runner_uses_explicit_strict_contract_aligned_output_schema(
         self,
     ) -> None:
-        output_schema = OpenAIAgentsSDKRunner("fake-agent-model").output_schema
-        generated = output_schema.json_schema()
+        output_format = ClaudeMessagesRunner("fake-agent-model").output_format
+        generated = AgentRCADraft.model_json_schema()
         frozen = json.loads(
             (
                 Path(__file__).resolve().parents[1]
@@ -521,7 +587,10 @@ class AgentRCAServiceTests(unittest.TestCase):
             ).read_text(encoding="utf-8")
         )
 
-        self.assertTrue(output_schema.is_strict_json_schema())
+        self.assertEqual(output_format["type"], "json_schema")
+        self.assertIs(output_format["schema"]["additionalProperties"], False)
+        # The API cannot express upper item limits; the Gate's contract does.
+        self.assertNotIn("maxItems", output_format["schema"]["properties"]["hypotheses"])
         self.assertEqual(
             generated["properties"]["incident_id"]["pattern"],
             frozen["properties"]["incident_id"]["pattern"],
@@ -605,15 +674,32 @@ class AgentRCAServiceTests(unittest.TestCase):
         self.assertTrue(frozen["$defs"]["evidenceIds"]["uniqueItems"])
 
     def test_evidence_tool_accepts_only_a_bounded_batch(self) -> None:
-        candidate_refs = inspect_evidence.params_json_schema["properties"][
-            "candidate_refs"
-        ]
+        tool = next(item for item in _AGENT_TOOLS if item["name"] == "inspect_evidence")
+        candidate_refs = tool["input_schema"]["properties"]["candidate_refs"]
 
+        self.assertTrue(tool["strict"])
         self.assertEqual(candidate_refs["type"], "array")
-        self.assertEqual(candidate_refs["minItems"], 1)
-        self.assertEqual(candidate_refs["maxItems"], 4)
         self.assertEqual(candidate_refs["items"]["enum"][0], "E1")
         self.assertEqual(candidate_refs["items"]["enum"][-1], "E12")
+
+        # The batch size is enforced when the call runs, before any read.
+        runtime = AgentToolRuntime(
+            context_evidence_ids=frozenset(),
+            evidence_by_id={},
+            reference_by_id={},
+            max_tool_calls=12,
+        )
+        for refs in ([], ["E1", "E2", "E3", "E4", "E5"], ["E13"]):
+            result, is_error = _run_agent_tool(
+                runtime, "inspect_evidence", {"candidate_refs": refs}
+            )
+            self.assertTrue(is_error)
+            self.assertEqual(json.loads(result), {"status": "INVALID_INPUT"})
+        self.assertEqual(runtime.attempted_tool_calls, 0)
+        self.assertEqual(
+            _run_agent_tool(runtime, "run_shell", {"command": "id"}),
+            ('{"status":"UNKNOWN_TOOL"}', True),
+        )
 
     def test_real_agent_boundary_persists_a_gated_report_and_audit(self) -> None:
         repository, incident_id, context_id = prepared_repository()
@@ -638,6 +724,55 @@ class AgentRCAServiceTests(unittest.TestCase):
         self.assertEqual(
             repository.get_agent_run(run.audit["agent_run_id"]), run.audit
         )
+
+    def test_root_cause_rejects_evidence_for_another_entity(self) -> None:
+        repository, incident_id, context_id = prepared_repository(second_pod=True)
+        with self.assertRaisesRegex(ContractViolation, "claimed Entity"):
+            service(repository, MisattributedFakeRunner()).run(
+                incident_id, context_id=context_id, generated_at=NOW
+            )
+        audit = repository.query_agent_runs(incident_id, limit=1)[0]
+        self.assertEqual(audit["status"], "GATE_REJECTED")
+        self.assertEqual(audit["reason_code"], "GATE_PROOF_INSUFFICIENT")
+        self.assertEqual(repository.query_reports(incident_id=incident_id, limit=10), [])
+        self.assertEqual(repository.get(incident_id)["status"], "FAILED")
+        self.assertNotIn("untrusted-draft-marker", json.dumps(audit))
+
+    def test_partial_root_rejects_evidence_for_another_entity(self) -> None:
+        repository, incident_id, context_id = prepared_repository(second_pod=True)
+        with self.assertRaisesRegex(ContractViolation, "claimed Entity") as raised:
+            service(repository, MisattributedFakeRunner(decision="PARTIAL")).run(
+                incident_id, context_id=context_id, generated_at=NOW
+            )
+        audit = repository.query_agent_runs(incident_id, limit=1)[0]
+        self.assertEqual(audit["status"], "GATE_REJECTED")
+        self.assertEqual(audit["reason_code"], "GATE_PROOF_INSUFFICIENT")
+        self.assertEqual(repository.query_reports(incident_id, limit=10), [])
+        self.assertNotIn("untrusted-draft-marker", json.dumps(audit))
+        self.assertNotIn("untrusted-draft-marker", str(raised.exception))
+
+    def test_root_and_leading_entity_must_align_with_safe_failure_audit(self) -> None:
+        repository, incident_id, context_id = prepared_repository(second_pod=True)
+        with self.assertRaisesRegex(ContractViolation, "Entity must match") as raised:
+            service(repository, MisattributedFakeRunner(leading_only=True)).run(
+                incident_id, context_id=context_id, generated_at=NOW
+            )
+        audit = repository.query_agent_runs(incident_id, limit=1)[0]
+        self.assertEqual(audit["status"], "GATE_REJECTED")
+        self.assertEqual(audit["reason_code"], "GATE_ROOT_LEADING_MISMATCH")
+        self.assertEqual(repository.query_reports(incident_id, limit=10), [])
+        self.assertNotIn("untrusted-draft-marker", json.dumps(audit))
+        self.assertNotIn("untrusted-draft-marker", str(raised.exception))
+
+    def test_rootless_abstention_remains_valid(self) -> None:
+        repository, incident_id, context_id = prepared_repository()
+        run = service(repository, AbstainingFakeRunner()).run(
+            incident_id, context_id=context_id, generated_at=NOW
+        )
+        self.assertEqual(run.audit["status"], "SUCCEEDED")
+        self.assertEqual(run.report["status"], "inconclusive")
+        self.assertIsNone(run.report["root_cause"])
+        self.assertEqual(run.report["remediation"]["suggestions"], [])
 
     def test_invalid_draft_audit_records_only_safe_contract_coordinates(
         self,
@@ -825,7 +960,7 @@ class AgentRCAServiceTests(unittest.TestCase):
     def test_max_turns_failure_is_audited_as_budget_exhaustion(self) -> None:
         repository, incident_id, context_id = prepared_repository()
 
-        with self.assertRaises(MaxTurnsExceeded):
+        with self.assertRaises(AgentModelBudgetExceeded):
             service(repository, MaxTurnsFakeRunner()).run(
                 incident_id, context_id=context_id, generated_at=NOW
             )
@@ -1088,6 +1223,7 @@ class AgentRCAServiceTests(unittest.TestCase):
                 "kubernetes.container-oomkilled",
                 "kubernetes.image-pull-failure",
                 "kubernetes.missing-configmap",
+                "network.policy-denied-dependency",
             ],
         )
         self.assertEqual(

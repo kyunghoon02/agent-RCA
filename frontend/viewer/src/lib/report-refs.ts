@@ -13,6 +13,9 @@ export function reportEvidenceIds(report: RcaReport): string[] {
     for (const id of hypothesis.supporting_evidence_ids) ids.add(id);
     for (const id of hypothesis.contradicting_evidence_ids) ids.add(id);
   }
+  for (const candidate of report.fault_localization?.candidates ?? []) {
+    for (const id of candidate.evidence_ids) ids.add(id);
+  }
   for (const id of report.sli_assessment?.evidence_ids ?? []) ids.add(id);
   for (const hop of report.sli_assessment?.hops ?? []) {
     for (const id of hop.evidence_ids) ids.add(id);
