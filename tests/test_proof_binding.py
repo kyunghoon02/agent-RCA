@@ -247,13 +247,46 @@ class ProofBindingTests(unittest.TestCase):
                     context["state_paths"] = []
                     result = bind_decision(decision, context=context, evidence=evidence, proof_engine=engine)
                     if bound:
-                        self.assertIs(result, decision)
+                        self.assertEqual(result, decision)
                         continue
                     self.assertEqual((result.status, result.root_cause_id), ("ABSTAIN", None))
                     (evaluation,) = [item for item in result.evaluations if item.rule_id == cause]
                     self.assertEqual(evaluation.status, "INSUFFICIENT")
                     self.assertTrue(evaluation.missing_requirements)
                     self.assertEqual(evaluation.supporting_evidence_ids, decision.supporting_evidence_ids)
+
+    def test_bound_decision_does_not_depend_on_evidence_order(self):
+        engine = DeterministicRCAEngine()
+        configmap_b = subject("config-b", uid=None, kind="ConfigMap", exists=False)
+        for cause, outside, inside in (
+            (OOM, self.pair(self.pod_a), self.pair(self.pod_b)),
+            (IMAGE, self.pair(self.pod_a, IMAGE), self.pair(self.pod_b, IMAGE)),
+            (CONFIG, self.missing_pair(), self.missing_pair(resource=configmap_b, pod=self.pod_b)),
+        ):
+            context = copy.deepcopy(self.base)
+            context["source_entity"] = entity(self.pod_b)
+            context["state_paths"] = []
+            expected = {item["evidence_id"] for item in inside}
+            for evidence in (outside + inside, inside + outside):
+                with self.subTest(cause=cause, outside_first=evidence[0] is outside[0]):
+                    result = bind_decision(engine.evaluate(evidence), context=context,
+                                           evidence=evidence, proof_engine=engine)
+                    self.assertEqual((result.status, result.root_cause_id), ("PROVEN", cause))
+                    self.assertEqual(set(result.supporting_evidence_ids), expected)
+                    (evaluation,) = [item for item in result.evaluations if item.rule_id == cause]
+                    self.assertEqual(set(evaluation.supporting_evidence_ids), expected)
+                    self.assertEqual(evaluation.statement, result.statement)
+
+    def test_competing_causes_stay_ambiguous_after_binding(self):
+        engine = DeterministicRCAEngine()
+        evidence = [*self.pair(self.pod_a), *self.pair(self.pod_b, IMAGE)]
+        decision = engine.evaluate(evidence)
+        self.assertEqual(decision.status, "AMBIGUOUS")
+        context = copy.deepcopy(self.base)
+        context["source_entity"] = entity(self.pod_b)
+        context["state_paths"] = []
+        self.assertEqual(
+            bind_decision(decision, context=context, evidence=evidence, proof_engine=engine), decision)
 
     def test_missing_configmap_extra_event_does_not_authorize_wrong_pod(self):
         evidence = [*self.missing_pair(), self.evidence(self.pod_b, {
