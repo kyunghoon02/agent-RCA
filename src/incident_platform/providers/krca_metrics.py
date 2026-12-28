@@ -6,12 +6,19 @@ import json
 import math
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, replace
 from typing import Any, Dict, Mapping, Optional, Sequence, Tuple
 
 from ..errors import PermanentProviderError, RetryableProviderError
 from ..evidence import CollectionRequest, EvidenceDraft, ProviderBatch
 from ..krca import APIRef
+from ..sli import (
+    SLI_ASSESSMENT_VERSION,
+    SLI_KINDS,
+    SLIAssessmentPolicy,
+    SLIAssessmentRequest,
+    compare_sli,
+)
 from .prometheus import (
     PrometheusRangeClient,
     PrometheusRangeResult,
@@ -54,6 +61,9 @@ class PrometheusAPIFeatureQuerySpec:
     minimum_aligned_samples: int = 4
     maximum_time_lag: int = 5
     epsilon: float = 1e-12
+    maximum_scope_slots: int = 1
+    cluster_label: Optional[str] = None
+    cluster_id: Optional[str] = None
 
     def __post_init__(self) -> None:
         for template in (
@@ -62,16 +72,22 @@ class PrometheusAPIFeatureQuerySpec:
             self.qps_template,
             self.latency_baseline_template,
         ):
-            if template.count("{scope}") != 1:
+            if not 1 <= template.count("{scope}") <= self.maximum_scope_slots:
                 raise ValueError(
                     "each KRCA PromQL template must contain exactly one {scope} slot"
+                    if self.maximum_scope_slots == 1
+                    else "each KRCA PromQL template must contain between 1 and "
+                    f"{self.maximum_scope_slots} {{scope}} slots"
                 )
+        if (self.cluster_label is None) != (self.cluster_id is None):
+            raise ValueError("cluster_label and cluster_id must be configured together")
         for label in (
             self.namespace_label,
             self.service_label,
             self.operation_label,
+            self.cluster_label,
         ):
-            if not _LABEL_NAME.fullmatch(label):
+            if label is not None and not _LABEL_NAME.fullmatch(label):
                 raise ValueError(f"invalid Prometheus label name: {label}")
         if self.step_seconds <= 0 or self.max_samples_per_query <= 0:
             raise ValueError("KRCA Prometheus query limits must be positive")
@@ -84,13 +100,20 @@ class PrometheusAPIFeatureQuerySpec:
 
     def scoped_expression(self, template: str, namespace: str, api: APIRef) -> str:
         scope = ",".join(
-            (
-                f"{self.namespace_label}={json.dumps(namespace)}",
-                f"{self.service_label}={json.dumps(api.service)}",
-                f"{self.operation_label}={json.dumps(api.operation)}",
-            )
+            f"{label}={json.dumps(value)}"
+            for label, value in self.expected_labels(namespace, api).items()
         )
         return template.replace("{scope}", scope)
+
+    def expected_labels(self, namespace: str, api: APIRef) -> Dict[str, str]:
+        labels = {
+            self.namespace_label: namespace,
+            self.service_label: api.service,
+            self.operation_label: api.operation,
+        }
+        if self.cluster_label is not None and self.cluster_id is not None:
+            labels[self.cluster_label] = self.cluster_id
+        return labels
 
     def template_for(self, metric: str) -> str:
         try:
@@ -126,6 +149,7 @@ class PrometheusAPIFeatureProvider:
         cluster_id: Optional[str] = None,
         max_edges: int = 100,
         max_queries: int = 400,
+        sli: Optional[SLIAssessmentRequest] = None,
     ) -> None:
         if not dependencies:
             raise ValueError("at least one APIDependencySpec is required")
@@ -139,6 +163,11 @@ class PrometheusAPIFeatureProvider:
             raise ValueError("API dependency edge_id values must be unique")
         if cluster_id is not None and not cluster_id.strip():
             raise ValueError("KRCA cluster_id must not be empty")
+        if sli is not None and sli.source not in {
+            api for item in dependencies for api in (item.parent, item.child)
+        }:
+            raise ValueError("SLI source API is not in the dependency graph")
+        self._sli = sli
         self._client = client
         self._dependencies = tuple(dependencies)
         self._query_spec = query_spec
@@ -197,6 +226,11 @@ class PrometheusAPIFeatureProvider:
                 ),
             }
             draft, edge_partial = self._edge_draft(edge, required, request)
+            if self._sli is not None:
+                facts = self._sli_facts(self._sli, edge, request, deadline, cache)
+                draft = replace(
+                    draft, facts={**draft.facts, "sli_assessment": facts}
+                )
             drafts.append(draft)
             partial_reasons.extend(edge_partial)
 
@@ -215,6 +249,60 @@ class PrometheusAPIFeatureProvider:
                 error="; ".join(unique_reasons),
             )
         return ProviderBatch(items=tuple(drafts))
+
+    def _sli_facts(
+        self,
+        sli: SLIAssessmentRequest,
+        edge: APIDependencySpec,
+        request: CollectionRequest,
+        deadline: float,
+        cache: Dict[Tuple[str, APIRef], _SeriesObservation],
+    ) -> Dict[str, Any]:
+        """Compare entrypoint and child SLIs; all series are already budgeted."""
+
+        def compare(api: APIRef, kind: str) -> Tuple[_SeriesObservation, Dict[str, Any]]:
+            series = self._query(kind, api, request, deadline, cache)
+            traffic = self._query("qps", api, request, deadline, cache)
+            return series, compare_sli(
+                kind,
+                series.samples,
+                traffic.samples,
+                start=_timestamp(request.window.start),
+                incident_start=_timestamp(sli.incident_start),
+                end=_timestamp(request.window.end),
+                step_seconds=self._query_spec.step_seconds,
+                policy=sli.policy,
+                truncated=series.truncated or traffic.truncated,
+            )
+
+        source_series, source = compare(sli.source, sli.sli_kind)
+        child = {}
+        associations = {}
+        for kind in SLI_KINDS:
+            child_series, child[kind] = compare(edge.child, kind)
+            associations[kind] = _associate_with_entrypoint(
+                source_series.samples,
+                child_series.samples,
+                source,
+                child[kind],
+                policy=sli.policy,
+                maximum_lag=self._query_spec.maximum_time_lag,
+                minimum_samples=self._query_spec.minimum_aligned_samples,
+            )
+        return {
+            "version": SLI_ASSESSMENT_VERSION,
+            "alert_name": sli.alert_name,
+            "sli_kind": sli.sli_kind,
+            "incident_start": sli.incident_start,
+            "source": {
+                "service": sli.source.service,
+                "operation": sli.source.operation,
+                "comparison": source,
+            },
+            "child": child,
+            "associations": associations,
+            "policy": asdict(sli.policy),
+        }
 
     @staticmethod
     def _predicted_query_count(edges: Sequence[APIDependencySpec]) -> int:
@@ -271,11 +359,9 @@ class PrometheusAPIFeatureProvider:
         values = item.get("values")
         if not isinstance(labels, Mapping) or not isinstance(values, list):
             raise PermanentProviderError("KRCA Prometheus series is malformed")
-        expected_labels = {
-            self._query_spec.namespace_label: request.scope.namespace,
-            self._query_spec.service_label: api.service,
-            self._query_spec.operation_label: api.operation,
-        }
+        expected_labels = self._query_spec.expected_labels(
+            request.scope.namespace, api
+        )
         if any(labels.get(key) != value for key, value in expected_labels.items()):
             raise PermanentProviderError(
                 "Prometheus returned an API series outside the requested scope"
@@ -554,6 +640,71 @@ def _dynamic_window_start(values: Sequence[float]) -> int:
             last_change = index
         previous_sign = sign
     return last_change
+
+
+def _associate_with_entrypoint(
+    source_samples: Mapping[float, float],
+    child_samples: Mapping[float, float],
+    source: Mapping[str, Any],
+    child: Mapping[str, Any],
+    *,
+    policy: SLIAssessmentPolicy,
+    maximum_lag: int,
+    minimum_samples: int,
+) -> Dict[str, Any]:
+    """Associate a regressed child with a regressed entrypoint, never prove cause.
+
+    Both sides must have regressed on their own. The child must then move with the
+    entrypoint and must not start later than it.
+    """
+
+    result: Dict[str, Any] = {
+        "status": "NOT_EVALUATED",
+        "correlation": None,
+        "p_value": None,
+        "lag_samples": None,
+        "onset_offset_seconds": None,
+        "reason_codes": [],
+    }
+    reasons = result["reason_codes"]
+    if source["status"] != "DEGRADED":
+        reasons.append("ENTRYPOINT_NOT_DEGRADED")
+    if child["status"] != "DEGRADED":
+        reasons.append("CHILD_NOT_DEGRADED")
+    if reasons:
+        return result
+    # Samples after the entrypoint's last breach describe recovery, not onset.
+    cutoff = _timestamp(source["last_breach_at"])
+    timestamps = sorted(
+        item for item in set(source_samples) & set(child_samples) if item <= cutoff
+    )
+    if len(timestamps) < minimum_samples:
+        reasons.append("TOO_FEW_ALIGNED_SAMPLES")
+        return result
+    correlation, p_value, lag, unavailable = _maximum_lagged_correlation(
+        [source_samples[item] for item in timestamps],
+        [child_samples[item] for item in timestamps],
+        maximum_lag=maximum_lag,
+        minimum_samples=minimum_samples,
+        with_p_value=True,
+    )
+    offset = _timestamp(child["onset_at"]) - _timestamp(source["onset_at"])
+    result.update(
+        correlation=round(correlation, 6),
+        p_value=p_value,
+        lag_samples=lag,
+        onset_offset_seconds=offset,
+    )
+    reasons.extend(unavailable)
+    if (
+        result["correlation"] < policy.association_minimum_correlation
+        or p_value > policy.association_significance_alpha
+    ):
+        reasons.append("CORRELATION_TOO_WEAK")
+    if offset > policy.association_onset_tolerance_seconds:
+        reasons.append("CHILD_ONSET_AFTER_ENTRYPOINT")
+    result["status"] = "NOT_ASSOCIATED" if reasons else "ASSOCIATED"
+    return result
 
 
 def _maximum_lagged_correlation(

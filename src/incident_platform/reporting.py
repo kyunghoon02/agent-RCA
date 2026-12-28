@@ -13,6 +13,11 @@ from typing import Any, Dict, Mapping, Optional, Sequence, Tuple
 from .contracts import validate_contract
 from .deterministic import DeterministicDecision, RuleEvaluation
 from .errors import ContractViolation
+from .sli import (
+    apply_sli_assessment,
+    describe_hop,
+    describe_impact,
+)
 
 
 _FAILED_COLLECTOR_STATUSES = frozenset({"PARTIAL", "FAILED", "TIMED_OUT"})
@@ -160,6 +165,54 @@ class FastPathReportBuilder:
             report=copy.deepcopy(report),
             markdown=render_markdown(report),
         )
+
+    def build_for_context(
+        self,
+        *,
+        incident: Mapping[str, Any],
+        context: Mapping[str, Any],
+        evidence: Sequence[Mapping[str, Any]],
+        decision: DeterministicDecision,
+        generated_at: datetime,
+        minimum_context_completeness: float,
+        sli_assessment: Optional[Mapping[str, Any]] = None,
+        limitations: Sequence[str] = (),
+    ) -> Tuple[Dict[str, Any], str]:
+        """Report on an already frozen Context without changing or widening it."""
+
+        evidence_by_id = self._validate_evidence(incident["incident_id"], evidence)
+        self._validate_decision_references(decision, evidence_by_id)
+        report = self._build_report(
+            incident, context, evidence_by_id, decision, _format_time(generated_at)
+        )
+        # A model may have run and failed, so do not repeat the Fast Path claim.
+        report["limitations"][0] = (
+            "This report used deterministic rules only and contains no model output."
+        )
+        completeness = context["localization"]["context_completeness"]
+        if (
+            report["status"] == "conclusive"
+            and completeness < minimum_context_completeness
+        ):
+            report["status"] = "partial"
+            report["limitations"].append(
+                "Context completeness is below the minimum for a conclusive result."
+            )
+        report["limitations"].extend(limitations)
+        if sli_assessment is not None:
+            # Two simultaneously proven rules stay ahead of statistical hops.
+            apply_sli_assessment(
+                report,
+                sli_assessment,
+                context,
+                hops_first=decision.status != "AMBIGUOUS",
+            )
+        report["report_id"] = _stable_id(
+            "rpt", {"base": report["report_id"], "generated_at": report["generated_at"]}
+        )
+        validate_contract("rca-report.schema.json", report)
+        self._validate_cross_references(context, report)
+        return report, render_markdown(report)
 
     @staticmethod
     def _validate_evidence(
@@ -510,6 +563,7 @@ class FastPathReportBuilder:
         for hypothesis in report["hypotheses"]:
             report_ids.update(hypothesis["supporting_evidence_ids"])
             report_ids.update(hypothesis["contradicting_evidence_ids"])
+        report_ids.update(report.get("sli_assessment", {}).get("evidence_ids", ()))
         unknown = sorted(report_ids - context_ids)
         if unknown:
             raise ContractViolation(
@@ -552,9 +606,31 @@ def render_markdown(report: Mapping[str, Any]) -> str:
         f"- Status: `{_markdown_text(report['status'])}`",
         f"- Generated at: `{_markdown_text(report['generated_at'])}`",
         "",
-        "## Root cause",
-        "",
     ]
+    assessment = report.get("sli_assessment")
+    if assessment is not None:
+        lines.extend(
+            [
+                "## User-facing impact",
+                "",
+                _markdown_text(describe_impact(assessment)),
+                "",
+                f"- Assessment: `{assessment['outcome']}`",
+                f"- Alert: `{_markdown_text(assessment['alert_name'])}`",
+                "- Causality verified: `false`",
+                "",
+                "Call-path hops, most plausible first:",
+                *_markdown_list(
+                    [
+                        f"{hop['status']}: {describe_hop(hop)} "
+                        f"[{', '.join(hop['evidence_ids'])}]"
+                        for hop in assessment["hops"]
+                    ]
+                ),
+                "",
+            ]
+        )
+    lines.extend(["## Root cause", ""])
     if report["root_cause"] is None:
         lines.append("No single root cause was proven.")
     else:
