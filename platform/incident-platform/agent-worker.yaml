@@ -72,6 +72,8 @@ spec:
               value: 0.0.0.0
             - name: AGENT_WORKER_METRICS_PORT
               value: "9090"
+            - name: AGENT_RCA_MODEL_ENABLED
+              value: "true"
             - name: AGENT_RCA_MODEL
               value: claude-fable-5-2
             - name: AGENT_RCA_MAX_TURNS
@@ -95,6 +97,8 @@ spec:
                 secretKeyRef:
                   name: incident-agent-auth
                   key: api-key
+                  # Required by the worker itself unless the model is disabled.
+                  optional: true
             - name: POSTGRES_HOST
               value: postgresql.incident-platform.svc.cluster.local
             - name: POSTGRES_PORT

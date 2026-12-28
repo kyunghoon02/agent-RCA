@@ -509,6 +509,11 @@
         == incident_platform_agent_secret
       - >-
         ((incident_platform_agent_worker_deployment_result.stdout | from_json).spec.template.spec.containers[0].env
+        | selectattr('name', 'equalto', 'AGENT_RCA_MODEL_ENABLED')
+        | map(attribute='value') | first)
+        == (incident_platform_agent_model_enabled | bool | string | lower)
+      - >-
+        ((incident_platform_agent_worker_deployment_result.stdout | from_json).spec.template.spec.containers[0].env
         | selectattr('name', 'equalto', 'AGENT_RCA_MODEL')
         | map(attribute='value') | first)
         == 'claude-fable-5-2'

@@ -225,7 +225,9 @@
     incident_platform_agent_api_key_from_environment: >-
       {{ lookup('ansible.builtin.env', 'ANTHROPIC_API_KEY') | trim }}
   no_log: true
-  when: incident_platform_agent_runtime_enabled | bool
+  when:
+    - incident_platform_agent_runtime_enabled | bool
+    - incident_platform_agent_model_enabled | bool
 
 - name: Check the ignored project env file on the controller
   ansible.builtin.stat:
@@ -234,7 +236,9 @@
   become: false
   register: incident_platform_local_env_file
   no_log: true
-  when: incident_platform_agent_runtime_enabled | bool
+  when:
+    - incident_platform_agent_runtime_enabled | bool
+    - incident_platform_agent_model_enabled | bool
 
 - name: Use the controller environment Anthropic API key
   ansible.builtin.set_fact:
@@ -242,6 +246,7 @@
       {{ incident_platform_agent_api_key_from_environment }}
   when:
     - incident_platform_agent_runtime_enabled | bool
+    - incident_platform_agent_model_enabled | bool
     - incident_platform_agent_api_key_from_environment | length > 0
   no_log: true
 
@@ -257,6 +262,7 @@
       ) | trim }}
   when:
     - incident_platform_agent_runtime_enabled | bool
+    - incident_platform_agent_model_enabled | bool
     - incident_platform_agent_api_key_from_environment | length == 0
     - incident_platform_local_env_file.stat.exists
   no_log: true
@@ -267,9 +273,12 @@
       - incident_platform_agent_api_key is defined
       - incident_platform_agent_api_key | length > 0
     fail_msg: >-
-      ANTHROPIC_API_KEY must exist in the controller environment or ignored project .env.
+      ANTHROPIC_API_KEY must exist in the controller environment or ignored project .env,
+      unless incident_platform_agent_model_enabled is false.
   no_log: true
-  when: incident_platform_agent_runtime_enabled | bool
+  when:
+    - incident_platform_agent_runtime_enabled | bool
+    - incident_platform_agent_model_enabled | bool
 
 - name: Reconcile the Agent worker Anthropic authentication Secret
   ansible.builtin.command:
@@ -293,7 +302,9 @@
     ' created' in incident_platform_agent_secret_apply.stdout
     or ' configured' in incident_platform_agent_secret_apply.stdout
   no_log: true
-  when: incident_platform_agent_runtime_enabled | bool
+  when:
+    - incident_platform_agent_runtime_enabled | bool
+    - incident_platform_agent_model_enabled | bool
 
 - name: Read the Incident webhook authentication Secret
   ansible.builtin.command: >-
@@ -450,6 +461,26 @@
               newName: {{ execution_target.location }}-docker.pkg.dev/{{ incident_platform_gcp_project.content }}/{{ incident_platform.artifact_repository_id }}/agent-rca-runtime
               digest: {{ incident_platform.viewer_api.image_digest }}
           patches:
+          {% if incident_platform_agent_runtime_enabled | bool and not incident_platform_agent_model_enabled | bool %}
+            - target:
+                group: apps
+                version: v1
+                kind: Deployment
+                name: incident-agent-worker
+              patch: |-
+                apiVersion: apps/v1
+                kind: Deployment
+                metadata:
+                  name: incident-agent-worker
+                spec:
+                  template:
+                    spec:
+                      containers:
+                        - name: worker
+                          env:
+                            - name: AGENT_RCA_MODEL_ENABLED
+                              value: "false"
+          {% endif %}
             - target:
                 group: apps
                 version: v1
