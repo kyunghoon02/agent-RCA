@@ -182,6 +182,29 @@ class NetworkPolicyRCATests(unittest.TestCase):
                                  Prometheus(at="2026-10-13T01:05:11Z"))
         self.assertEqual(DeterministicRCAEngine().evaluate_rule(NETWORK_POLICY_CAUSE, evidence).status, "INSUFFICIENT")
 
+    def test_rpc_interval_excludes_its_start_and_anything_after_the_sample(self):
+        # The sample is at 01:05:15Z and covers the preceding 120 seconds.
+        for at, expected in (
+            ("2026-10-13T01:03:14.999999999Z", "INSUFFICIENT"),
+            ("2026-10-13T01:03:15Z", "INSUFFICIENT"),
+            ("2026-10-13T01:03:15.000000001Z", "PROVEN"),
+            ("2026-10-13T01:05:14.999999999Z", "PROVEN"),
+            ("2026-10-13T01:05:15.000000000Z", "PROVEN"),
+            ("2026-10-13T01:05:15.000000999Z", "INSUFFICIENT"),
+        ):
+            with self.subTest(at=at):
+                _, _, evidence = collect(Hubble([flow(time=at)]))
+                validate_network_path_evidence(evidence[0])
+                self.assertEqual(
+                    DeterministicRCAEngine().evaluate_rule(NETWORK_POLICY_CAUSE, evidence).status, expected)
+
+    def test_denial_just_past_the_window_is_dropped_not_recorded_inside_it(self):
+        inside = flow(time="2026-10-13T01:09:59.999999999Z")
+        outside = flow(uuid="after-window", time="2026-10-13T01:10:00.000000001Z")
+        _, _, evidence = collect(Hubble([inside, outside]))
+        validate_network_path_evidence(evidence[0])
+        self.assertEqual(evidence[0]["facts"]["denied_at"], ["2026-10-13T01:10:00Z"])
+
     def test_stale_and_inconsistent_evidence_are_not_accepted(self):
         _, _, evidence = collect()
         changed = copy.deepcopy(evidence)

@@ -13,7 +13,7 @@ from typing import Mapping, Sequence
 from ..contracts import validate_contract
 from ..errors import PermanentProviderError, RetryableProviderError
 from ..evidence import CollectionRequest, EvidenceDraft, ProviderBatch, parse_time
-from ..network_policy import NETWORK_PATH_FEATURE
+from ..network_policy import NETWORK_PATH_FEATURE, observed_time
 from .hubble import HubbleFlowClient, HubbleNetworkFlowProvider
 from .prometheus import PrometheusRangeClient
 
@@ -112,6 +112,7 @@ class NetworkPolicyPathProvider:
                     raise PermanentProviderError("Network path flow UUID conflict")
                 matches[uid] = flow
             denied_times = []
+            window_end = parse_time(request.window.end, "network window end")
             for flow in matches.values():
                 l4 = flow.get("l4")
                 l4 = l4.get(path.protocol, {}) if isinstance(l4, Mapping) else {}
@@ -122,7 +123,10 @@ class NetworkPolicyPathProvider:
                         and l4.get("destination_port") == path.destination_port \
                         and flow.get("verdict") == "DROPPED" \
                         and flow.get("drop_reason_desc") in {"POLICY_DENIED", "POLICY_DENY"}:
-                    denied_times.append(parse_time(flow["time"], "denied flow"))
+                    denied_at = observed_time(flow["time"], "denied flow")
+                    # Less than a microsecond past the window is still outside it.
+                    if denied_at <= window_end:
+                        denied_times.append(denied_at)
             if result.truncated or result.observation_gaps or not denied_times:
                 reasons.append(f"{path.path_id}: Hubble coverage incomplete or denial unobserved")
             items.append(EvidenceDraft(source="hubble", kind="network-flow-summary",

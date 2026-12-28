@@ -7,7 +7,8 @@ this cause or that a particular policy object was responsible.
 from __future__ import annotations
 
 import math
-from datetime import timedelta
+import re
+from datetime import datetime, timedelta
 from typing import Any, Mapping, Sequence
 
 from .contracts import validate_contract
@@ -24,6 +25,24 @@ NETWORK_PATH_FIELDS = (
 )
 
 
+_BELOW_MICROSECOND = re.compile(r"\.\d{6}(\d+)")
+
+
+def observed_time(value: str, field: str) -> datetime:
+    """Parse an observation time, rounding digits below a microsecond up.
+
+    Hubble reports nanoseconds, which ``datetime`` drops. RPC sample times are no
+    finer than a microsecond, so rounding up keeps a denial on its true side of
+    both ends of an RPC interval.
+    """
+
+    parsed = parse_time(value, field)
+    below = _BELOW_MICROSECOND.search(value)
+    if below is not None and int(below[1]):
+        parsed += timedelta(microseconds=1)
+    return parsed
+
+
 def validate_network_path_evidence(item: Mapping[str, Any]) -> None:
     validate_contract("network-path-evidence.schema.json", item)
     facts, subject = item["facts"], item["subject"]
@@ -35,13 +54,13 @@ def validate_network_path_evidence(item: Mapping[str, Any]) -> None:
         raise ContractViolation("Network Evidence window is reversed")
     previous = None
     if item["source"] == "hubble":
-        times = [parse_time(value, "observed denial") for value in facts["denied_at"]]
+        times = [observed_time(value, "observed denial") for value in facts["denied_at"]]
         if len(times) != facts["policy_denied_count"] or times != sorted(times) or any(
             not start <= value <= end for value in times
         ):
             raise ContractViolation("Observed denial timestamps contradict the count or window")
-        if times and (parse_time(facts["first_denied_at"], "first denial") != times[0]
-                      or parse_time(facts["last_denied_at"], "last denial") != times[-1]):
+        if times and (observed_time(facts["first_denied_at"], "first denial") != times[0]
+                      or observed_time(facts["last_denied_at"], "last denial") != times[-1]):
             raise ContractViolation("Observed denial bounds contradict their timestamps")
         for name in ("first_denied_at", "last_denied_at"):
             value = facts[name]
@@ -49,7 +68,7 @@ def validate_network_path_evidence(item: Mapping[str, Any]) -> None:
                 if facts["policy_denied_count"]:
                     raise ContractViolation("Policy denials require observed timestamps")
                 continue
-            timestamp = parse_time(value, name)
+            timestamp = observed_time(value, name)
             if not start <= timestamp <= end or (previous and timestamp < previous):
                 raise ContractViolation("Policy denial times are outside the Evidence window")
             previous = timestamp
@@ -101,15 +120,16 @@ class NetworkPolicyDeniedRule:
             return RuleEvaluation(self.rule_id, "NOT_APPLICABLE", "")
         for denied in denials:
             facts = denied["facts"]
-            denial_times = [parse_time(value, "observed denial") for value in facts["denied_at"]]
+            denial_times = [observed_time(value, "observed denial") for value in facts["denied_at"]]
             for rpc in valid:
                 if rpc["source"] != "prometheus" or not matching_path(denied, rpc):
                     continue
                 # Each sample is an increase over the fixed preceding 120 seconds.
+                # Prometheus 3 ranges exclude their start and include their end.
                 # Never correlate two whole-window maxima with unrelated times.
                 overlap = any(
                     parse_time(sample["at"], "RPC sample") - timedelta(seconds=RPC_ERROR_LOOKBACK_SECONDS)
-                    <= denied_at <= parse_time(sample["at"], "RPC sample")
+                    < denied_at <= parse_time(sample["at"], "RPC sample")
                     for sample in rpc["facts"]["error_samples"]
                     for denied_at in denial_times
                 )
