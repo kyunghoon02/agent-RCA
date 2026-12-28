@@ -250,7 +250,8 @@
       "items": {
         "type": "string"
       }
-    }
+    },
+    "sli_assessment": {"$ref": "urn:agent-rca:schema:rca-report#/$defs/sliAssessment"}
   },
   "$defs": {
     "rootCauseId": {

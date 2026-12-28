@@ -18,7 +18,6 @@ from dotenv import load_dotenv
 
 from incident_platform.agent_rca import (
     AgentRCAPolicy,
-    AgentRCAService,
     AgentRCAServiceRun,
     ClaudeMessagesRunner,
 )
@@ -44,6 +43,7 @@ from incident_platform.postgresql import (
     WorkNotificationListener,
     apply_migrations,
 )
+from incident_platform.sli_reporting import SLIAwareRCAService
 
 
 UTC = timezone.utc
@@ -119,6 +119,7 @@ class AgentWorkerRuntimeConfig:
     postgres_username: str
     postgres_password: str
     idle_poll_interval_seconds: float = 30.0
+    model_enabled: bool = True
 
     def __post_init__(self) -> None:
         validate_claim_request(
@@ -244,6 +245,7 @@ class AgentWorkerRuntimeConfig:
             postgres_database=_required_environment("POSTGRES_DATABASE"),
             postgres_username=_required_environment("POSTGRES_USERNAME"),
             postgres_password=_required_secret_environment("POSTGRES_PASSWORD"),
+            model_enabled=_boolean_environment("AGENT_RCA_MODEL_ENABLED", True),
         )
 
 
@@ -444,22 +446,26 @@ class AgentWorker:
                 "error_code": type(error).__name__.upper(),
                 "reaped": reaped,
             }
+        # A deterministic report may have no audit; its model usage is then zero.
+        audit = run.audit or {"agent_run_id": None, "model": None, "usage": {}}
+        usage = audit["usage"]
         return {
             "status": "PROCESSED",
             "stage": "ANALYSIS",
+            "analysis_mode": getattr(run, "analysis_mode", "agent"),
             "incident_id": claim.incident_id,
             "context_id": claim.context_id,
             "attempt": claim.attempt_count,
             "report_id": run.report["report_id"],
             "report_status": run.report["status"],
-            "agent_run_id": run.audit["agent_run_id"],
-            "model": run.audit["model"],
-            "llm_calls": run.audit["usage"]["llm_calls"],
-            "tool_calls": run.audit["usage"]["tool_calls"],
-            "input_tokens": run.audit["usage"]["input_tokens"],
-            "output_tokens": run.audit["usage"]["output_tokens"],
-            "total_tokens": run.audit["usage"]["total_tokens"],
-            "wall_time_ms": run.audit["usage"]["wall_time_ms"],
+            "agent_run_id": audit["agent_run_id"],
+            "model": audit["model"],
+            "llm_calls": usage.get("llm_calls", 0),
+            "tool_calls": usage.get("tool_calls", 0),
+            "input_tokens": usage.get("input_tokens", 0),
+            "output_tokens": usage.get("output_tokens", 0),
+            "total_tokens": usage.get("total_tokens", 0),
+            "wall_time_ms": usage.get("wall_time_ms", 0),
             "reaped": reaped,
         }
 
@@ -655,7 +661,7 @@ def start_metrics_server(
 def build_worker(
     config: AgentWorkerRuntimeConfig,
 ) -> tuple[AgentWorker, IncidentWorkQueueTelemetryRepository]:
-    if not os.environ.get("ANTHROPIC_API_KEY", "").strip():
+    if config.model_enabled and not os.environ.get("ANTHROPIC_API_KEY", "").strip():
         raise ValueError("ANTHROPIC_API_KEY is required")
     connect = _postgres_connection_factory(config)
     apply_migrations(connect)
@@ -668,10 +674,10 @@ def build_worker(
         Path(config.knowledge_root),
         Path(config.knowledge_index_path),
     )
-    service = AgentRCAService(
+    service = SLIAwareRCAService(
         incident_repository,
         BoundedKnowledgeRetriever(knowledge_repository),
-        ClaudeMessagesRunner(config.model_name),
+        ClaudeMessagesRunner(config.model_name) if config.model_enabled else None,
         policy=config.policy(),
     )
     queue_telemetry = PostgreSQLIncidentWorkQueueTelemetryRepository(

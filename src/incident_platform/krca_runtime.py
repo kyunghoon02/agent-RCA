@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import timedelta
 from pathlib import Path
-from typing import Any, Mapping, Sequence, Tuple
+from typing import Any, Mapping, Optional, Sequence, Tuple
 
 import yaml
 
 from .contracts import validate_contract
 from .errors import ContractViolation
+from .evidence import EvidenceWindow, format_time, parse_time
 from .krca import APIRef
 from .providers.krca_metrics import (
     APIDependencySpec,
@@ -17,6 +19,28 @@ from .providers.krca_metrics import (
     PrometheusAPIFeatureQuerySpec,
 )
 from .providers.prometheus import PrometheusRangeClient
+from .sli import SLIAssessmentPolicy, SLIAssessmentRequest
+
+
+# Raw counters need the scope in a numerator, a zero-error fallback and a
+# denominator; v1.0 profiles keep their single-slot recording-rule templates.
+MAXIMUM_ADAPTER_SCOPE_SLOTS = 6
+OPERATION_ALERT_LABEL = "operation"
+CLUSTER_ALERT_LABEL = "cluster_id"
+
+
+@dataclass(frozen=True)
+class KRCAAlertBinding:
+    """One alert name allowed to select a profile, and the SLI it reports."""
+
+    alertname: str
+    sli_kind: str
+
+
+@dataclass(frozen=True)
+class KRCAWorkloadQueries:
+    memory_working_set_ratio: str
+    restart_count_delta: str
 
 
 @dataclass(frozen=True)
@@ -34,6 +58,7 @@ class KRCARuntimeProfile:
     alerting_api: APIRef
     resource_names: Tuple[str, ...]
     dependencies: Tuple[APIDependencySpec, ...]
+    alert_bindings: Tuple[KRCAAlertBinding, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -43,6 +68,14 @@ class KRCARuntimeConfig:
     query_spec: PrometheusAPIFeatureQuerySpec
     collection: KRCARuntimeCollectionPolicy
     profiles: Tuple[KRCARuntimeProfile, ...]
+    sli_policy: Optional[SLIAssessmentPolicy] = None
+    workload_queries: Optional[KRCAWorkloadQueries] = None
+
+    @property
+    def is_service_adapter(self) -> bool:
+        """Whether this is an opt-in v1.1 adapter with SLI assessment."""
+
+        return self.sli_policy is not None
 
     def profile(self, profile_id: str) -> KRCARuntimeProfile:
         for profile in self.profiles:
@@ -54,6 +87,7 @@ class KRCARuntimeConfig:
         self,
         client: PrometheusRangeClient,
         profile: KRCARuntimeProfile,
+        sli: Optional[SLIAssessmentRequest] = None,
     ) -> PrometheusAPIFeatureProvider:
         return PrometheusAPIFeatureProvider(
             client,
@@ -62,6 +96,49 @@ class KRCARuntimeConfig:
             cluster_id=self.cluster_id,
             max_edges=self.collection.max_edges,
             max_queries=self.collection.max_queries,
+            sli=sli,
+        )
+
+    def sli_request(
+        self, profile: KRCARuntimeProfile, incident: Mapping[str, Any]
+    ) -> Optional[SLIAssessmentRequest]:
+        """Bind an Incident to one SLI, rejecting any alert/profile mismatch."""
+
+        if self.sli_policy is None:
+            return None
+        labels = incident["alert"]["labels"]
+        alert_name = incident["alert"]["name"]
+        binding = next(
+            (item for item in profile.alert_bindings if item.alertname == alert_name),
+            None,
+        )
+        if binding is None:
+            raise ContractViolation("alert is not bound to the selected KRCA profile")
+        if labels.get(OPERATION_ALERT_LABEL) != profile.alerting_api.operation:
+            raise ContractViolation(
+                "alert operation does not match the selected KRCA profile"
+            )
+        if labels.get(CLUSTER_ALERT_LABEL, self.cluster_id) != self.cluster_id:
+            raise ContractViolation(
+                "alert cluster does not match the selected KRCA profile"
+            )
+        return SLIAssessmentRequest(
+            alert_name=alert_name,
+            sli_kind=binding.sli_kind,
+            source=profile.alerting_api,
+            incident_start=incident["window"]["incident_start"],
+            policy=self.sli_policy,
+        )
+
+    def sli_window(self, sli: SLIAssessmentRequest) -> EvidenceWindow:
+        """Anchor a bounded window at the alert so late work keeps its baseline."""
+
+        start = parse_time(sli.incident_start, "incident_start") - timedelta(
+            seconds=sli.policy.baseline_seconds + sli.policy.onset_lead_seconds
+        )
+        return EvidenceWindow(
+            start=format_time(start),
+            end=format_time(start + timedelta(seconds=self.collection.window_seconds)),
         )
 
 
@@ -77,6 +154,7 @@ def load_krca_runtime_config(path: Path) -> KRCARuntimeConfig:
     prometheus = _mapping(raw["prometheus"], "prometheus")
     labels = _mapping(prometheus["labels"], "prometheus.labels")
     queries = _mapping(prometheus["queries"], "prometheus.queries")
+    is_adapter = raw["schema_version"] == "1.1.0"
     query_spec = PrometheusAPIFeatureQuerySpec(
         failure_rate_template=str(queries["failure_rate"]),
         latency_template=str(queries["latency"]),
@@ -89,6 +167,9 @@ def load_krca_runtime_config(path: Path) -> KRCARuntimeConfig:
         max_samples_per_query=int(prometheus["max_samples_per_query"]),
         minimum_aligned_samples=int(prometheus["minimum_aligned_samples"]),
         maximum_time_lag=int(prometheus["maximum_time_lag"]),
+        maximum_scope_slots=MAXIMUM_ADAPTER_SCOPE_SLOTS if is_adapter else 1,
+        cluster_label=labels.get("cluster"),
+        cluster_id=str(raw["cluster_id"]) if labels.get("cluster") else None,
     )
 
     collection_raw = _mapping(raw["collection"], "collection")
@@ -105,6 +186,8 @@ def load_krca_runtime_config(path: Path) -> KRCARuntimeConfig:
         raise ContractViolation("KRCA runtime profile_id values must be unique")
     for profile in profiles:
         _validate_profile(profile, collection)
+    sli_policy = _sli_policy(raw, collection, query_spec) if is_adapter else None
+    workload_raw = prometheus.get("workload_queries")
 
     return KRCARuntimeConfig(
         cluster_id=str(raw["cluster_id"]),
@@ -112,7 +195,42 @@ def load_krca_runtime_config(path: Path) -> KRCARuntimeConfig:
         query_spec=query_spec,
         collection=collection,
         profiles=profiles,
+        sli_policy=sli_policy,
+        workload_queries=(
+            KRCAWorkloadQueries(**workload_raw) if workload_raw is not None else None
+        ),
     )
+
+
+def _sli_policy(
+    raw: Mapping[str, Any],
+    collection: KRCARuntimeCollectionPolicy,
+    query_spec: PrometheusAPIFeatureQuerySpec,
+) -> SLIAssessmentPolicy:
+    try:
+        policy = SLIAssessmentPolicy(**_mapping(raw["sli"], "sli"))
+    except ValueError as error:
+        raise ContractViolation(f"KRCA SLI policy is invalid: {error}") from error
+    lookback = policy.baseline_seconds + policy.onset_lead_seconds
+    if collection.window_seconds <= lookback:
+        raise ContractViolation(
+            "KRCA collection window must exceed the SLI baseline and onset lead"
+        )
+    if (
+        policy.baseline_seconds
+        < policy.minimum_baseline_samples * query_spec.step_seconds
+    ):
+        raise ContractViolation(
+            "KRCA SLI baseline cannot hold its minimum sample count"
+        )
+    if (
+        collection.window_seconds // query_spec.step_seconds + 1
+        > query_spec.max_samples_per_query
+    ):
+        raise ContractViolation(
+            "KRCA collection window exceeds the per-query sample budget"
+        )
+    return policy
 
 
 def _profile(raw: Any) -> KRCARuntimeProfile:
@@ -135,6 +253,10 @@ def _profile(raw: Any) -> KRCARuntimeProfile:
             )
             for item in value["dependencies"]
         ),
+        alert_bindings=tuple(
+            KRCAAlertBinding(str(item["alertname"]), str(item["sli"]))
+            for item in value.get("alert_bindings", ())
+        ),
     )
 
 
@@ -153,6 +275,11 @@ def _validate_profile(
     profile: KRCARuntimeProfile,
     collection: KRCARuntimeCollectionPolicy,
 ) -> None:
+    alert_names = [item.alertname for item in profile.alert_bindings]
+    if len(alert_names) != len(set(alert_names)):
+        raise ContractViolation(
+            f"KRCA profile {profile.profile_id} binds an alert name more than once"
+        )
     allowed_services = set(profile.resource_names)
     apis = {
         api

@@ -168,6 +168,11 @@ def report_evidence_ids(report: Mapping[str, Any]) -> Set[str]:
         referenced.update(hypothesis["contradicting_evidence_ids"])
     for candidate in (report.get("fault_localization") or {}).get("candidates", ()):
         referenced.update(candidate["evidence_ids"])
+    assessment = report.get("sli_assessment")
+    if assessment is not None:
+        referenced.update(assessment["evidence_ids"])
+        for hop in assessment["hops"]:
+            referenced.update(hop["evidence_ids"])
     return referenced
 
 

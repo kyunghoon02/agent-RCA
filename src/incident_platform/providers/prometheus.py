@@ -58,16 +58,28 @@ class PrometheusQuerySpec:
     step_seconds: int = 30
     max_samples: int = 10_000
     peak_fact: Optional[str] = None
+    maximum_scope_slots: int = 1
+    cluster_label: Optional[str] = None
+    cluster_id: Optional[str] = None
 
     def __post_init__(self) -> None:
         if not re.fullmatch(r"[a-z][a-z0-9_.-]{2,63}", self.query_id):
             raise ValueError("invalid Prometheus query_id")
-        if self.expression_template.count("{scope}") != 1:
-            raise ValueError("PromQL template must contain exactly one {scope} slot")
+        slots = self.expression_template.count("{scope}")
+        if not 1 <= slots <= self.maximum_scope_slots:
+            raise ValueError(
+                "PromQL template must contain exactly one {scope} slot"
+                if self.maximum_scope_slots == 1
+                else "PromQL template must contain between 1 and "
+                f"{self.maximum_scope_slots} {{scope}} slots"
+            )
+        if (self.cluster_label is None) != (self.cluster_id is None):
+            raise ValueError("cluster_label and cluster_id must be configured together")
         for label in (
             self.namespace_label,
             self.resource_label,
             self.uid_label,
+            self.cluster_label,
         ):
             if label is not None and not _LABEL_NAME.fullmatch(label):
                 raise ValueError(f"invalid Prometheus label name: {label}")
@@ -79,16 +91,25 @@ class PrometheusQuerySpec:
             raise ValueError("invalid peak_fact")
 
     def scoped_expression(self, namespace: str, resource_names: Sequence[str]) -> str:
-        resource_pattern = "^(?:" + "|".join(
-            re.escape(name) for name in resource_names
-        ) + ")$"
-        scope = ",".join(
-            (
-                f"{self.namespace_label}={json.dumps(namespace)}",
-                f"{self.resource_label}=~{json.dumps(resource_pattern)}",
-            )
+        return self.expression_for_pattern(
+            namespace,
+            "^(?:" + "|".join(re.escape(name) for name in resource_names) + ")$",
         )
-        return self.expression_template.replace("{scope}", scope)
+
+    def expression_for_pattern(self, namespace: str, resource_pattern: str) -> str:
+        matchers = [
+            f"{self.namespace_label}={json.dumps(namespace)}",
+            f"{self.resource_label}=~{json.dumps(resource_pattern)}",
+        ]
+        if self.cluster_label is not None:
+            matchers.append(f"{self.cluster_label}={json.dumps(self.cluster_id)}")
+        return self.expression_template.replace("{scope}", ",".join(matchers))
+
+    def matches_scope(self, labels: Mapping[str, Any], namespace: str) -> bool:
+        return labels.get(self.namespace_label) == namespace and (
+            self.cluster_label is None
+            or labels.get(self.cluster_label) == self.cluster_id
+        )
 
 
 @dataclass(frozen=True)
@@ -280,7 +301,7 @@ class PrometheusMetricProvider:
                 raise PermanentProviderError(
                     "Prometheus returned a series outside resource scope"
                 )
-            if labels.get(spec.namespace_label) != request.scope.namespace:
+            if not spec.matches_scope(labels, request.scope.namespace):
                 raise PermanentProviderError(
                     "Prometheus returned a series outside namespace scope"
                 )
@@ -473,14 +494,9 @@ class PrometheusWorkloadMetricProvider:
             f"{re.escape(prefix)}.*"
             for prefix in request.scope.resource_name_prefixes
         )
-        resource_pattern = "^(?:" + "|".join(alternatives) + ")$"
-        scope = ",".join(
-            (
-                f"{spec.namespace_label}={json.dumps(request.scope.namespace)}",
-                f"{spec.resource_label}=~{json.dumps(resource_pattern)}",
-            )
+        return spec.expression_for_pattern(
+            request.scope.namespace, "^(?:" + "|".join(alternatives) + ")$"
         )
-        return spec.expression_template.replace("{scope}", scope)
 
     @staticmethod
     def _summarize(
@@ -512,7 +528,7 @@ class PrometheusWorkloadMetricProvider:
                 raise PermanentProviderError(
                     "Prometheus returned a workload outside resource scope"
                 )
-            if labels.get(spec.namespace_label) != request.scope.namespace:
+            if not spec.matches_scope(labels, request.scope.namespace):
                 raise PermanentProviderError(
                     "Prometheus returned a series outside namespace scope"
                 )

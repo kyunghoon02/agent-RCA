@@ -1,0 +1,32 @@
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: bookstore-agent-rca
+  namespace: bookstore
+spec:
+  groups:
+    - name: bookstore-agent-rca
+      interval: 15s
+      rules:
+        - alert: BookstorePlaceOrderHighErrorRate
+          expr: |
+            sum(rate(http_requests_total{namespace="bookstore",service="storefront",route="POST /orders",code=~"5.."}[2m]))
+            / sum(rate(http_requests_total{namespace="bookstore",service="storefront",route="POST /orders"}[2m])) > 0.05
+          for: 2m
+          labels: &labels
+            namespace: bookstore
+            service: storefront
+            operation: POST /orders
+            severity: critical
+            rca_enabled: "true"
+            agent_rca_enabled: "true"
+            krca_profile: place-order
+          annotations:
+            summary: Placing an order fails for more than 5 percent of requests
+        - alert: BookstorePlaceOrderHighLatency
+          expr: |
+            histogram_quantile(0.95, sum by (le) (rate(http_request_duration_seconds_bucket{namespace="bookstore",service="storefront",route="POST /orders"}[2m]))) > 0.5
+          for: 2m
+          labels: *labels
+          annotations:
+            summary: Placing an order takes longer than 500 ms at p95
