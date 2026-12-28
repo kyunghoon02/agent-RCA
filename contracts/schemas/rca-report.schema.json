@@ -250,7 +250,8 @@
       "items": {
         "type": "string"
       }
-    }
+    },
+    "sli_assessment": {"$ref": "#/$defs/sliAssessment"}
   },
   "$defs": {
     "rootCauseId": {
@@ -259,6 +260,294 @@
         "kubernetes.image-pull-failure",
         "kubernetes.missing-configmap"
       ]
+    },
+    "apiRef": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "service",
+        "operation"
+      ],
+      "properties": {
+        "service": {
+          "type": "string",
+          "minLength": 1
+        },
+        "operation": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "sliComparison": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "unit",
+        "status",
+        "reason_codes",
+        "baseline_value",
+        "incident_value",
+        "threshold",
+        "baseline_request_rate",
+        "incident_request_rate",
+        "baseline_samples",
+        "incident_samples",
+        "coverage",
+        "onset_at",
+        "last_breach_at"
+      ],
+      "properties": {
+        "kind": {
+          "enum": [
+            "failure_rate",
+            "latency"
+          ]
+        },
+        "unit": {
+          "enum": [
+            "ratio",
+            "milliseconds"
+          ]
+        },
+        "status": {
+          "enum": [
+            "DEGRADED",
+            "NOT_DEGRADED",
+            "INSUFFICIENT_DATA"
+          ]
+        },
+        "reason_codes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "baseline_value": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "incident_value": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "threshold": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "baseline_request_rate": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "incident_request_rate": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "baseline_samples": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "incident_samples": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "coverage": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "onset_at": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "date-time"
+        },
+        "last_breach_at": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "date-time"
+        }
+      }
+    },
+    "sliAssessment": {
+      "description": "Optional user-facing SLI impact and statistically associated hops. Never a verified root cause.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "outcome",
+        "alert_name",
+        "sli_kind",
+        "cluster_id",
+        "namespace",
+        "entrypoint",
+        "impact",
+        "leading_services",
+        "hops",
+        "evidence_ids",
+        "missing_evidence",
+        "policy",
+        "causality_verified"
+      ],
+      "properties": {
+        "outcome": {
+          "enum": [
+            "ASSOCIATED_HOP",
+            "TIED_HOPS",
+            "NO_ASSOCIATED_HOP",
+            "NO_SLI_REGRESSION",
+            "INSUFFICIENT_TELEMETRY"
+          ]
+        },
+        "alert_name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "sli_kind": {
+          "enum": [
+            "failure_rate",
+            "latency"
+          ]
+        },
+        "cluster_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "namespace": {
+          "type": "string",
+          "minLength": 1
+        },
+        "entrypoint": {
+          "$ref": "#/$defs/apiRef"
+        },
+        "impact": {
+          "$ref": "#/$defs/sliComparison"
+        },
+        "leading_services": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "uniqueItems": true
+        },
+        "hops": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "service",
+              "operation",
+              "status",
+              "signal",
+              "correlation",
+              "p_value",
+              "onset_offset_seconds",
+              "reason_codes",
+              "path",
+              "evidence_ids"
+            ],
+            "properties": {
+              "service": {
+                "type": "string",
+                "minLength": 1
+              },
+              "operation": {
+                "type": "string",
+                "minLength": 1
+              },
+              "status": {
+                "enum": [
+                  "ASSOCIATED",
+                  "PROPAGATING",
+                  "NOT_ASSOCIATED",
+                  "NOT_DEGRADED",
+                  "INSUFFICIENT_DATA"
+                ]
+              },
+              "signal": {
+                "$ref": "#/$defs/sliComparison"
+              },
+              "correlation": {
+                "type": [
+                  "number",
+                  "null"
+                ]
+              },
+              "p_value": {
+                "type": [
+                  "number",
+                  "null"
+                ]
+              },
+              "onset_offset_seconds": {
+                "type": [
+                  "number",
+                  "null"
+                ]
+              },
+              "reason_codes": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "path": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/apiRef"
+                }
+              },
+              "evidence_ids": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "pattern": "^ev-[a-z0-9][a-z0-9-]{7,63}$"
+                },
+                "minItems": 1,
+                "uniqueItems": true
+              }
+            }
+          }
+        },
+        "evidence_ids": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^ev-[a-z0-9][a-z0-9-]{7,63}$"
+          },
+          "minItems": 1,
+          "uniqueItems": true
+        },
+        "missing_evidence": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "policy": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "number"
+          }
+        },
+        "causality_verified": {
+          "const": false
+        }
+      }
     }
   }
 }

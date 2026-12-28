@@ -328,6 +328,11 @@ export interface RcaReport {
   symptom?: { sli: "latency" | "error-rate" | "unspecified" };
   /** Present from RCA Report schema 1.3.0; null when no ranking was possible. */
   fault_localization?: FaultLocalization | null;
+  /** Present only for service-adapter Incidents; never a verified cause. */
+  sli_assessment?: {
+    evidence_ids: string[];
+    hops: { evidence_ids: string[] }[];
+  };
 }
 
 export interface ReportBundle {

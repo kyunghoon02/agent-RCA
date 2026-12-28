@@ -53,6 +53,9 @@ class CollectorSpec:
     max_attempts: int = 2
     request_scope: Optional[ResourceScope] = None
     lookback_seconds: Optional[int] = None
+    # An absolute window narrows collection around the Incident onset instead of
+    # its end. It is always intersected with the Incident window.
+    request_window: Optional[EvidenceWindow] = None
 
     def __post_init__(self) -> None:
         if self.name not in COLLECTOR_NAMES:
@@ -63,6 +66,8 @@ class CollectorSpec:
             raise ValueError("collector max_attempts must be positive")
         if self.lookback_seconds is not None and self.lookback_seconds <= 0:
             raise ValueError("collector lookback_seconds must be positive")
+        if self.request_window is not None and self.lookback_seconds is not None:
+            raise ValueError("collector accepts either a lookback or a request window")
 
 
 @dataclass(frozen=True)
@@ -125,7 +130,23 @@ def _request_id(incident_id: str, collector_name: str, observed_at: datetime) ->
 def _bounded_window(
     window: EvidenceWindow,
     lookback_seconds: Optional[int],
+    request_window: Optional[EvidenceWindow] = None,
 ) -> EvidenceWindow:
+    if request_window is not None:
+        return EvidenceWindow(
+            start=_format_time(
+                max(
+                    parse_time(window.start, "EvidenceWindow.start"),
+                    parse_time(request_window.start, "request_window.start"),
+                )
+            ),
+            end=_format_time(
+                min(
+                    parse_time(window.end, "EvidenceWindow.end"),
+                    parse_time(request_window.end, "request_window.end"),
+                )
+            ),
+        )
     if lookback_seconds is None:
         return window
     start = parse_time(window.start, "EvidenceWindow.start")
@@ -184,7 +205,9 @@ class CollectorOrchestrator:
             request = CollectionRequest(
                 request_id=_request_id(incident_id, spec.name, started),
                 incident_id=incident_id,
-                window=_bounded_window(window, spec.lookback_seconds),
+                window=_bounded_window(
+                    window, spec.lookback_seconds, spec.request_window
+                ),
                 scope=request_scope,
                 timeout_seconds=spec.timeout_seconds,
             )

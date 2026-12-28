@@ -1,0 +1,293 @@
+"""Add SLI impact and a model-independent report to the bounded Agent RCA service.
+
+``agent_rca.py`` is digest-frozen by the structured-output preregistration, so
+this extends its service instead of editing it. The model prompt, draft contract
+and Evidence Gate are inherited unchanged.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from typing import Any, Dict, Mapping, Optional, Sequence, Tuple
+
+from .agent_rca import (
+    AgentModelRunner,
+    AgentRCAPolicy,
+    AgentRCAService,
+    AgentRCAServiceRun,
+    EvidenceCandidateSelector,
+)
+from .contracts import validate_contract
+from .deterministic import DeterministicRCAEngine
+from .errors import ContractViolation, InvalidTransition
+from .knowledge import BoundedKnowledgeRetriever
+from .reporting import FastPathReportBuilder
+from .repository import IncidentRepository, context_evidence_ids
+from .sli import apply_sli_assessment, assess_sli, has_associated_sli
+
+
+@dataclass(frozen=True)
+class SLIAwareRCAServiceRun(AgentRCAServiceRun):
+    """``knowledge`` and ``audit`` are None when no model run was recorded."""
+
+    analysis_mode: str = "agent"
+
+
+class SLIAwareEvidenceCandidateSelector(EvidenceCandidateSelector):
+    """Keep associated call edges visible among equally scored metric summaries."""
+
+    def select(
+        self,
+        context: Mapping[str, Any],
+        evidence: Sequence[Mapping[str, Any]],
+        *,
+        max_candidates: int,
+    ) -> Tuple[str, ...]:
+        selected = super().select(context, evidence, max_candidates=max_candidates)
+        allowed = context_evidence_ids(context)
+        # The head of the selection holds registered proof pairs; replace the tail.
+        limit = min(max_candidates // 2, max_candidates - 2)
+        missing = [
+            item["evidence_id"]
+            for item in sorted(evidence, key=lambda item: item["evidence_id"])
+            if item["evidence_id"] in allowed
+            and item["evidence_id"] not in selected
+            and has_associated_sli(item)
+        ][:limit]
+        return (*selected[: max_candidates - len(missing)], *missing)
+
+
+_KOREAN_LISTS = (
+    ((), "limitations"),
+    (("remediation",), "suggestions"),
+    (("remediation",), "verification_conditions"),
+)
+
+
+def _korean_owner(report: Mapping[str, Any], path: Sequence[str]) -> Any:
+    owner: Any = report
+    for key in path:
+        owner = owner[key]
+    return owner
+
+
+def _korean_renderings(report: Mapping[str, Any]) -> Dict[str, Dict[str, str]]:
+    """Map each original item to its Korean rendering before the lists change."""
+
+    renderings = {}
+    for path, name in _KOREAN_LISTS:
+        owner = _korean_owner(report, path)
+        if f"{name}_ko" in owner:
+            renderings[name] = dict(zip(owner[name], owner[f"{name}_ko"]))
+    return renderings
+
+
+def _realign_korean(
+    report: Dict[str, Any], renderings: Mapping[str, Mapping[str, str]]
+) -> None:
+    """Keep ``*_ko`` item for item with lists the SLI assessment added to.
+
+    The added items have no Korean rendering and are carried as written; the
+    Korean document says so whenever it shows an SLI assessment.
+    """
+
+    for path, name in _KOREAN_LISTS:
+        if name in renderings:
+            owner = _korean_owner(report, path)
+            owner[f"{name}_ko"] = [
+                renderings[name].get(item, item) for item in owner[name]
+            ]
+
+
+@dataclass
+class _RunState:
+    failed: bool = False
+    draft_accepted: bool = False
+    failure_audits: list = field(default_factory=list)
+
+
+class SLIAwareRCAService(AgentRCAService):
+    """Report SLI impact whether or not the model yields an accepted draft.
+
+    Incidents without adapter SLI Evidence keep the inherited behaviour, including
+    failing closed when the model fails. With ``model_runner=None`` every report is
+    deterministic. One instance serves one worker thread, like the worker itself.
+    """
+
+    def __init__(
+        self,
+        repository: IncidentRepository,
+        retriever: BoundedKnowledgeRetriever,
+        model_runner: Optional[AgentModelRunner],
+        *,
+        policy: Optional[AgentRCAPolicy] = None,
+    ) -> None:
+        super().__init__(
+            repository,
+            retriever,
+            model_runner,  # type: ignore[arg-type]  # None never reaches the base run
+            policy=policy,
+            candidate_selector=SLIAwareEvidenceCandidateSelector(),
+        )
+        self._state = _RunState()
+
+    def run(
+        self,
+        incident_id: str,
+        *,
+        context_id: str,
+        generated_at: Optional[datetime] = None,
+    ) -> SLIAwareRCAServiceRun:
+        self._state = state = _RunState()
+        if self._model_runner is None:
+            try:
+                return self._report_deterministically(
+                    incident_id,
+                    context_id,
+                    reason="Model analysis is disabled in this runtime.",
+                )
+            except InvalidTransition:
+                raise
+            except Exception:
+                super()._mark_failed_without_masking(incident_id)
+                raise
+        try:
+            run = super().run(
+                incident_id, context_id=context_id, generated_at=generated_at
+            )
+        except Exception:
+            if not state.failed:
+                # Rejected before analysis started; the lifecycle is untouched.
+                raise
+            if not state.draft_accepted:
+                audit = self._stored_failure_audit(state)
+                reason = (
+                    audit["reason_code"] if audit is not None else "MODEL_NOT_STARTED"
+                )
+                try:
+                    return self._report_deterministically(
+                        incident_id,
+                        context_id,
+                        reason=(
+                            f"Model analysis produced no accepted draft ({reason}); "
+                            "none of its output is used here."
+                        ),
+                        audit=audit,
+                        require_sli=True,
+                    )
+                except Exception:
+                    # Preserve the model failure as the primary error.
+                    pass
+            super()._mark_failed_without_masking(incident_id)
+            raise
+        return SLIAwareRCAServiceRun(
+            knowledge=run.knowledge,
+            audit=run.audit,
+            report=run.report,
+            markdown=run.markdown,
+            incident=run.incident,
+        )
+
+    def _mark_failed_without_masking(self, incident_id: str) -> None:
+        # FAILED is terminal, so ``run`` decides after trying the SLI report.
+        self._state.failed = True
+
+    def _build_audit(self, **arguments: Any) -> Dict[str, Any]:
+        audit = super()._build_audit(**arguments)
+        if audit["status"] == "SUCCEEDED":
+            self._state.draft_accepted = True
+        else:
+            self._state.failure_audits.append(audit)
+        return audit
+
+    def _stored_failure_audit(self, state: _RunState) -> Optional[Mapping[str, Any]]:
+        if not state.failure_audits:
+            return None
+        try:
+            return self._repository.get_agent_run(
+                state.failure_audits[-1]["agent_run_id"]
+            )
+        except Exception:
+            return None
+
+    def _build_report(  # type: ignore[override]
+        self,
+        draft: Mapping[str, Any],
+        context: Mapping[str, Any],
+        audit: Mapping[str, Any],
+        completed_at: datetime,
+        **sections: Any,
+    ) -> Dict[str, Any]:
+        report = super()._build_report(
+            draft, context, audit, completed_at, **sections
+        )
+        incident_id = context["incident_id"]
+        assessment = assess_sli(
+            self._repository.get(incident_id),
+            context,
+            self._repository.list_evidence(incident_id),
+        )
+        if assessment is not None:
+            korean = _korean_renderings(report)
+            apply_sli_assessment(report, assessment, context)
+            _realign_korean(report, korean)
+            validate_contract("rca-report.schema.json", report)
+        return report
+
+    def _report_deterministically(
+        self,
+        incident_id: str,
+        context_id: str,
+        *,
+        reason: str,
+        audit: Optional[Mapping[str, Any]] = None,
+        require_sli: bool = False,
+    ) -> SLIAwareRCAServiceRun:
+        """Persist registered proofs and SLI impact from the frozen Context only."""
+
+        incident = self._repository.get(incident_id)
+        if incident["status"] != "ANALYZING":
+            raise InvalidTransition(
+                f"RCA reporting requires ANALYZING, found {incident['status']}"
+            )
+        context = self._repository.get_context(context_id)
+        if context["incident_id"] != incident_id:
+            raise ContractViolation("Context belongs to a different Incident")
+        allowed = context_evidence_ids(context)
+        evidence = tuple(
+            item
+            for item in self._repository.list_evidence(incident_id)
+            if item["evidence_id"] in allowed
+        )
+        assessment = assess_sli(incident, context, evidence)
+        if require_sli and assessment is None:
+            raise ContractViolation("Incident has no SLI Evidence to report")
+        completed_at = datetime.now(timezone.utc)
+        report, markdown = FastPathReportBuilder().build_for_context(
+            incident=incident,
+            context=context,
+            evidence=evidence,
+            decision=DeterministicRCAEngine().evaluate(evidence),
+            generated_at=completed_at,
+            minimum_context_completeness=(
+                self._policy.minimum_conclusive_context_completeness
+            ),
+            sli_assessment=assessment,
+            limitations=(reason,),
+        )
+        self._repository.store_report(report, markdown)
+        reported = self._repository.transition(
+            incident_id,
+            expected_status="ANALYZING",
+            next_status="REPORTED",
+            occurred_at=completed_at,
+        )
+        return SLIAwareRCAServiceRun(
+            knowledge=None,  # type: ignore[arg-type]
+            audit=audit,  # type: ignore[arg-type]
+            report=report,
+            markdown=markdown,
+            incident=reported,
+            analysis_mode="deterministic",
+        )

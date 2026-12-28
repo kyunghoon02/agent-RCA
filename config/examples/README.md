@@ -1,0 +1,109 @@
+# Service Adapter Onboarding
+
+서비스 어댑터는 `INCIDENT_WORKER_KRCA_CONFIG`가 가리키는 YAML 하나다. 코드나 별도
+pipeline을 추가하지 않고, 사용자가 겪는 오류율·p95 latency Alert를 해당 서비스의
+Prometheus metric과 호출 경로에 연결한다. [bookstore-adapter.yaml](bookstore-adapter.yaml)과
+[bookstore-alerts.yaml](bookstore-alerts.yaml)을 복사해 시작한다.
+
+`schema_version: "1.1.0"`만 아래 SLI 판정을 켠다. `1.0.0`인 Online Boutique profile의
+동작은 바뀌지 않는다.
+
+## 전제 조건
+
+- Kubernetes와 Prometheus range query API를 지원한다. 다른 metric backend는 지원하지 않는다.
+- worker 하나는 cluster 하나와 namespace 하나를 담당한다. 여러 namespace는 worker를 나눈다.
+- 어댑터의 `service` 이름은 Kubernetes Service 이름이자 Prometheus service label 값이다.
+- 각 operation은 요청 수, 실패율, p95 latency를 제공해야 한다.
+- Loki와 Hubble endpoint 설정은 worker에 여전히 필요하다. 조회가 실패하면 Report는
+  `partial`이 되지만 SLI 판정은 유지된다.
+- Prometheus 조회 전체가 실패하면 판정할 근거가 없으므로 Report 없이 `FAILED`로 끝난다.
+  일부 시계열만 없으면 Report에 부족한 근거로 남는다.
+- 호출 관계는 자동 발견하지 않는다. `dependencies`에 적지 않은 서비스는 후보가 될 수 없다.
+
+## 연결 순서
+
+1. 예제의 `cluster_id`, `namespace`, label, PromQL, `profiles`를 바꾼다. `cluster_id`와
+   `namespace`는 worker의 `INCIDENT_WORKER_CLUSTER_ID`, `INCIDENT_WORKER_TARGET_NAMESPACE`와
+   같아야 하며, 다르면 worker가 시작하지 않는다.
+2. 설정을 검사한다.
+
+   ```bash
+   PYTHONPATH=src python -c "from pathlib import Path; from incident_platform.krca_runtime import load_krca_runtime_config as load; print(load(Path('my-adapter.yaml')).profiles)"
+   ```
+
+3. 대상 namespace에 [읽기 전용 Role과 RoleBinding](../../platform/rbac/incident-platform-readonly.yaml)을
+   같은 권한으로 만든다. StateGraph reconciler의 `STATEGRAPH_TARGET_NAMESPACE`와
+   `STATEGRAPH_APPLICATION_SERVICES`에도 같은 대상을 지정한다. 등록되지 않은 Service는
+   Entity로 해석할 수 없다.
+4. ConfigMap으로 mount하고 worker가 그 경로를 읽게 한다. 이 schema가 포함된 image라면
+   다시 build할 필요가 없다.
+
+   ```bash
+   kubectl -n incident-platform create configmap my-adapter --from-file=adapter.yaml=my-adapter.yaml
+   ```
+
+   ```yaml
+   # incident-worker Deployment patch
+   spec:
+     template:
+       spec:
+         containers:
+           - name: worker
+             env:
+               - {name: INCIDENT_WORKER_KRCA_CONFIG, value: /etc/agent-rca/adapter.yaml}
+               - {name: INCIDENT_WORKER_CLUSTER_ID, value: bookstore-prod}
+               - {name: INCIDENT_WORKER_TARGET_NAMESPACE, value: bookstore}
+             volumeMounts:
+               - {name: adapter, mountPath: /etc/agent-rca, readOnly: true}
+         volumes:
+           - name: adapter
+             configMap: {name: my-adapter}
+   ```
+
+   설정은 시작할 때 한 번 읽으므로 ConfigMap을 바꾸면 worker를 재시작한다.
+5. Alert rule을 배포하고 Alertmanager가 `rca_enabled="true"` Alert를 Incident webhook으로
+   보내게 한다.
+
+## Alert 계약
+
+| Label | 조건 |
+|---|---|
+| `alertname` | profile의 `alert_bindings`에 등록된 이름. 어떤 SLI의 장애인지 결정한다 |
+| `krca_profile` | 사용할 `profile_id` |
+| `namespace`, `service` | 어댑터 namespace, `alerting_api.service`와 일치 |
+| `operation` | `alerting_api.operation`과 일치 |
+| `cluster_id` | 선택. 있으면 어댑터와 일치해야 한다 |
+| `severity` | `info`, `warning`, `critical` 중 하나 |
+| `agent_rca_enabled` | `"true"`여야 Agent worker가 Report를 만든다 |
+
+`pod`, `deployment`, `statefulset`, `daemonset` label은 붙이지 않는다. 이 label이 있으면
+Incident 대상이 Service가 아니게 된다. 등록되지 않은 `krca_profile`이거나 위 조건이 하나라도
+어긋나면 telemetry를 조회하지 않고 Incident를 `FAILED`로 끝낸다. `krca_profile`이 없으면
+SLI 판정 없이 기존 Service 수집만 한다.
+
+## 판정과 Report
+
+[KRCA contract](../../contracts/krca-drilldown.md#user-facing-sli-assessment)가 계산 규칙을
+정의한다. Report의 `sli_assessment`와 1순위 가설에 영향받은 진입점, 기준값과 장애값,
+traffic, 표본 coverage, 순위가 매겨진 hop, Evidence ID, 부족한 근거가 남는다.
+
+| `outcome` | 의미 |
+|---|---|
+| `ASSOCIATED_HOP` | 진입점 악화와 함께 움직인 가장 깊은 hop이 하나의 서비스로 모임 |
+| `TIED_HOPS` | 여러 서비스가 비슷하게 연관되어 하나를 고르지 않음 |
+| `NO_ASSOCIATED_HOP` | 진입점 악화는 확인됐지만 연관된 하위 hop이 없음 |
+| `NO_SLI_REGRESSION` | 수집한 telemetry에서 지속된 악화를 확인하지 못함 |
+| `INSUFFICIENT_TELEMETRY` | 기준 구간, 표본 또는 traffic이 부족해 비교하지 못함 |
+
+모든 결과는 통계적 연관성이며 `root_cause`를 설정하지 않는다. 확정 원인은 기존
+OOMKilled, image pull failure, missing ConfigMap 증명 조건을 만족할 때만 기록된다.
+
+모델 호출이 실패하거나 초안이 거부되어도 SLI Evidence가 있으면 규칙 기반 Report를 저장한다.
+모델을 쓰지 않으려면 Agent worker에 `AGENT_RCA_MODEL_ENABLED=false`를 설정한다. 이때
+`ANTHROPIC_API_KEY`는 필요 없고 모든 Report가 규칙 기반으로 만들어진다.
+
+## 정책 조정
+
+`sli` 값은 초기 기본값이며 실제 장애로 보정되지 않았다. `onset_lead_seconds`는 Alert의
+`for`와 `rate()` window를 더한 값 이상으로 둔다. 더 짧으면 장애 표본이 기준값에 섞인다.
+`baseline_seconds + onset_lead_seconds`는 1800초를 넘을 수 없다.
