@@ -189,13 +189,13 @@ root cause가 아니며 fault-RCA 정확도는 별도 controlled-fault 평가가
    기준 구간이 사라지지 않는다. `onset_lead` 구간은 이미 장애일 수 있어 기준값에서 제외한다.
 2. **악화 판정.** 기준값은 기준 구간의 median이다. 실패율은 절대 최소값과 증가폭을 모두,
    latency는 증가폭(ms)과 증가율을 모두 넘는 표본이 `minimum_incident_samples`개 이상
-   연속해야 `DEGRADED`다. 장애값은 그 표본만의 median이라 회복 후 표본이 섞이지 않는다.
+   연속해야 `DEGRADED`다. 표본이 빠진 자리는 연속 구간을 끊고, 시차도 실제 시각으로 맞춘다. 장애값은 그 표본만의 median이라 회복 후 표본이 섞이지 않는다.
    시계열 누락, 기준 표본 부족, 낮은 coverage나 traffic은 `INSUFFICIENT_DATA`다.
 3. **연관성.** 진입점과 child가 각각 `DEGRADED`이고, 위의 최대 시차 Pearson correlation과
    p-value 기준을 넘고, child의 시작이 진입점보다 허용 오차 이상 늦지 않아야 한다. child는
    실패율과 latency를 모두 평가하므로 하위 latency가 상위 오류로 나타난 경우도 다룬다.
 4. **순위.** 연관된 edge만 기존 `KRCADrilldownLocalizer`로 탐색해 끊기지 않은 경로만
-   후보로 남긴다. 연관된 하위 hop이 또 있으면 `PROPAGATING`으로 낮춘다. 선두와
+   후보로 남긴다. 다른 후보의 선택된 경로에서 앞에 있는 hop은 `PROPAGATING`으로 낮춘다. 선두와
    correlation 차이가 `association_tie_margin` 이내인 다른 서비스가 있으면 동률로 남긴다.
 
 시계열 표본은 서로 독립이 아니므로 p-value는 실제보다 작게 나올 수 있다. 결과는 조사

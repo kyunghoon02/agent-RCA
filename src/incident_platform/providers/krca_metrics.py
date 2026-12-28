@@ -81,13 +81,20 @@ class PrometheusAPIFeatureQuerySpec:
                 )
         if (self.cluster_label is None) != (self.cluster_id is None):
             raise ValueError("cluster_label and cluster_id must be configured together")
-        for label in (
-            self.namespace_label,
-            self.service_label,
-            self.operation_label,
-            self.cluster_label,
-        ):
-            if label is not None and not _LABEL_NAME.fullmatch(label):
+        labels = [
+            label
+            for label in (
+                self.namespace_label,
+                self.service_label,
+                self.operation_label,
+                self.cluster_label,
+            )
+            if label is not None
+        ]
+        if len(labels) != len(set(labels)):
+            raise ValueError("Prometheus scope label names must be distinct")
+        for label in labels:
+            if not _LABEL_NAME.fullmatch(label):
                 raise ValueError(f"invalid Prometheus label name: {label}")
         if self.step_seconds <= 0 or self.max_samples_per_query <= 0:
             raise ValueError("KRCA Prometheus query limits must be positive")
@@ -288,6 +295,7 @@ class PrometheusAPIFeatureProvider:
                 policy=sli.policy,
                 maximum_lag=self._query_spec.maximum_time_lag,
                 minimum_samples=self._query_spec.minimum_aligned_samples,
+                step_seconds=self._query_spec.step_seconds,
             )
         return {
             "version": SLI_ASSESSMENT_VERSION,
@@ -651,6 +659,7 @@ def _associate_with_entrypoint(
     policy: SLIAssessmentPolicy,
     maximum_lag: int,
     minimum_samples: int,
+    step_seconds: int,
 ) -> Dict[str, Any]:
     """Associate a regressed child with a regressed entrypoint, never prove cause.
 
@@ -675,19 +684,28 @@ def _associate_with_entrypoint(
         return result
     # Samples after the entrypoint's last breach describe recovery, not onset.
     cutoff = _timestamp(source["last_breach_at"])
-    timestamps = sorted(
-        item for item in set(source_samples) & set(child_samples) if item <= cutoff
-    )
-    if len(timestamps) < minimum_samples:
+    timestamps = sorted(item for item in source_samples if item <= cutoff)
+    aligned = False
+    best: Optional[Tuple[float, float, int]] = None
+    for lag in range(maximum_lag + 1):
+        # Pair by real time, so a missing sample never shifts the tested lag.
+        pairs = [
+            (source_samples[item], child_samples[item - lag * step_seconds])
+            for item in timestamps
+            if item - lag * step_seconds in child_samples
+        ]
+        if len(pairs) < minimum_samples:
+            continue
+        aligned = True
+        value = _pearson([pair[0] for pair in pairs], [pair[1] for pair in pairs])
+        if value is not None and (best is None or value > best[0]):
+            best = (value, _pearson_two_sided_p_value(value, len(pairs)), lag)
+    if not aligned:
         reasons.append("TOO_FEW_ALIGNED_SAMPLES")
         return result
-    correlation, p_value, lag, unavailable = _maximum_lagged_correlation(
-        [source_samples[item] for item in timestamps],
-        [child_samples[item] for item in timestamps],
-        maximum_lag=maximum_lag,
-        minimum_samples=minimum_samples,
-        with_p_value=True,
-    )
+    if best is None:
+        reasons.append("CONSTANT_SERIES_CORRELATION_ZEROED")
+    correlation, p_value, lag = best or (0.0, 1.0, 0)
     offset = _timestamp(child["onset_at"]) - _timestamp(source["onset_at"])
     result.update(
         correlation=round(correlation, 6),
@@ -695,7 +713,6 @@ def _associate_with_entrypoint(
         lag_samples=lag,
         onset_offset_seconds=offset,
     )
-    reasons.extend(unavailable)
     if (
         result["correlation"] < policy.association_minimum_correlation
         or p_value > policy.association_significance_alpha
