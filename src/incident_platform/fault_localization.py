@@ -1,10 +1,14 @@
 """What was breached and where it most likely originates, for an RCA Report.
 
-Both answers are computed from frozen inputs without a model. The symptom is
-the service-level indicator the alert declared. The localization re-runs the
-KRCA API propagation ranking over the feature Evidence held by the frozen
-Context, so a Report can say where to look even when no registered root cause
-is proven. A ranked candidate is a place to investigate, not a proven cause.
+Both answers are computed from frozen inputs without a model, so a Report can
+say where to look even when no registered root cause is proven. A ranked
+candidate is a place to investigate, not a proven cause.
+
+A Report holds one ranking. For a service-adapter Incident it is the SLI
+assessment's associated hops, and the symptom is the indicator the adapter binds
+to the alert. For any other Incident the KRCA API propagation ranking is re-run
+over the feature Evidence held by the frozen Context, and the symptom is the
+indicator the alert declared.
 """
 
 from __future__ import annotations
@@ -15,19 +19,82 @@ from typing import AbstractSet, Any, Dict, List, Mapping, Optional, Sequence
 from .errors import ContractViolation
 from .krca import KRCADrilldownLocalizer, KRCADrilldownRun
 from .krca_pipeline import APIEdgeEvidenceProjector
+from .sli import RANKED_HOP_STATUSES
 from .stategraph import EntityIdentity
 
 
 PROPAGATION_METHOD = "krca-api-propagation"
+ASSOCIATION_METHOD = "sli-association"
 DECLARED_SLIS = frozenset({"latency", "error-rate"})
 REPORT_SCHEMA_VERSION = "1.3.0"
+MAXIMUM_CANDIDATES = 3
+
+_SYMPTOM_BY_SLI_KIND = {"failure_rate": "error-rate", "latency": "latency"}
+_STATUS_BY_SLI_OUTCOME = {
+    "ASSOCIATED_HOP": "TOP_N_READY",
+    "TIED_HOPS": "TOP_N_READY",
+    "NO_ASSOCIATED_HOP": "NO_SUSPICIOUS_DOWNSTREAM",
+    "NO_SLI_REGRESSION": "NO_SLI_REGRESSION",
+    "INSUFFICIENT_TELEMETRY": "INSUFFICIENT_TELEMETRY",
+}
 
 
-def incident_symptom(incident: Mapping[str, Any]) -> Dict[str, str]:
-    """Return the breached indicator named by the alert's ``sli`` label."""
+def incident_symptom(
+    incident: Mapping[str, Any],
+    assessment: Optional[Mapping[str, Any]] = None,
+) -> Dict[str, str]:
+    """Return the breached indicator.
 
+    A service adapter binds the alert name to one indicator, so its assessment
+    wins over the alert's ``sli`` label, which adapter alerts need not carry.
+    """
+
+    if assessment is not None:
+        return {"sli": _SYMPTOM_BY_SLI_KIND[assessment["sli_kind"]]}
     declared = incident["alert"]["labels"].get("sli", "")
     return {"sli": declared if declared in DECLARED_SLIS else "unspecified"}
+
+
+def association_localization(
+    assessment: Mapping[str, Any],
+    context: Mapping[str, Any],
+) -> Dict[str, Any]:
+    """Express the associated hops of an SLI assessment as the Report's ranking.
+
+    Only hops that regressed together with the alerting API are ranked, so a
+    healthy service is never named. Services the assessment could not separate
+    share rank 1. Without a candidate the status says why.
+    """
+
+    entities = _context_entities(context)
+    leaders = set(assessment["leading_services"])
+    ranked: Dict[str, Mapping[str, Any]] = {}
+    for hop in assessment["hops"]:
+        if hop["status"] in RANKED_HOP_STATUSES:
+            ranked.setdefault(hop["service"], hop)
+    candidates = [
+        {
+            "rank": 1 if service in leaders else position,
+            "entity": entities.get(
+                EntityIdentity.logical_service(
+                    cluster_id=assessment["cluster_id"] or "",
+                    namespace=assessment["namespace"],
+                    service_name=service,
+                ).entity_id
+            ),
+            "api": {"service": service, "operation": hop["operation"]},
+            "score": hop["correlation"],
+            "path": [f"{api['service']}::{api['operation']}" for api in hop["path"]],
+            "evidence_ids": list(hop["evidence_ids"]),
+        }
+        for position, (service, hop) in enumerate(ranked.items(), start=1)
+    ][:MAXIMUM_CANDIDATES]
+    return {
+        "method": ASSOCIATION_METHOD,
+        "alerting_api": dict(assessment["entrypoint"]),
+        "status": _STATUS_BY_SLI_OUTCOME[assessment["outcome"]],
+        "candidates": candidates,
+    }
 
 
 def propagation_localization(
@@ -107,6 +174,27 @@ def propagation_localization(
         "status": run.stop_reason,
         "candidates": candidates,
     }
+
+
+def attach_localization(
+    report: Dict[str, Any],
+    symptom: Mapping[str, str],
+    localization: Optional[Mapping[str, Any]],
+) -> None:
+    """Add both answers and move the Report to the contract that defines them.
+
+    A Report that would carry neither keeps its earlier contract version.
+    """
+
+    if (
+        symptom["sli"] == "unspecified"
+        and localization is None
+        and report["schema_version"] != REPORT_SCHEMA_VERSION
+    ):
+        return
+    report["schema_version"] = REPORT_SCHEMA_VERSION
+    report["symptom"] = dict(symptom)
+    report["fault_localization"] = copy.deepcopy(localization)
 
 
 def model_view(

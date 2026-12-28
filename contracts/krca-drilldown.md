@@ -199,6 +199,10 @@ root cause가 아니며 fault-RCA 정확도는 별도 controlled-fault 평가가
    후보로 남긴다. 다른 후보의 선택된 경로에서 앞에 있는 hop은 `PROPAGATING`으로 낮춘다. 선두와
    correlation 차이가 `association_tie_margin` 이내인 다른 서비스가 있으면 동률로 남긴다.
 
+Report에는 이 순위가 `fault_localization`으로 들어가고, 아래 전파 순위는 함께 싣지 않는다
+([Report의 진원지 후보](#report의-진원지-후보)). `sli_assessment`에는 영향과 모든 hop의 비교
+근거가 남는다.
+
 시계열 표본은 서로 독립이 아니므로 p-value는 실제보다 작게 나올 수 있다. 결과는 조사
 순서이며 원인 증명이 아니다. `causality_verified`는 항상 `false`이고, Evidence Gate와 등록된
 원인별 증명 조건은 바뀌지 않는다. 확정 원인이 없는 Report에서는 모델이 `supported`로 적은
@@ -251,6 +255,29 @@ ANALYZING: 기존 bounded Agent → Evidence Gate
 
 ## Report의 진원지 후보
 
+한 Report에는 순위가 하나만 있고, `fault_localization.method`가 계산 방식을 나타낸다.
+전파 순위는 기준값에서 벗어나지 않은 서비스도 올릴 수 있어서, 두 순위를 함께 두면 서로 다른
+서비스를 가리킬 수 있다.
+
+| `method` | 사용하는 Incident | 순위에 오르는 서비스 |
+|---|---|---|
+| `sli-association` | SLI 판정 Evidence가 있는 서비스 어댑터 Incident | 진입점과 함께 악화된 hop만 |
+| `krca-api-propagation` | 그 밖의 KRCA profile Incident | 전파 점수가 threshold 이상인 하위 서비스 |
+
+모델 입력과 Report, 모델 없이 만드는 Report가 모두 같은 결과를 쓴다.
+
+### `sli-association`
+
+- 후보는 `sli_assessment.hops` 중 `ASSOCIATED`와 `PROPAGATING`이며 순서도 같다. 서비스마다
+  첫 hop만 쓰고 최대 3개를 담는다. `score`는 진입점과의 상관계수다.
+- `association_tie_margin` 안에 있는 선두 서비스는 모두 1위로 적는다.
+- 후보가 없으면 `status`가 이유를 나타낸다. 연관된 하위 hop이 없으면
+  `NO_SUSPICIOUS_DOWNSTREAM`, 진입점 악화가 확인되지 않으면 `NO_SLI_REGRESSION`, 진입점을
+  비교할 수 없으면 `INSUFFICIENT_TELEMETRY`다.
+- `symptom`은 Alert label이 아니라 어댑터의 `alert_bindings`에서 정한다.
+
+### `krca-api-propagation`
+
 Agent worker는 모델을 호출하기 전에 Frozen Context의 `evidence_ids`에 포함된 `HAS_DATA`
 feature Evidence만으로 같은 scorer와 traversal을 다시 실행한다
 ([fault_localization.py](../src/incident_platform/fault_localization.py)). 시작점은
@@ -264,11 +291,12 @@ Context는 `source_entity`가 이미 하위 서비스일 수 있으므로 Contex
   아래 순위 후보를 위로 올리지 않는다.
 - 사용할 feature가 없거나, 시작 API가 하나로 정해지지 않거나, feature가 잘못된 형식이면
   `fault_localization`은 `null`이다. 이는 "장애 없음"이 아니라 "순위를 낼 수 없음"이다.
-- 모델에는 같은 순위를 Evidence ID 대신 catalog의 `candidate_ref`로, Entity는 주장 가능한
-  `entity_id`만 전달한다. 모델은 이 순위를 인용 근거로 쓸 수 없고, 검사한 Evidence만
-  인용한다. `root_cause` 증명 조건과 Gate는 바뀌지 않았다.
 - 알림의 `sli` label은 Report `symptom`으로 저장된다. label이 없거나 등록되지 않은 값이면
   `unspecified`다.
+
+두 방식 모두 모델에는 같은 순위를 Evidence ID 대신 catalog의 `candidate_ref`로, Entity는
+주장 가능한 `entity_id`만 전달한다. 모델은 이 순위를 인용 근거로 쓸 수 없고, 검사한 Evidence만
+인용한다. `root_cause` 증명 조건과 Gate는 바뀌지 않았다.
 
 ## Runtime 미구현 경계
 

@@ -24,6 +24,7 @@ import { formatMillis, formatRatio, formatTimestamp } from "@/lib/format";
 import type {
   AgentRunAudit,
   FaultLocalization,
+  FaultLocalizationCandidate,
   Incident,
   IncidentWorkState,
   RcaHypothesis,
@@ -52,6 +53,17 @@ const LOCALIZATION_EMPTY: Record<FaultLocalization["status"], string> = {
     "두드러진 하위 호출이 없어, 이 순위는 알림이 발생한 서비스보다 아래를 가리키지 않습니다.",
   DRILLDOWN_BUDGET_EXHAUSTED:
     "서비스 순위를 내기 전에 탐색 한도에 도달했습니다.",
+  NO_SLI_REGRESSION:
+    "수집한 지표에서는 알림이 가리킨 지표가 장애 전보다 나빠진 구간을 확인하지 못했습니다.",
+  INSUFFICIENT_TELEMETRY:
+    "알림이 발생한 API의 지표가 부족해 장애 전과 비교하지 못했습니다.",
+};
+
+const LOCALIZATION_METHOD: Record<FaultLocalization["method"], string> = {
+  "krca-api-propagation":
+    "알림이 발생한 API와 오류·지연이 얼마나 함께 움직였는지로 서비스 순위를 매겼습니다.",
+  "sli-association":
+    "장애 전보다 나빠졌고 알림이 발생한 API와 함께 움직인 서비스만 순위에 올렸습니다.",
 };
 
 const HYPOTHESIS_TONE: Record<
@@ -326,8 +338,8 @@ function SymptomSection({
       ) : (
         <>
           <p className="mt-1.5 text-[11px] text-muted-foreground">
-            알림이 발생한 API와 오류·지연이 얼마나 함께 움직였는지로 서비스 순위를
-            매겼습니다. 순위에 오른 서비스는 조사할 위치이며 증명된 원인이 아닙니다.
+            {LOCALIZATION_METHOD[localization.method]} 순위에 오른 서비스는 조사할 위치이며
+            증명된 원인이 아닙니다.
           </p>
           {localization.status === "DRILLDOWN_BUDGET_EXHAUSTED" &&
             localization.candidates.length > 0 && (
@@ -341,16 +353,17 @@ function SymptomSection({
             <ol className="mt-1.5 flex flex-col gap-1.5">
               {localization.candidates.map((candidate) => (
                 <li
-                  key={candidate.rank}
+                  key={candidate.api.service}
                   className="rounded border border-border bg-surface-sunken px-2.5 py-2"
                 >
                   <div className="flex flex-wrap items-center gap-2">
-                    <span className="tabular text-xs font-semibold">#{candidate.rank}</span>
+                    <span className="tabular text-xs font-semibold">
+                      #{candidate.rank}
+                      {isTied(candidate, localization.candidates) && " (동률)"}
+                    </span>
                     <span className="font-mono text-xs">{candidate.api.service}</span>
                     <span className="tabular text-[11px] text-muted-foreground">
-                      점수 {candidate.score.toFixed(2)} · 오류율{" "}
-                      {candidate.failure_rate_score.toFixed(2)} · 지연{" "}
-                      {candidate.latency_score.toFixed(2)}
+                      {localizationScore(candidate)}
                     </span>
                   </div>
                   <p className="mt-1 break-words font-mono text-[11px] text-muted-foreground">
@@ -379,6 +392,24 @@ function SymptomSection({
       )}
     </section>
   );
+}
+
+function isTied(
+  candidate: FaultLocalizationCandidate,
+  candidates: FaultLocalizationCandidate[],
+): boolean {
+  return candidates.some((other) => other !== candidate && other.rank === candidate.rank);
+}
+
+function localizationScore({
+  score,
+  failure_rate_score: failureRate,
+  latency_score: latency,
+}: FaultLocalizationCandidate): string {
+  // Only the propagation method splits its score by indicator.
+  return failureRate === undefined || latency === undefined
+    ? `상관계수 ${score.toFixed(2)}`
+    : `점수 ${score.toFixed(2)} · 오류율 ${failureRate.toFixed(2)} · 지연 ${latency.toFixed(2)}`;
 }
 
 function HypothesisCard({

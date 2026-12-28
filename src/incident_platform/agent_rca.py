@@ -38,7 +38,7 @@ from .deterministic import (
 from .errors import ContractViolation, EvidenceGateViolation, InvalidTransition
 from .evidence import format_time
 from .fault_localization import (
-    REPORT_SCHEMA_VERSION as LOCALIZED_REPORT_SCHEMA_VERSION,
+    attach_localization,
     incident_symptom,
     model_view as localization_model_view,
     propagation_localization,
@@ -1007,9 +1007,10 @@ RPC error intervals are aggregate observations, and a unique enforcing policy
 object or individual frontend HTTP request has not been identified. Never
 claim that every frontend error was caused by the observed policy denial.
 The symptom input names the service-level indicator the alert declared as
-breached. The fault_localization input, when not null, is a deterministic API
-propagation ranking computed from frozen Evidence: it ranks where the symptom
-most likely originates and proves no cause. When root_cause is null, still
+breached. The fault_localization input, when not null, is a deterministic
+ranking computed from frozen Evidence by the method it names: it ranks where the
+symptom most likely originates and proves no cause. Candidates that share a rank
+could not be separated. When root_cause is null, still
 explain the symptom as far as inspected Evidence allows: rank hypotheses for
 why the leading localized candidate, or the source entity when there is none,
 shows that symptom. Use cause_id null for an explanation outside the registered
@@ -1463,8 +1464,7 @@ class AgentRCAService:
                 evidence,
                 candidate_ids,
             )
-            symptom = incident_symptom(incident)
-            fault_localization = propagation_localization(
+            symptom, fault_localization = self._localize(
                 incident, context, evidence
             )
             knowledge = self._retrieve(context, candidate_evidence, now)
@@ -1555,6 +1555,19 @@ class AgentRCAService:
             report=report,
             markdown=markdown,
             incident=reported,
+        )
+
+    def _localize(
+        self,
+        incident: Mapping[str, Any],
+        context: Mapping[str, Any],
+        evidence: Sequence[Mapping[str, Any]],
+    ) -> Tuple[Dict[str, str], Optional[Dict[str, Any]]]:
+        """Return the symptom and the one ranking the model and Report both use."""
+
+        return (
+            incident_symptom(incident),
+            propagation_localization(incident, context, evidence),
         )
 
     def _retrieve(
@@ -1851,20 +1864,9 @@ class AgentRCAService:
             "limitations": limitations,
             **korean_limitations,
         }
-        declared_symptom = symptom is not None and symptom["sli"] != "unspecified"
-        if (
-            declared_symptom
-            or fault_localization is not None
-            or draft["schema_version"] == LOCALIZED_REPORT_SCHEMA_VERSION
-        ):
-            # Earlier Reports keep their version; only one that carries the
-            # symptom, the localization or Korean prose uses the contract
-            # that defines them.
-            report["schema_version"] = LOCALIZED_REPORT_SCHEMA_VERSION
-            report["symptom"] = dict(symptom or {"sli": "unspecified"})
-            report["fault_localization"] = copy.deepcopy(
-                dict(fault_localization) if fault_localization is not None else None
-            )
+        attach_localization(
+            report, symptom or {"sli": "unspecified"}, fault_localization
+        )
         validate_contract("rca-report.schema.json", report)
         return report
 

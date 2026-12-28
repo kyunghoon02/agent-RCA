@@ -1,8 +1,8 @@
 """Add SLI impact and a model-independent report to the bounded Agent RCA service.
 
-``agent_rca.py`` is digest-frozen by the structured-output preregistration, so
-this extends its service instead of editing it. The model prompt, draft contract
-and Evidence Gate are inherited unchanged.
+This extends the service instead of editing it, so an Incident without adapter
+SLI Evidence keeps the inherited behaviour. The model prompt, draft contract and
+Evidence Gate are inherited unchanged.
 """
 
 from __future__ import annotations
@@ -21,6 +21,7 @@ from .agent_rca import (
 from .contracts import validate_contract
 from .deterministic import DeterministicRCAEngine
 from .errors import ContractViolation, InvalidTransition
+from .fault_localization import association_localization, incident_symptom
 from .knowledge import BoundedKnowledgeRetriever
 from .reporting import FastPathReportBuilder
 from .repository import IncidentRepository, context_evidence_ids
@@ -102,6 +103,7 @@ def _realign_korean(
 
 @dataclass
 class _RunState:
+    assessment: Optional[Mapping[str, Any]] = None
     failed: bool = False
     draft_accepted: bool = False
     failure_audits: list = field(default_factory=list)
@@ -189,6 +191,23 @@ class SLIAwareRCAService(AgentRCAService):
             incident=run.incident,
         )
 
+    def _localize(
+        self,
+        incident: Mapping[str, Any],
+        context: Mapping[str, Any],
+        evidence: Sequence[Mapping[str, Any]],
+    ) -> Tuple[Dict[str, str], Optional[Dict[str, Any]]]:
+        assessment = assess_sli(incident, context, evidence)
+        self._state.assessment = assessment
+        if assessment is None:
+            return super()._localize(incident, context, evidence)
+        # The propagation ranking can name a hop that never left its own baseline,
+        # so a Report with an SLI assessment does not carry it as well.
+        return (
+            incident_symptom(incident, assessment),
+            association_localization(assessment, context),
+        )
+
     def _mark_failed_without_masking(self, incident_id: str) -> None:
         # FAILED is terminal, so ``run`` decides after trying the SLI report.
         self._state.failed = True
@@ -222,12 +241,7 @@ class SLIAwareRCAService(AgentRCAService):
         report = super()._build_report(
             draft, context, audit, completed_at, **sections
         )
-        incident_id = context["incident_id"]
-        assessment = assess_sli(
-            self._repository.get(incident_id),
-            context,
-            self._repository.list_evidence(incident_id),
-        )
+        assessment = self._state.assessment
         if assessment is not None:
             korean = _korean_renderings(report)
             apply_sli_assessment(report, assessment, context)
@@ -260,7 +274,8 @@ class SLIAwareRCAService(AgentRCAService):
             for item in self._repository.list_evidence(incident_id)
             if item["evidence_id"] in allowed
         )
-        assessment = assess_sli(incident, context, evidence)
+        symptom, fault_localization = self._localize(incident, context, evidence)
+        assessment = self._state.assessment
         if require_sli and assessment is None:
             raise ContractViolation("Incident has no SLI Evidence to report")
         completed_at = datetime.now(timezone.utc)
@@ -273,6 +288,8 @@ class SLIAwareRCAService(AgentRCAService):
             minimum_context_completeness=(
                 self._policy.minimum_conclusive_context_completeness
             ),
+            symptom=symptom,
+            fault_localization=fault_localization,
             sli_assessment=assessment,
             limitations=(reason,),
         )
