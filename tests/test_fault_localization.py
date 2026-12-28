@@ -203,6 +203,41 @@ class PropagationLocalizationTests(KRCAContextFixture):
             propagation_localization(other_alert, self.context, self.evidence)
         )
 
+    def test_split_scores_come_from_the_ranked_path_not_from_a_cycle(self):
+        (feature,) = self.features()
+
+        def edge(parent, child, correlation):
+            item = copy.deepcopy(feature)
+            item["evidence_id"] = f"ev-{parent}-to-{child}"
+            item["facts"].update(
+                parent={"service": parent, "operation": "call"},
+                child={"service": child, "operation": "call"},
+                edge_id=f"{parent}-{child}",
+                failure_rate_correlation=correlation,
+                failure_rate_p_value=0.0,
+                latency_anomaly=0.0,
+                latency_fluctuation_contribution=0.0,
+                latency_correlation=0.0,
+            )
+            return item
+
+        cycle = [
+            edge("frontend", "checkoutservice", 0.80),
+            edge("checkoutservice", "orders", 0.90),
+            edge("orders", "checkoutservice", 0.99),
+        ]
+        context = dict(self.context, evidence_ids=[item["evidence_id"] for item in cycle])
+
+        localization = propagation_localization(self.incident, context, cycle)
+
+        self.assertEqual(
+            [
+                (item["api"]["service"], item["score"], item["failure_rate_score"])
+                for item in localization["candidates"]
+            ],
+            [("orders", 0.90, 0.90), ("checkoutservice", 0.80, 0.80)],
+        )
+
     def test_candidate_without_a_frozen_entity_keeps_its_rank(self):
         context = copy.deepcopy(self.context)
         for path in context["state_paths"]:
