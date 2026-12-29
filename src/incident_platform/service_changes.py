@@ -38,7 +38,8 @@ _CHANGE_COLLECTORS = {
 }
 _CHANGE_ID = re.compile(r"^[a-z][a-z0-9_-]{2,63}$")
 # Loki evaluates RE2, which this process cannot run. Only syntax that RE2 and Python
-# read the same way is accepted, so a pattern cannot pass here and fail there.
+# read the same way is accepted. Loki also refuses large repetitions, from {0,501} or
+# a product above 1000; two digits leave only nested ones, which fail when queried.
 _SHARED_REGEX = re.compile(
     r"""(?:
         \\[dDwWsSbBAnrtfv]                      # classes, boundaries, control characters
@@ -47,7 +48,7 @@ _SHARED_REGEX = re.compile(
       | \[\^?\]?(?:\\[dDwWsSnrtfv]|\\x[0-9A-Fa-f]{2}|\\[!-/:-@\[-`{-~]
             |\[(?!:)|[^\\\[\]])*\]               # a class without POSIX names
       | \((?!\?) | \(\?: | \(\?[ims]+[:)] | \(\?P<[A-Za-z_][A-Za-z0-9_]*>
-      | [*+?](?!\+) | \{[0-9]{1,3}(?:,(?:[0-9]{1,3})?)?\}(?!\+)
+      | [*+?](?!\+) | \{[0-9]{1,2}(?:,(?:[0-9]{1,2})?)?\}(?!\+)
       | [^\\\[({*+?]
     )+""",
     re.VERBOSE | re.ASCII,
@@ -301,7 +302,7 @@ def is_change_evidence(item: Mapping[str, Any]) -> bool:
 def missing_changes(
     incident: Mapping[str, Any], evidence: Sequence[Mapping[str, Any]]
 ) -> List[str]:
-    """Name every comparison that could not be made."""
+    """Name every comparison that could not be made, or lacks part of its data."""
 
     return [
         *(
@@ -310,7 +311,7 @@ def missing_changes(
             for item in evidence
             if is_change_evidence(item)
             for change in item["facts"]["changes"]
-            if change["status"] == "INSUFFICIENT_DATA"
+            if change["reason_codes"]
         ),
         *(
             f"A comparison of {_CHANGE_COLLECTORS[item['collector']]}: "
