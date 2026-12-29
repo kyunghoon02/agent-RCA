@@ -37,6 +37,33 @@ class WorkerImageBoundaryTests(unittest.TestCase):
                              "Require the collection CLI version pinned for the Relay")
         self.assertIn("hubble.worker_cli_version", str(version_check))
 
+    def test_deployments_refuse_images_that_need_neo4j(self):
+        old = yaml.safe_load((ROOT / "automation/ansible/group_vars/all.yml").read_text(encoding="utf-8"))["stategraph_neo4j_image_digests"]
+        self.assertEqual(len(old), 2)
+        stack = yaml.safe_load((ROOT / "automation/ansible/roles/incident_platform_stack/tasks/main.yml").read_text(encoding="utf-8"))
+        rollout = yaml.safe_load((ROOT / "automation/ansible/playbooks/deploy-incident-worker.yml").read_text(encoding="utf-8"))[0]["tasks"]
+        for tasks in (stack, rollout):
+            checks = tasks[0]["ansible.builtin.assert"]["that"]
+            for component in ("reconciler", "worker"):
+                self.assertIn(f"incident_platform.{component}.image_digest not in stategraph_neo4j_image_digests", checks)
+
+    def test_the_graph_is_filled_before_a_probe_creates_an_incident(self):
+        tasks = yaml.safe_load((ROOT / "automation/ansible/roles/incident_platform_verify/tasks/main.yml").read_text(encoding="utf-8"))
+        names = [task["name"] for task in tasks]
+        self.assertLess(names.index("Require all migrations and durable observation Evidence"),
+                        names.index("Verify Alertmanager delivery into the durable Incident repository"))
+
+    def test_only_the_worker_never_moves_to_another_store_alone(self):
+        tasks = yaml.safe_load((ROOT / "automation/ansible/playbooks/deploy-incident-worker.yml").read_text(encoding="utf-8"))[0]["tasks"]
+        names = [task["name"] for task in tasks]
+        self.assertLess(names.index("Require a cluster that already moved the StateGraph to PostgreSQL"),
+                        names.index("Patch only the collection worker container image"))
+
+    def test_remote_smoke_receives_everything_it_reads(self):
+        tasks = yaml.safe_load((ROOT / "automation/ansible/roles/stategraph_smoke/tasks/main.yml").read_text(encoding="utf-8"))
+        copied = {task["ansible.builtin.copy"]["src"].rsplit("../", 1)[1] for task in tasks if "ansible.builtin.copy" in task}
+        self.assertLessEqual({"src/", "contracts/", "db/", "requirements.txt"}, copied)
+
     def test_runtime_verifiers_use_each_components_pin(self):
         tasks = yaml.safe_load((ROOT / "automation/ansible/roles/incident_platform_verify/tasks/main.yml").read_text())
         worker_check = next(task for task in tasks if task["name"] == "Require the digest-pinned read-only Incident worker")

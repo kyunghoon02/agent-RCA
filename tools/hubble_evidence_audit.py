@@ -69,6 +69,16 @@ def audit(run_id: str, *, mode: str = "graph") -> dict:
                 (incident_id,),
             )
             agent_runs = cursor.fetchone()[0]
+            graph_records = []
+            if mode == "graph":
+                cursor.execute(
+                    "SELECT event.document FROM stategraph_events AS event "
+                    "JOIN stategraph_entities AS entity USING (entity_id) "
+                    "WHERE entity.cluster_id = 'agent-rca-chaos-eval' "
+                    "AND entity.namespace = 'online-boutique' AND entity.name = 'frontend' "
+                    "AND event.document->>'event_type' = 'HUBBLE_NETWORK_FLOW_SUMMARY'"
+                )
+                graph_records = [row[0] for row in cursor.fetchall()]
 
     candidate_ids = EvidenceCandidateSelector().select(
         context, evidence,
@@ -116,27 +126,13 @@ def audit(run_id: str, *, mode: str = "graph") -> dict:
         "collector_failures": context.get("collector_failures", []),
     }
     if mode == "graph":
-        from incident_platform.neo4j_stategraph import create_neo4j_driver
-
-        with create_neo4j_driver(
-            os.environ["NEO4J_URI"], os.environ["NEO4J_USERNAME"],
-            os.environ["NEO4J_PASSWORD"],
-        ) as driver:
-            with driver.session(database=os.environ.get("NEO4J_DATABASE", "neo4j"), default_access_mode="READ") as session:
-                rows = session.run(
-                    "MATCH (s:StateGraphEntity)-[:HAS_EVENT]->(e:StateGraphEvent) "
-                    "WHERE s.cluster_id = $cluster AND s.namespace = $namespace "
-                    "AND s.name = 'frontend' AND e.event_type = 'HUBBLE_NETWORK_FLOW_SUMMARY' "
-                    "RETURN s.entity_id AS entity_id, e.document_json AS document",
-                    cluster="agent-rca-chaos-eval", namespace="online-boutique",
-                )
-                ids = {item["evidence_id"] for item in hubble}
-                events = []
-                for row in rows:
-                    document = json.loads(row["document"])
-                    if ids.intersection(document["evidence_ids"]):
-                        events.append({"entity_id": row["entity_id"], "record": document})
-                result["graph_events"] = events
+        result["graph_events"] = [
+            {"entity_id": record["entity_id"], "record": record}
+            for record in graph_records
+            if {item["evidence_id"] for item in hubble}.intersection(
+                record["evidence_ids"]
+            )
+        ]
     return result
 
 

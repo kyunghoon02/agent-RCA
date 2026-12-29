@@ -72,7 +72,7 @@ receivers:
 
 ## 실행
 
-Docker Compose v2와 여유 메모리 2 GiB 정도가 필요하다.
+Docker Compose v2와 여유 메모리 1 GiB 정도가 필요하다.
 
 ```bash
 cd platform/standalone
@@ -93,5 +93,9 @@ Viewer는 <http://127.0.0.1:3100>에서 연다. 로그인이 없으므로 이 PC
   암호화되지 않으므로 신뢰하는 내부망에서만 쓰고 인터넷에 공개하지 않는다.
 - 기본값은 규칙 기반 Report다. 모델을 쓰려면 `AGENT_RCA_MODEL_ENABLED=true`와
   `ANTHROPIC_API_KEY`를 설정한다.
+
+Neo4j를 쓰던 이전 구성에서 올릴 때는 `docker compose up --detach --build --remove-orphans`로 남은
+컨테이너를 없앤다. 이전 관계 기록은 옮기지 않으며, 필요 없으면 `docker volume rm agent-rca_neo4j-data`로
+지운다.
 
 `docker compose down`은 데이터를 남긴다. `--volumes`를 붙이면 Incident와 Report도 지워진다.

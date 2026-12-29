@@ -1,5 +1,5 @@
 ---
-- name: Smoke the live Neo4j StateGraph vertical slice
+- name: Smoke the live StateGraph vertical slice
   hosts: control_plane
   become: true
   gather_facts: true
@@ -9,5 +9,4 @@
     - ../../../platform/versions.yaml
 
   roles:
-    - role: stategraph_verify
     - role: stategraph_smoke

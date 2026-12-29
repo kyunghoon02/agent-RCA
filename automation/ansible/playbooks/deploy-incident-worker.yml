@@ -7,6 +7,15 @@
     - ../group_vars/all.yml
     - ../../../platform/versions.yaml
   tasks:
+    - name: Require runtime images that keep the StateGraph in PostgreSQL
+      ansible.builtin.assert:
+        that:
+          - incident_platform.reconciler.image_digest not in stategraph_neo4j_image_digests
+          - incident_platform.worker.image_digest not in stategraph_neo4j_image_digests
+        fail_msg: >-
+          platform/versions.yaml still pins images that need Neo4j. Build and pin new
+          ones first; see "Upgrading a cluster that still runs Neo4j".
+
     - name: Read the existing collection worker
       ansible.builtin.command: >-
         kubectl --kubeconfig /etc/kubernetes/admin.conf
@@ -14,6 +23,31 @@
         --namespace {{ incident_platform_namespace }} --output json
       register: collection_worker_before
       changed_when: false
+
+    - name: Read the live StateGraph reconciler
+      ansible.builtin.command: >-
+        kubectl --kubeconfig /etc/kubernetes/admin.conf
+        get cronjob {{ incident_platform_reconciler_cronjob }}
+        --namespace {{ incident_platform_namespace }} --output json
+      register: collection_worker_reconciler
+      changed_when: false
+
+    - name: Require a cluster that already moved the StateGraph to PostgreSQL
+      ansible.builtin.assert:
+        that:
+          - >-
+            (collection_worker_before.stdout | from_json).spec.template.spec.containers[0].env
+            | selectattr('name', 'match', '^NEO4J_') | list | length == 0
+          - >-
+            (collection_worker_reconciler.stdout | from_json).spec.jobTemplate.spec.template.spec.containers[0].env
+            | selectattr('name', 'match', '^NEO4J_') | list | length == 0
+          - >-
+            stategraph_neo4j_image_digests
+            | select('in', (collection_worker_reconciler.stdout | from_json).spec.jobTemplate.spec.template.spec.containers[0].image)
+            | list | length == 0
+        fail_msg: >-
+          The worker and the reconciler must share one StateGraph. Run the full Incident
+          Platform deployment once before rolling only the worker.
 
     - name: Require the existing bounded worker and independently pinned image
       ansible.builtin.assert:

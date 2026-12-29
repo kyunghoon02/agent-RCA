@@ -10,7 +10,7 @@
 
 | 계층 | 저장 내용 | 초기 구현 |
 |---|---|---|
-| Graph Knowledge | Entity, 상태·관계 시간 구간, Event 집계와 Evidence reference | Neo4j repository와 local fixture 구현 |
+| Graph Knowledge | Entity, 상태·관계 시간 구간, Event 집계와 Evidence reference | PostgreSQL repository와 local fixture 구현 |
 | Operational Knowledge | architecture, service catalog, runbook, SLO와 tool guide | Git source, lexical baseline와 opt-in pgvector 구현 |
 | Incident Memory | 검증된 과거 Incident/RCA와 일반화된 진단 경험 | 후속 단계 |
 

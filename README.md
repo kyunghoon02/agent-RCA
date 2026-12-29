@@ -131,7 +131,7 @@ root cause를 만들지 않고 `ABSTAIN`한다. 화면의 6개 누락 조건은 
 | 경계 | 확인한 결과 |
 |---|---|
 | Hubble Provider → Evidence | 210개 Flow 중 정책 차단 관측 18건을 `POLICY_DENIAL_OBSERVED`로 정규화 |
-| Evidence → Neo4j StateGraph | 해당 Service의 Event에 같은 `evidence_id`와 facts가 투영됨 |
+| Evidence → StateGraph | 해당 Service의 Event에 같은 `evidence_id`와 facts가 투영됨 |
 | StateGraph → Frozen Context | 해당 Evidence가 포함되고 복구 후 재검사에도 Context hash가 동일함 |
 | Frozen Context → Agent 조회 도구 | 조사 후보에 포함되고 실제 `inspect_candidate` 호출이 `SUCCEEDED`, facts 일치 |
 
@@ -262,8 +262,8 @@ Alert 이름을 원인에 대응시키는 분기는 없으며, 원본 Alert 이�
 
 Provider가 Graph record를 직접 만들지는 않는다. 모든 Provider output은
 `EvidenceBuilder`를 통과한 후에만 저장되고, domain Projector만 검증된 Evidence를
-StateGraph record로 변환한다. Persistent graph는 JSON 파일이 아니라 Neo4j에 저장하며,
-상위 service와 Agent는 Cypher를 직접 실행하지 않는다.
+StateGraph record로 변환한다. Persistent graph는 Incident와 같은 PostgreSQL에 저장하며,
+상위 service와 Agent는 SQL을 직접 실행하지 않는다.
 
 ## Evidence Sources
 
@@ -285,7 +285,7 @@ StateGraph record로 변환한다. Persistent graph는 JSON 파일이 아니라 
 Hubble의 `정책 차단 관측`은 곧바로 application root cause 확정을 뜻하지 않는다.
 `drop 미관측`도 전체 네트워크 정상의 증거는 아니다. 수집 품질과 v1/v2 호환 경계는
 [Provider contract](contracts/providers.md)에 정의한다. GCP의 단일 통신 경로 차단에서
-정책 차단 관측 18건이 Evidence → Neo4j → Frozen Context → Agent 조회 도구까지
+정책 차단 관측 18건이 Evidence → StateGraph(당시 Neo4j) → Frozen Context → Agent 조회 도구까지
 동일하게 전달됨을 확인했다. 이는 평가용 Alert를 사용한 연결성 검증이며 LLM 호출이나
 네트워크 원인 정답률 평가는 아니다. [검증 범위와 안전장치](platform/observability/README.md#controlled-network-evidence-verification)를 참고한다.
 재배포 시 운영 지표는 중앙 Grafana의 `Agent RCA · Cilium & Hubble`에서 조회한다.
@@ -323,7 +323,7 @@ Hubble의 `정책 차단 관측`은 곧바로 application root cause 확정을 �
 | Kubernetes | upstream Kubernetes, failure domain별 kubeadm single-node bootstrap |
 | Container and network | containerd, Cilium CNI와 Hubble |
 | Observability | Prometheus, Alertmanager, Grafana, Loki/Alloy, Tempo와 OTel Collector |
-| Persistence | PostgreSQL 17.6, Neo4j Community와 local-path PVC |
+| Persistence | PostgreSQL 17.6과 local-path PVC |
 | Reference workload | [Google Online Boutique](platform/online-boutique/README.md) `v0.10.6` |
 | Provisioning | Terraform이 GCP foundation, Ansible이 host/cluster와 pinned workload 배포 담당 |
 
@@ -331,7 +331,7 @@ Hubble의 `정책 차단 관측`은 곧바로 application root cause 확정을 �
 
 | Failure domain | Responsibility |
 |---|---|
-| RCA control | Receiver, PostgreSQL queue, Evidence/Agent workers, Neo4j StateGraph, Viewer |
+| RCA control | Receiver, PostgreSQL queue, Evidence/Agent workers, StateGraph, Viewer |
 | Fault target | Online Boutique, Chaos Mesh, Kubernetes/Cilium Evidence source, telemetry forwarders |
 | Observability | authoritative Prometheus, Alertmanager, Grafana, Loki와 Tempo |
 
@@ -349,7 +349,7 @@ OOM과 missing ConfigMap, paymentservice ImagePullBackOff를 통제 실행으로
 
 이 runtime은 application/Kubernetes/Cilium fault 실험용이다. 각 failure domain이 여전히
 single-node이므로 production HA, zone 장애와 managed control-plane 장애를 증명하지 않는다.
-PostgreSQL, Neo4j와 telemetry PVC는 각 VM disk에 묶여 있으며 `Retain`은 backup이 아니다.
+PostgreSQL과 telemetry PVC는 각 VM disk에 묶여 있으며 `Retain`은 backup이 아니다.
 
 ## Evaluation
 
@@ -386,7 +386,7 @@ native 검증의 첫 OOM 실행에서는 기존 오류율 규칙의 `for: 2m`을
 ## Known Limitations
 
 - 세 failure domain은 분리됐지만 각 도메인은 single-node이며 observability domain 자체는 HA가 아니다.
-- PostgreSQL, Neo4j와 local PV의 정기 backup/restore 운영 및 HA는 구현하지 않았다.
+- PostgreSQL과 local PV의 정기 backup/restore 운영 및 HA는 구현하지 않았다.
 - fault-target 원격 조회 credential은 제한된 RBAC의 장기 ServiceAccount token이며,
   production workload identity와 자동 rotation은 아직 구현되지 않았다.
 - 일반 application log와 trace를 Incident Evidence로 수집하는 Provider가 없다.
