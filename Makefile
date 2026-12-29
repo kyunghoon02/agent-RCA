@@ -28,7 +28,6 @@ NATIVE_ALERT_NAME ?= OnlineBoutiqueCheckoutHighFailureRate
 	verify-kubernetes render-observability deploy-observability \
 	verify-observability deploy-online-boutique verify-online-boutique \
 	render-chaos-mesh deploy-chaos-mesh verify-chaos-mesh \
-	render-stategraph deploy-stategraph verify-stategraph \
 	render-viewer-frontend build-viewer-frontend-image \
 	deploy-incident-platform deploy-incident-worker deploy-network-observability deploy-hubble-ui verify-incident-platform \
 	deploy-viewer-api deploy-viewer-frontend verify-viewer-frontend evaluate-checkout-oom verify-prometheus-rca \
@@ -95,9 +94,6 @@ gcp-readiness:
 
 render-online-boutique:
 	kubectl kustomize platform/online-boutique
-
-render-stategraph:
-	kubectl kustomize platform/stategraph
 
 render-incident-platform:
 	kubectl kustomize platform/incident-platform
@@ -192,12 +188,6 @@ ansible-syntax:
 	ANSIBLE_CONFIG=$(ANSIBLE_CONFIG_PATH) .venv-ansible/bin/ansible-playbook \
 		-i $(ANSIBLE_EXAMPLE_INVENTORY) --syntax-check \
 		automation/ansible/playbooks/verify-online-boutique.yml
-	ANSIBLE_CONFIG=$(ANSIBLE_CONFIG_PATH) .venv-ansible/bin/ansible-playbook \
-		-i $(ANSIBLE_EXAMPLE_INVENTORY) --syntax-check \
-		automation/ansible/playbooks/deploy-stategraph.yml
-	ANSIBLE_CONFIG=$(ANSIBLE_CONFIG_PATH) .venv-ansible/bin/ansible-playbook \
-		-i $(ANSIBLE_EXAMPLE_INVENTORY) --syntax-check \
-		automation/ansible/playbooks/verify-stategraph.yml
 	ANSIBLE_CONFIG=$(ANSIBLE_CONFIG_PATH) .venv-ansible/bin/ansible-playbook \
 		-i $(ANSIBLE_EXAMPLE_INVENTORY) --syntax-check \
 		automation/ansible/playbooks/smoke-live-stategraph.yml
@@ -301,16 +291,6 @@ verify-online-boutique:
 	ANSIBLE_CONFIG=$(ANSIBLE_CONFIG_PATH) .venv-ansible/bin/ansible-playbook \
 		-i $(ANSIBLE_INVENTORY) \
 		automation/ansible/playbooks/verify-online-boutique.yml
-
-deploy-stategraph:
-	ANSIBLE_CONFIG=$(ANSIBLE_CONFIG_PATH) .venv-ansible/bin/ansible-playbook \
-		-i $(ANSIBLE_INVENTORY) \
-		automation/ansible/playbooks/deploy-stategraph.yml
-
-verify-stategraph:
-	ANSIBLE_CONFIG=$(ANSIBLE_CONFIG_PATH) .venv-ansible/bin/ansible-playbook \
-		-i $(ANSIBLE_INVENTORY) \
-		automation/ansible/playbooks/verify-stategraph.yml
 
 deploy-incident-platform:
 	ANSIBLE_CONFIG=$(ANSIBLE_CONFIG_PATH) .venv-ansible/bin/ansible-playbook \

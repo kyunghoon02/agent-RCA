@@ -45,6 +45,23 @@
   register: incident_platform_namespace_labels
   changed_when: "'not labeled' not in incident_platform_namespace_labels.stdout"
 
+- name: Copy the Incident Platform read-only RBAC manifest
+  ansible.builtin.copy:
+    src: "{{ playbook_dir }}/../../../platform/rbac/incident-platform-readonly.yaml"
+    dest: "{{ incident_platform_readonly_manifest }}"
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Apply the Incident Platform read-only RBAC
+  ansible.builtin.command: >-
+    kubectl --kubeconfig /etc/kubernetes/admin.conf
+    apply --filename {{ incident_platform_readonly_manifest }}
+  register: incident_platform_rbac_apply
+  changed_when: >-
+    ' created' in incident_platform_rbac_apply.stdout
+    or ' configured' in incident_platform_rbac_apply.stdout
+
 - name: Require the bounded remote target credentials
   ansible.builtin.assert:
     that:
@@ -343,39 +360,6 @@
   changed_when: >-
     ' created' in incident_platform_alertmanager_secret_apply.stdout
     or ' configured' in incident_platform_alertmanager_secret_apply.stdout
-  no_log: true
-
-- name: Read the Neo4j runtime credential
-  ansible.builtin.command: >-
-    kubectl --kubeconfig /etc/kubernetes/admin.conf
-    get secret {{ stategraph_auth_secret_name }}
-    --namespace {{ stategraph_namespace }} --output json
-  register: incident_platform_neo4j_secret
-  changed_when: false
-  no_log: true
-
-- name: Reconcile the namespace-local Neo4j runtime Secret
-  ansible.builtin.command:
-    argv:
-      - kubectl
-      - --kubeconfig
-      - /etc/kubernetes/admin.conf
-      - apply
-      - --filename=-
-    stdin: |
-      apiVersion: v1
-      kind: Secret
-      metadata:
-        name: {{ incident_platform_stategraph_secret }}
-        namespace: {{ incident_platform_namespace }}
-      type: Opaque
-      data:
-        neo4j-username: "{{ (((incident_platform_neo4j_secret.stdout | from_json).data.auth | b64decode).split('/', 1))[0] | b64encode }}"
-        neo4j-password: "{{ (((incident_platform_neo4j_secret.stdout | from_json).data.auth | b64decode).split('/', 1))[1] | b64encode }}"
-  register: incident_platform_stategraph_secret_apply
-  changed_when: >-
-    ' created' in incident_platform_stategraph_secret_apply.stdout
-    or ' configured' in incident_platform_stategraph_secret_apply.stdout
   no_log: true
 
 - name: Read the GCP project identity from instance metadata

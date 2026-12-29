@@ -16,15 +16,11 @@ from incident_platform.evidence import (
     ResourceScope,
     format_time,
 )
-from incident_platform.neo4j_stategraph import (
-    Neo4jStateGraphRepository,
-    apply_neo4j_schema,
-    create_neo4j_driver,
-)
 from incident_platform.postgresql import (
     PostgreSQLStateGraphObservationRepository,
     apply_migrations,
 )
+from incident_platform.postgresql_stategraph import PostgreSQLStateGraphRepository
 from incident_platform.projectors.kubernetes import KubernetesEvidenceProjector
 from incident_platform.providers.http import BoundedJSONTransport
 from incident_platform.providers.kubernetes import (
@@ -67,10 +63,6 @@ class RuntimeConfig:
     kubernetes_api_server: str
     kubernetes_token_file: str
     kubernetes_ca_file: str
-    neo4j_uri: str
-    neo4j_username: str
-    neo4j_password: str
-    neo4j_database: str
     postgres_host: str
     postgres_port: int
     postgres_database: str
@@ -123,10 +115,6 @@ class RuntimeConfig:
                 "KUBERNETES_CA_FILE",
                 "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt",
             ),
-            neo4j_uri=_required_environment("NEO4J_URI"),
-            neo4j_username=_required_environment("NEO4J_USERNAME"),
-            neo4j_password=_required_secret_environment("NEO4J_PASSWORD"),
-            neo4j_database=os.environ.get("NEO4J_DATABASE", "neo4j"),
             postgres_host=_required_environment("POSTGRES_HOST"),
             postgres_port=int(os.environ.get("POSTGRES_PORT", "5432")),
             postgres_database=_required_environment("POSTGRES_DATABASE"),
@@ -231,38 +219,22 @@ def run_once(config: RuntimeConfig, *, now: datetime) -> dict[str, object]:
         max_raw_resources=500,
     )
 
-    _stage("neo4j_connectivity")
-    driver = create_neo4j_driver(
-        config.neo4j_uri,
-        config.neo4j_username,
-        config.neo4j_password,
+    graph_repository = PostgreSQLStateGraphRepository(connection_factory)
+    reconciler = KubernetesStateGraphReconciler(
+        inventory_provider,
+        graph_repository,
+        observation_repository,
+        cluster_id=config.cluster_id,
+        projector=KubernetesEvidenceProjector(),
     )
-    try:
-        driver.verify_connectivity()
-        apply_neo4j_schema(driver, database=config.neo4j_database)
-        graph_repository = Neo4jStateGraphRepository(
-            driver,
-            database=config.neo4j_database,
-        )
-        reconciler = KubernetesStateGraphReconciler(
-            inventory_provider,
-            graph_repository,
-            observation_repository,
-            cluster_id=config.cluster_id,
-            projector=KubernetesEvidenceProjector(),
-        )
 
-        _stage("stategraph_reconciliation")
-        run = reconciler.reconcile(request, collected_at=collected_at)
+    _stage("stategraph_reconciliation")
+    run = reconciler.reconcile(request, collected_at=collected_at)
 
-        _stage("graph_history_gc")
-        graph_prune = graph_repository.prune_history(now=collected_at)
-        _stage("observation_journal_gc")
-        observation_prune = observation_repository.prune_observations(
-            now=collected_at
-        )
-    finally:
-        driver.close()
+    _stage("graph_history_gc")
+    graph_prune = graph_repository.prune_history(now=collected_at)
+    _stage("observation_journal_gc")
+    observation_prune = observation_repository.prune_observations(now=collected_at)
 
     return {
         "status": run.cycle.status,

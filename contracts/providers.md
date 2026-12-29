@@ -240,7 +240,7 @@ find_drops(time_window, source_scope, destination_scope, reason_limit)
   경로만 약 40초 차단했다. 상품 조회는 정상 3/3 HTTP 200 → 차단 3/3 client timeout
   → 복구 3/3 HTTP 200이었고, health endpoint는 차단 중에도 HTTP 200이었다.
   실제 Worker가 저장한 표본 431 flow 중 `POLICY_DENY` 18건이 같은 `evidence_id`와
-  facts로 Neo4j Service event, Frozen Context, 배포된 Agent의 기본 candidate selector와
+  facts로 StateGraph Service event, Frozen Context, 배포된 Agent의 기본 candidate selector와
   read-only inspection tool까지 전달됐다. Context hash는 복구 후 재조회에서도 같았다.
   `CLI_RELAY_VERSION_MISMATCH`, collector `PARTIAL`, retention `UNKNOWN`도 유지됐다.
   이 실행은 `agent_rca_enabled=false`인 평가용 Alert를 Alertmanager에 제출했으며
@@ -331,7 +331,7 @@ prune_observations(now, batch_size)
 complete-set reconciliation이 연장한 open Entity/Snapshot/Relation은 최신 cycle의
 Evidence ID로 교체하며 일반 `ingest`의 Evidence ID merge 의미는 바꾸지 않는다. 현재
 InMemory adapter와 PostgreSQL migration/adapter를 모두 구현했고, cluster-local
-PostgreSQL journal과 Neo4j를 5분 Kubernetes CronJob에 연결했다. CronJob은
+PostgreSQL journal과 StateGraph를 5분 Kubernetes CronJob에 연결했다. CronJob은
 `concurrencyPolicy=Forbid`이며 각 실행이 migration을 idempotent하게 확인한 뒤 full
 inventory cycle을 수행한다.
 
@@ -341,9 +341,10 @@ inventory cycle을 수행한다.
 | fixture test | `InMemoryStateGraphRepository` adapter |
 | Incident 연결 | `IncidentLocalizationService`가 Projector, Port와 Context 저장 연결 |
 | seed resolution | `ResolvedIncidentLocalizationService`가 exact resolver 결과로 scope 생성 |
-| complete-set reconciliation | `KubernetesStateGraphReconciler`와 InMemory/Neo4j atomic adapter 구현 |
+| complete-set reconciliation | `KubernetesStateGraphReconciler`와 InMemory/PostgreSQL atomic adapter 구현 |
 | observation journal | InMemory/PostgreSQL adapter와 `STAGED -> APPLIED` retry contract 구현; cluster-local PostgreSQL live 배포 |
-| GCP/kubeadm runtime | PostgreSQL journal→Neo4j projection을 수행하는 5분 serialized CronJob 배포 및 one-shot 검증 |
+| 저장 | `PostgreSQLStateGraphRepository`가 필요한 행만 읽어 InMemory adapter의 규칙을 적용하고 바뀐 record만 저장. 쓰기는 advisory lock으로 한 번에 하나씩 |
+| GCP/kubeadm runtime | 5분 serialized CronJob 배포 및 one-shot 검증은 Graph가 Neo4j에 있을 때 수행. PostgreSQL로 옮긴 뒤에는 cluster에 다시 배포하지 않음 |
 
 ### IncidentRepository
 

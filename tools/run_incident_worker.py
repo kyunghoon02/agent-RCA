@@ -43,11 +43,6 @@ from incident_platform.krca_runtime import (
     KRCARuntimeProfile,
     load_krca_runtime_config,
 )
-from incident_platform.neo4j_stategraph import (
-    Neo4jStateGraphRepository,
-    apply_neo4j_schema,
-    create_neo4j_driver,
-)
 from incident_platform.postgresql import (
     COLLECTION_WORK_CHANNEL,
     LOCALIZATION_WORK_CHANNEL,
@@ -58,6 +53,7 @@ from incident_platform.postgresql import (
     WorkNotificationListener,
     apply_migrations,
 )
+from incident_platform.postgresql_stategraph import PostgreSQLStateGraphRepository
 from incident_platform.projectors import (
     DeploymentChangeEvidenceProjector,
     HubbleNetworkFlowEvidenceProjector,
@@ -150,10 +146,6 @@ class IncidentWorkerRuntimeConfig:
     loki_base_url: str
     hubble_server: str
     krca_config_path: str
-    neo4j_uri: str
-    neo4j_username: str
-    neo4j_password: str
-    neo4j_database: str
     localization_max_candidates: int
     localization_max_entities: int
     localization_max_depth: int
@@ -248,10 +240,6 @@ class IncidentWorkerRuntimeConfig:
                 _required_environment("HUBBLE_SERVER") if kubernetes_enabled else ""
             ),
             krca_config_path=_required_environment("INCIDENT_WORKER_KRCA_CONFIG"),
-            neo4j_uri=_required_environment("NEO4J_URI"),
-            neo4j_username=_required_environment("NEO4J_USERNAME"),
-            neo4j_password=_required_secret_environment("NEO4J_PASSWORD"),
-            neo4j_database=os.environ.get("NEO4J_DATABASE", "neo4j"),
             localization_max_candidates=int(
                 os.environ.get("INCIDENT_WORKER_LOCALIZATION_MAX_CANDIDATES", "10")
             ),
@@ -1127,17 +1115,7 @@ def build_worker(config: IncidentWorkerRuntimeConfig) -> IncidentWorker:
         incident_repository,
         krca_config,
     )
-    driver = create_neo4j_driver(
-        config.neo4j_uri,
-        config.neo4j_username,
-        config.neo4j_password,
-    )
-    driver.verify_connectivity()
-    apply_neo4j_schema(driver, database=config.neo4j_database)
-    graph_repository = Neo4jStateGraphRepository(
-        driver,
-        database=config.neo4j_database,
-    )
+    graph_repository = PostgreSQLStateGraphRepository(connection_factory)
     resolver = ServiceToEntityResolver(
         graph_repository,
         declared_services=(

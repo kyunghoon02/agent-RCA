@@ -146,7 +146,6 @@ jobs:
       - name: Render Kubernetes manifests
         run: |
           make render-online-boutique >/dev/null
-          make render-stategraph >/dev/null
           make render-incident-platform >/dev/null
           make render-viewer-frontend >/dev/null
 

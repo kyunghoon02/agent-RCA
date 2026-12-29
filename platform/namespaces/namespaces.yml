@@ -25,14 +25,6 @@ metadata:
 apiVersion: v1
 kind: Namespace
 metadata:
-  name: graph-rca
-  labels:
-    app.kubernetes.io/part-of: agent-rca
-    kyunghoon02.github.io/boundary: data
----
-apiVersion: v1
-kind: Namespace
-metadata:
   name: load-test
   labels:
     app.kubernetes.io/part-of: agent-rca

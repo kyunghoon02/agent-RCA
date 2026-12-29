@@ -72,7 +72,7 @@ receivers:
 
 ## 실행
 
-Docker Compose v2와 여유 메모리 2 GiB 정도가 필요하다.
+Docker Compose v2와 여유 메모리 1 GiB 정도가 필요하다.
 
 ```bash
 cd platform/standalone

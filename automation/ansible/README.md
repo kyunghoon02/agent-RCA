@@ -96,6 +96,26 @@ resource is active. The Chaos-specific Make targets always use
 `ANSIBLE_INVENTORY`. StateGraph and Incident Platform run in the RCA control
 domain, not on this fault target.
 
+## Upgrading a cluster that still runs Neo4j
+
+The StateGraph now lives in the Incident Platform's PostgreSQL. Its records are
+not copied: reports, Evidence and frozen Contexts were already in PostgreSQL, and
+the reconciler rebuilds the inventory within five minutes.
+
+1. Deploy while no Incident is being processed. An Incident localized before the
+   first reconciliation ends in `ENTITY_NOT_FOUND`. `make deploy-incident-platform`
+   runs one reconciliation as part of its verification.
+2. After that verification passes, remove what the deployment no longer manages.
+   This deletes the old graph and cannot be undone.
+
+   ```bash
+   kubectl delete secret stategraph-runtime-auth --namespace incident-platform
+   kubectl delete namespace graph-rca
+   ```
+
+   The Neo4j volume is kept by its `Retain` policy until its PersistentVolume and
+   the directory behind it are deleted by hand.
+
 ## Three-domain deployment
 
 Copy all three example inventories to their ignored counterparts and populate

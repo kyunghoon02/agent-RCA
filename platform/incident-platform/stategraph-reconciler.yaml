@@ -60,20 +60,6 @@ spec:
                   value: "300"
                 - name: KUBERNETES_API_SERVER
                   value: https://kubernetes.default.svc
-                - name: NEO4J_URI
-                  value: bolt://neo4j.graph-rca.svc.cluster.local:7687
-                - name: NEO4J_DATABASE
-                  value: neo4j
-                - name: NEO4J_USERNAME
-                  valueFrom:
-                    secretKeyRef:
-                      name: stategraph-runtime-auth
-                      key: neo4j-username
-                - name: NEO4J_PASSWORD
-                  valueFrom:
-                    secretKeyRef:
-                      name: stategraph-runtime-auth
-                      key: neo4j-password
                 - name: POSTGRES_HOST
                   value: postgresql.incident-platform.svc.cluster.local
                 - name: POSTGRES_PORT

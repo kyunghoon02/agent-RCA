@@ -170,7 +170,7 @@ def validate_audit(result: dict, *, require_graph: bool = True) -> None:
             events = [event["record"] for event in result["graph_events"]
                       if item["evidence_id"] in event["record"]["evidence_ids"]]
             if not events or not all(event["attributes"] == item["facts"] for event in events):
-                raise ValueError("Neo4j event is missing or its facts differ")
+                raise ValueError("StateGraph event is missing or its facts differ")
 
 
 def metrics_ready(snapshot: dict) -> bool:

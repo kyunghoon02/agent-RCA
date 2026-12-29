@@ -167,23 +167,15 @@ krca_coverage_duration_seconds: 900
 krca_coverage_requests_per_second: 6
 krca_coverage_settle_seconds: 45
 
-stategraph_namespace: graph-rca
-stategraph_statefulset_name: neo4j
-stategraph_service_name: neo4j
-stategraph_auth_secret_name: neo4j-auth
-stategraph_remote_directory: /etc/agent-rca/stategraph
-stategraph_remote_manifest: /etc/agent-rca/stategraph/stategraph.yaml
-stategraph_wait_timeout: 15m
 stategraph_smoke_remote_directory: /opt/agent-rca/stategraph-smoke
 stategraph_smoke_seed_service: checkoutservice
 incident_platform_namespace: incident-platform
-incident_platform_readonly_manifest: /etc/agent-rca/stategraph/incident-platform-readonly.yaml
+incident_platform_readonly_manifest: /etc/agent-rca/incident-platform/readonly-rbac.yaml
 incident_platform_remote_directory: /etc/agent-rca/incident-platform
 incident_platform_remote_manifest: /etc/agent-rca/incident-platform/runtime.yaml
 incident_platform_postgresql_statefulset: postgresql
 incident_platform_postgresql_service: postgresql
 incident_platform_postgresql_secret: postgresql-auth
-incident_platform_stategraph_secret: stategraph-runtime-auth
 incident_platform_reconciler_cronjob: stategraph-reconciler
 incident_platform_webhook_deployment: incident-webhook
 incident_platform_webhook_service: incident-webhook

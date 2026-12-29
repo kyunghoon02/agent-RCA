@@ -1,4 +1,30 @@
 ---
+- name: Verify the Incident Platform reader can list target Pods
+  ansible.builtin.command: >-
+    kubectl --kubeconfig /etc/kubernetes/admin.conf auth can-i list pods
+    --namespace {{ online_boutique_namespace }}
+    --as system:serviceaccount:{{ incident_platform_namespace }}:incident-platform-reader
+  register: incident_platform_reader_can_list_pods
+  changed_when: false
+  failed_when: incident_platform_reader_can_list_pods.stdout != 'yes'
+
+- name: Verify the Incident Platform reader can list cluster Nodes
+  ansible.builtin.command: >-
+    kubectl --kubeconfig /etc/kubernetes/admin.conf auth can-i list nodes
+    --as system:serviceaccount:{{ incident_platform_namespace }}:incident-platform-reader
+  register: incident_platform_reader_can_list_nodes
+  changed_when: false
+  failed_when: incident_platform_reader_can_list_nodes.stdout != 'yes'
+
+- name: Verify the Incident Platform reader cannot read Secrets
+  ansible.builtin.command: >-
+    kubectl --kubeconfig /etc/kubernetes/admin.conf auth can-i get secrets
+    --namespace {{ online_boutique_namespace }}
+    --as system:serviceaccount:{{ incident_platform_namespace }}:incident-platform-reader
+  register: incident_platform_reader_can_read_secrets
+  changed_when: false
+  failed_when: incident_platform_reader_can_read_secrets.stdout != 'no'
+
 - name: Wait for the PostgreSQL StatefulSet
   ansible.builtin.command: >-
     kubectl --kubeconfig /etc/kubernetes/admin.conf
@@ -397,11 +423,6 @@
       - >-
         (incident_platform_worker_deployment_result.stdout | from_json).spec.template.spec.containers[0].resources.requests.cpu
         == '100m'
-      - >-
-        ((incident_platform_worker_deployment_result.stdout | from_json).spec.template.spec.containers[0].env
-        | selectattr('name', 'equalto', 'NEO4J_PASSWORD')
-        | map(attribute='valueFrom.secretKeyRef.name') | first)
-        == incident_platform_stategraph_secret
       - >-
         ((incident_platform_worker_deployment_result.stdout | from_json).spec.template.spec.containers[0].env
         | selectattr('name', 'equalto', 'INCIDENT_WORKER_CLUSTER_ID')
