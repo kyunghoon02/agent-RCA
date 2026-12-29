@@ -206,6 +206,17 @@ class LogComparisonTests(unittest.TestCase):
         samples = series(lambda time: 0.3 if time >= 1500 else 0.1)
         self.assertEqual(compare_signal(exact, samples, WINDOW)["status"], "CHANGED")
 
+    def test_a_large_value_needs_its_whole_minimum_change(self):
+        for direction, sign in (("increase", 1), ("decrease", -1)):
+            policy = SignalPolicy("started_at", "seconds", direction, minimum_change=1)
+            for moved, status in ((0, "UNCHANGED"), (0.5, "UNCHANGED"), (1, "CHANGED")):
+                with self.subTest(direction=direction, moved=moved):
+                    samples = series(
+                        lambda time: 1767225600 + (sign * moved if time >= 1500 else 0)
+                    )
+                    change = compare_signal(policy, samples, WINDOW)
+                    self.assertEqual(change["status"], status)
+
     def test_logs_that_stop_during_the_incident_are_not_normal(self):
         change = self.compare({}, lines=series(lambda _: 10, start=STEP, end=1200))
         self.assertEqual(change["status"], "INSUFFICIENT_DATA")
@@ -227,10 +238,27 @@ class LogComparisonTests(unittest.TestCase):
             LogPattern("pattern", "[^a]" * 120 + "(?=")
         self.assertLess(time.monotonic() - started, 1)
 
+    def test_a_pattern_must_read_a_character(self):
+        started = time.monotonic()
+        for match in (
+            "", ".*", "a?", "a??", "a{0,3}", "a|", "|a", "(?:a|b*)c?", "(a?|b)", r"^$",
+            r"\b", r"(?i)\b(?:a?)", r"(?:a?|b?){24}\b", "(?:a+){0}", "((a*)*)*",
+        ):
+            with self.subTest(match=match):
+                with self.assertRaisesRegex(ValueError, "without reading a character"):
+                    LogPattern("pattern", match)
+        # Trying some of these on an empty line would backtrack for a second or more.
+        self.assertLess(time.monotonic() - started, 0.5)
+        for match in (
+            "a+?", "a{2}?", "a{1,}", "(?:a|b)c?", "(?i)x*y", r"\{0\}", "[*]", r"\*",
+            "(?:(?:a|b?)c)+", "(?i:a|bc)", "}", "a?(b)",
+        ):
+            with self.subTest(match=match):
+                self.assertEqual(LogPattern("pattern", match).match, match)
+
     def test_policies_reject_values_that_cannot_work(self):
-        for match in ("(", ".*", "a|"):
-            with self.assertRaises(ValueError):
-                LogPattern("pattern", match)
+        with self.assertRaisesRegex(ValueError, "not a valid regex"):
+            LogPattern("pattern", "(")
         for arguments in ({"minimum_matches": 0}, {"minimum_rate_ratio": 1}):
             with self.assertRaises(ValueError):
                 LogPolicy(**arguments)
@@ -426,7 +454,13 @@ class Loki:
             else:
                 found.append(({"service": service}, self.lines))
         return tuple(
-            {"metric": labels, "values": sampled(value, **window)}
+            {
+                "metric": labels,
+                "values": [
+                    [time, str(round(float(count)))]
+                    for time, count in sampled(value, **window)
+                ],
+            }
             for labels, value in found
         )
 
@@ -528,12 +562,41 @@ class ServiceChangePipelineTests(standalone.StandaloneWorkerCase):
         self.assertIn(
             "Usable data for app-server process_restarts: "
             "NO_USABLE_BASELINE, NO_INCIDENT_SAMPLES",
-            assessment["missing_evidence"],
+            assessment["incomplete_changes"],
         )
         self.assertNotIn(
-            "resident_memory", " ".join(assessment["missing_evidence"])
+            "resident_memory", " ".join(assessment["incomplete_changes"])
         )
+
+    def test_nothing_is_said_when_every_comparison_found_nothing(self):
+        report = self.report(
+            {
+                "resident_memory": {"app-server": step(4e8, 4e8)},
+                "process_restarts": {"app-server": step(0, 0)},
+            }
+        )
+        self.assertEqual(report["sli_assessment"]["incomplete_changes"], [])
         self.assertNotIn("What else changed", render_markdown(report))
+
+    def test_a_missing_comparison_is_shown_beside_a_proven_root_cause(self):
+        report = self.report({"resident_memory": {}, "process_restarts": {}})
+        hypothesis = report["hypotheses"][0]
+        self.assertNotIn("resident_memory", json.dumps(hypothesis["missing_evidence"]))
+        report["root_cause"] = {
+            "cause_id": "kubernetes.container-oomkilled",
+            "summary": "Proven elsewhere.",
+            "entity": hypothesis["entity"],
+            "supporting_evidence_ids": hypothesis["supporting_evidence_ids"],
+            "reference_document_ids": [],
+        }
+        report["hypotheses"] = [{**hypothesis, "missing_evidence": []}]
+        for language, heading in (
+            ("en", "Not compared, or compared with incomplete data:"),
+            ("ko", "비교하지 못했거나 자료가 부족한 항목:"),
+        ):
+            shown = render_markdown(report, language=language)
+            self.assertIn(heading, shown)
+            self.assertIn("app-server resident", shown.replace("\\", ""))
 
     def test_one_broken_source_does_not_hide_the_others(self):
         report = self.report(
@@ -554,7 +617,7 @@ class ServiceChangePipelineTests(standalone.StandaloneWorkerCase):
         limitations = " ".join(report["limitations"])
         self.assertIn("Collector logs was incomplete", limitations)
         self.assertIn("resident_memory: bad query", limitations)
-        missing = report["sli_assessment"]["missing_evidence"]
+        missing = report["sli_assessment"]["incomplete_changes"]
         for change_id in ("resident_memory", "connection-refused", "timeouts", "handled"):
             self.assertIn(f"Usable data for app-server {change_id}: QUERY_FAILED", missing)
 
@@ -574,7 +637,7 @@ class ServiceChangePipelineTests(standalone.StandaloneWorkerCase):
             {item["change_id"] for item in report["sli_assessment"]["changes"]},
             {"resident_memory", "connection-refused"},
         )
-        missing = " ".join(report["sli_assessment"]["missing_evidence"])
+        missing = " ".join(report["sli_assessment"]["incomplete_changes"])
         for change_id in ("process_restarts", "timeouts"):
             self.assertIn(f"app-server {change_id}: QUERY_FAILED", missing)
 
@@ -609,10 +672,13 @@ class ServiceChangePipelineTests(standalone.StandaloneWorkerCase):
         self.assertEqual([item["change_id"] for item in assessment["changes"]], ["timeouts"])
         self.assertIn(
             "Usable data for app-server timeouts: NO_BASELINE_LOG_LINES",
-            assessment["missing_evidence"],
+            assessment["incomplete_changes"],
         )
-        self.assertIn("before the regression (no log lines", render_markdown(report))
-        self.assertIn("(그 전에는 log가 전혀 없음)", render_markdown(report, language="ko"))
+        self.assertIn(
+            "before the regression (no log lines in the baseline period)",
+            render_markdown(report),
+        )
+        self.assertIn("(기준 구간에 log 없음)", render_markdown(report, language="ko"))
 
     def test_an_unforeseen_error_costs_one_query_and_is_not_quoted(self):
         class Malformed(Loki):
@@ -655,7 +721,50 @@ class ServiceChangePipelineTests(standalone.StandaloneWorkerCase):
             [item["change_id"] for item in assessment["changes"]], ["connection-refused"]
         )
         self.assertIn(
-            "Usable data for app-server handled: QUERY_FAILED", assessment["missing_evidence"]
+            "Usable data for app-server handled: QUERY_FAILED",
+            assessment["incomplete_changes"],
+        )
+
+    def test_an_impossible_count_costs_only_its_own_pattern(self):
+        for count in ("NaN", "+Inf", "-3", "1.5", "1e308", None):
+            with self.subTest(count=count):
+
+                class Impossible(Loki):
+                    def count_range(self, expression, **window):
+                        found = super().count_range(expression, **window)
+                        if "HandledError" in expression:
+                            found[0]["values"][-1][1] = count
+                        return found
+
+                loki = Impossible(
+                    {"(?i)connection refused": step(0, 4), "HandledError": step(2, 2)}
+                )
+                report = self.report({}, loki, logs=LOGS)
+                assessment = report["sli_assessment"]
+                self.assertEqual(
+                    [item["change_id"] for item in assessment["changes"]],
+                    ["connection-refused"],
+                )
+                self.assertIn(
+                    "Usable data for app-server handled: QUERY_FAILED",
+                    assessment["incomplete_changes"],
+                )
+
+    def test_a_failing_comparison_costs_only_itself(self):
+        # Finite samples, but the reported threshold is beyond what a float can hold.
+        report = self.report(
+            {
+                "resident_memory": {"app-server": lambda _: 1.7e308},
+                "process_restarts": {"app-server": step(0, 1)},
+            }
+        )
+        assessment = report["sli_assessment"]
+        self.assertEqual(
+            [item["change_id"] for item in assessment["changes"]], ["process_restarts"]
+        )
+        self.assertIn(
+            "Usable data for app-server resident_memory: QUERY_FAILED",
+            assessment["incomplete_changes"],
         )
 
     def test_only_an_adapter_with_logs_reads_the_loki_address(self):
@@ -719,7 +828,7 @@ class ServiceChangePipelineTests(standalone.StandaloneWorkerCase):
 
     def test_the_suspected_downstream_service_is_compared_as_well(self):
         assessment = self.bookstore_assessment()
-        self.assertNotIn("left no Evidence", " ".join(assessment["missing_evidence"]))
+        self.assertNotIn("left no Evidence", " ".join(assessment["incomplete_changes"]))
         self.assertEqual(assessment["leading_services"], ["payments"])
         self.assertEqual(
             [(item["service"], item["change_id"]) for item in assessment["changes"]],
@@ -729,7 +838,7 @@ class ServiceChangePipelineTests(standalone.StandaloneWorkerCase):
     def test_a_failed_collector_is_missing_for_the_services_it_was_asked_about(self):
         for failed, compared in (("storefront", "payments"), ("payments", "storefront")):
             with self.subTest(failed=failed):
-                missing = self.bookstore_assessment(failing_logs_of=failed)["missing_evidence"]
+                missing = self.bookstore_assessment(failing_logs_of=failed)["incomplete_changes"]
                 text = "A comparison of the declared log patterns for {}: collector logs left no Evidence"
                 self.assertIn(text.format(failed), missing)
                 self.assertNotIn(text.format(compared), missing)
@@ -756,7 +865,7 @@ class AdapterConfigurationTests(unittest.TestCase):
             (signal(signal_id="process_restarts"), "unique"),
             (signal(direction="sideways"), "direction"),
             (lambda raw: raw["logs"]["patterns"][0].update(match="("), "regex"),
-            (lambda raw: raw["logs"]["patterns"][0].update(match=".*"), "every line"),
+            (lambda raw: raw["logs"]["patterns"][0].update(match=".*"), "without reading"),
             (lambda raw: raw["logs"].pop("patterns"), "patterns"),
             (lambda raw: raw["logs"].update(patterns=[]), "logs"),
             (lambda raw: raw["logs"]["labels"].update(service="namespace"), "distinct"),

@@ -344,6 +344,8 @@ export interface RcaReport {
     hops: { evidence_ids: string[] }[];
     /** Absent on Reports written before changes were collected. */
     changes?: ServiceChange[];
+    /** Comparisons that could not be made, or lack part of their data. */
+    incomplete_changes?: string[];
   };
 }
 
