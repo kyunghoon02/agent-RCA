@@ -726,7 +726,10 @@ class ServiceChangePipelineTests(standalone.StandaloneWorkerCase):
         )
 
     def test_an_impossible_count_costs_only_its_own_pattern(self):
-        for count in ("NaN", "+Inf", "-3", "1.5", "1e308", None):
+        for count in (
+            "NaN", "+Inf", "-3", "1.5", "1e308", "4.9999999999999999", "-1e-999",
+            "9007199254740993", "", "4\n", "\u0664", 4, True, None,
+        ):
             with self.subTest(count=count):
 
                 class Impossible(Loki):
