@@ -262,6 +262,18 @@ class StandaloneWorkerTests(unittest.TestCase):
             self.ending, received_at=NOW + timedelta(minutes=10)
         )
 
+    def assert_withdrawn(self, comparison):
+        self.assertEqual(comparison["status"], "INSUFFICIENT_DATA")
+        self.assertIn("BREACH_AFTER_INCIDENT_END", comparison["reason_codes"])
+        self.assertEqual(comparison["incident_samples"], 0)
+        for name in (
+            "incident_value",
+            "incident_request_rate",
+            "onset_at",
+            "last_breach_at",
+        ):
+            self.assertIsNone(comparison[name], name)
+
     def test_an_end_known_at_localization_rejects_later_telemetry(self):
         localized = self.run_with_latency(LATER, collected=self.resolve)
         self.assertEqual(localized["status"], "FAILED", localized)
@@ -276,11 +288,17 @@ class StandaloneWorkerTests(unittest.TestCase):
                 localized = self.run_with_latency(latency)
                 self.assertEqual(localized["status"], "PROCESSED", localized)
                 self.resolve()
-                assessment = self.analyze(localized)[1]["sli_assessment"]
+                report = self.analyze(localized)[1]
+                assessment = report["sli_assessment"]
                 self.assertEqual(assessment["outcome"], "INSUFFICIENT_TELEMETRY")
+                self.assert_withdrawn(assessment["impact"])
                 self.assertIn(
-                    "BREACH_AFTER_INCIDENT_END", assessment["impact"]["reason_codes"]
+                    "incident unavailable", report["hypotheses"][0]["summary"]
                 )
+                markdown = self.incidents.get_report_markdown(report["report_id"])
+                self.assertIn("incident unavailable", markdown)
+                for value in ("900.0 ms", "882.0 ms"):
+                    self.assertNotIn(value, markdown)
 
     def test_a_regression_that_recovered_before_the_end_is_kept(self):
         localized = self.run_with_latency(RECOVERED)
@@ -294,7 +312,7 @@ class StandaloneWorkerTests(unittest.TestCase):
         telemetry = pipeline.healthy_telemetry()
         for service in ("storefront", "orders"):
             telemetry[(service, "failure_rate")] = step(0.001, 0.4, until=end.timestamp())
-        telemetry[("payments", "failure_rate")] = step(0.001, 0.4)
+        telemetry[("payments", "failure_rate")] = step(0.001, 0.9)
         payload = alert_payload(ERROR_ALERT)
         localized = self.run_incident(
             BOOKSTORE, telemetry, payload, now=NOW + timedelta(minutes=5)
@@ -304,11 +322,15 @@ class StandaloneWorkerTests(unittest.TestCase):
         AlertmanagerIngestionService(self.incidents).ingest(
             payload, received_at=NOW + timedelta(minutes=5)
         )
-        assessment = self.analyze(localized)[1]["sli_assessment"]
+        report = self.analyze(localized)[1]
+        assessment = report["sli_assessment"]
         self.assertEqual(assessment["leading_services"], ["orders"])
+        self.assertNotIn(
+            "90.00%", self.incidents.get_report_markdown(report["report_id"])
+        )
         payments = next(h for h in assessment["hops"] if h["service"] == "payments")
         self.assertEqual(payments["status"], "INSUFFICIENT_DATA")
-        self.assertIn("BREACH_AFTER_INCIDENT_END", payments["signal"]["reason_codes"])
+        self.assert_withdrawn(payments["signal"])
 
     def test_calls_of_an_earlier_incident_do_not_use_up_the_entity_budget(self):
         raw = yaml.safe_load(
