@@ -122,7 +122,13 @@ def create_neo4j_driver(uri: str, username: str, password: str) -> Any:
         from neo4j import GraphDatabase
     except ImportError as error:  # pragma: no cover - depends on runtime install
         raise RuntimeError("install the neo4j package to create a runtime driver") from error
-    return GraphDatabase.driver(uri, auth=(username, password))
+    # Without the Kubernetes projector some relationship types never exist, and the
+    # server would log every such query in full as "unrecognized".
+    return GraphDatabase.driver(
+        uri,
+        auth=(username, password),
+        notifications_disabled_categories=["UNRECOGNIZED"],
+    )
 
 
 def apply_neo4j_schema(driver: Any, *, database: Optional[str] = None) -> Tuple[str, ...]:
@@ -1134,6 +1140,9 @@ class Neo4jStateGraphRepository:
         )
         if any(latest[field] != candidate[field] for field in identity_fields):
             raise ContractViolation("relation_key collision with different relation identity")
+        if latest == candidate:
+            # A retry after an interrupted localization repeats the same record.
+            return latest
         latest_from = _parse_time(latest["valid_from"], "Relation.valid_from")
         latest_to = (
             _parse_time(latest["valid_to"], "Relation.valid_to")

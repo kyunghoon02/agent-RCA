@@ -307,6 +307,12 @@ class Neo4jStateGraphLiveContractTests(unittest.TestCase):
         self.assertEqual(len(first_snapshot["evidence_ids"]), 2)
         closed_relation = json.loads(relation_row["document_json"])
         self.assertEqual(closed_relation["valid_to"], "2026-08-12T01:08:00Z")
+        # A retried ingest repeats the stored record; a different one is a conflict.
+        repository.ingest((closed_relation,))
+        with self.assertRaisesRegex(ContractViolation, "overlap"):
+            repository.ingest(
+                ({**closed_relation, "evidence_ids": [self._evidence_ids[0]]},)
+            )
 
         window = EvidenceWindow(
             start="2026-08-12T01:00:00Z",
