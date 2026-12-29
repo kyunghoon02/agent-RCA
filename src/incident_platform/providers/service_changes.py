@@ -43,7 +43,9 @@ from .prometheus import PrometheusQuerySpec, PrometheusRangeClient, _parse_times
 
 _LABEL_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _QUERY_ATTEMPTS = 2
-_MAXIMUM_COUNT = 2**53  # Loki counts in floats, which are exact up to here.
+# Judged as written, because a float would already be rounded. Loki counts in floats,
+# which are exact for every number of this length.
+_COUNT = re.compile(r"[0-9]{1,15}")
 _Result = TypeVar("_Result")
 _Number = TypeVar("_Number", int, float)
 
@@ -182,10 +184,9 @@ def _metric(raw: Any) -> Optional[float]:
 
 
 def _count(raw: Any) -> int:
-    value = float(raw)
-    if not value.is_integer() or not 0 <= value <= _MAXIMUM_COUNT:
+    if not isinstance(raw, str) or not _COUNT.fullmatch(raw):
         raise ValueError("a count must be a whole number of lines")
-    return int(value)
+    return int(raw)
 
 
 def _samples(

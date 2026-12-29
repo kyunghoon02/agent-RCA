@@ -31,6 +31,8 @@ request_id
 ```
 
 - timeout, pagination과 최대 결과 수를 호출 전에 지정한다.
+- HTTP timeout은 응답을 모두 읽을 때까지의 전체 시간이다. DNS 조회, 여러 주소로의 연결, HTTPS proxy를
+  거친 TLS handshake는 이 시간을 넘길 수 있다.
 - provider 실패는 빈 성공 결과로 바꾸지 않는다.
 - 모든 원본 위치와 query는 `EvidenceItem.provenance`로 남긴다.
 - Reasoning 계층은 임의 query string을 실행하지 않고 allowlisted provider method만
