@@ -256,6 +256,10 @@ class PrometheusAPIFeatureProvider:
     ) -> ProviderBatch:
         """Compare the entrypoint with its own baseline when no call is declared."""
 
+        if self._max_queries < 2:
+            raise PermanentProviderError(
+                "the entrypoint SLI and its traffic exceed the query budget"
+            )
         deadline = time.monotonic() + request.timeout_seconds
         cache: Dict[Tuple[str, APIRef], _SeriesObservation] = {}
         assessment = self._sli_facts(sli, None, request, deadline, cache)

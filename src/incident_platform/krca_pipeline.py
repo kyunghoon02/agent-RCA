@@ -11,13 +11,13 @@ from .errors import ContractViolation
 from .evidence import EvidenceWindow, parse_time
 from .krca import APIEdgeSignal, APIRef, KRCADrilldownLocalizer, KRCADrilldownRun
 from .localization import IncidentLocalizationRun, IncidentLocalizationService
+from .projectors import SLIEntrypointEvidenceProjector
 from .resolution import (
     EntityResolutionRequest,
     EntityResolutionResult,
     InvestigationScopeFactory,
     ServiceToEntityResolver,
 )
-from .sli import SLI_ENTRYPOINT_FEATURE_SET
 from .stategraph import InvestigationScope
 
 
@@ -524,11 +524,9 @@ class KRCAGuidedIncidentLocalizationService:
         alerting_api: APIRef,
         evidence: Sequence[Mapping[str, Any]],
     ) -> EvidenceWindow:
-        selected = [
-            item
-            for item in evidence
-            if item["facts"].get("feature_set") == SLI_ENTRYPOINT_FEATURE_SET
-        ]
+        # Accept exactly what the Graph projection will accept.
+        projector = SLIEntrypointEvidenceProjector()
+        selected = [item for item in evidence if projector.supports(item)]
         if len(selected) != 1:
             raise ContractViolation(
                 "a profile without call edges requires exactly one entrypoint SLI Evidence"

@@ -228,28 +228,38 @@ class StandaloneWorkerTests(unittest.TestCase):
             second = self.run_incident(path, {}, payload, graph=self.graph)
         self.assertEqual(second["error_code"], "ENTITY_NOT_FOUND")
 
-    def test_a_regression_after_the_incident_end_is_never_reported(self):
-        payload = single_payload()
-
-        def resolve(_):
-            payload["alerts"][0].update(
-                status="resolved", endsAt=format_time(FIRED_AT + timedelta(minutes=1))
-            )
-            AlertmanagerIngestionService(self.incidents).ingest(
-                payload, received_at=NOW + timedelta(minutes=10)
-            )
-
-        localized = self.run_incident(
+    def run_with_a_regression_after_the_end(self, *, collected=None):
+        self.ending = single_payload()
+        return self.run_incident(
             SINGLE,
             single_telemetry(
                 step(100.0, 900.0, onset=(FIRED_AT + timedelta(minutes=3)).timestamp())
             ),
-            payload,
+            single_payload(),
             now=NOW + timedelta(minutes=10),
-            collected=resolve,
+            collected=collected,
         )
+
+    def resolve(self, _=None):
+        self.ending["alerts"][0].update(
+            status="resolved", endsAt=format_time(FIRED_AT + timedelta(minutes=1))
+        )
+        AlertmanagerIngestionService(self.incidents).ingest(
+            self.ending, received_at=NOW + timedelta(minutes=10)
+        )
+
+    def test_an_end_known_at_localization_rejects_later_telemetry(self):
+        localized = self.run_with_a_regression_after_the_end(collected=self.resolve)
         self.assertEqual(localized["status"], "FAILED", localized)
         self.assertEqual(self.incidents.get(self.incident_id)["status"], "FAILED")
+
+    def test_an_end_known_after_the_context_excludes_a_later_regression(self):
+        localized = self.run_with_a_regression_after_the_end()
+        self.assertEqual(localized["status"], "PROCESSED", localized)
+        self.resolve()
+        assessment = self.analyze(localized)[1]["sli_assessment"]
+        self.assertEqual(assessment["outcome"], "INSUFFICIENT_TELEMETRY")
+        self.assertIn("ONSET_AFTER_INCIDENT_END", assessment["impact"]["reason_codes"])
 
     def test_a_failed_sli_query_is_not_reported_as_an_ordinary_result(self):
         class FailingRate(FakePrometheus):

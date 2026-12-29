@@ -292,6 +292,16 @@ def assess_sli(
     policy = SLIAssessmentPolicy(**first["policy"])
     source = APIRef(first["source"]["service"], first["source"]["operation"])
     impact = copy.deepcopy(dict(first["source"]["comparison"]))
+    incident_end = incident["window"]["incident_end"]
+    if (
+        impact["status"] == "DEGRADED"
+        and incident_end is not None
+        and parse_time(impact["onset_at"], "SLI onset_at")
+        > parse_time(incident_end, "Incident.window.incident_end")
+    ):
+        # The end can arrive after collection. What started later is another event.
+        impact["status"] = "INSUFFICIENT_DATA"
+        impact["reason_codes"].append("ONSET_AFTER_INCIDENT_END")
     degraded = impact["status"] == "DEGRADED"
     # NOT_DEGRADED or insufficient sources never rank a hop, whatever children show.
     candidates = _associated_candidates(source, edges, policy) if degraded else ()
