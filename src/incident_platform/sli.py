@@ -377,7 +377,15 @@ def _within_incident(
             or parse_time(comparison["last_breach_at"], "SLI last_breach_at") <= limit
         ):
             return False
-        comparison["status"] = "INSUFFICIENT_DATA"
+        # The stored Evidence keeps its values; a report must not show them.
+        comparison.update(
+            status="INSUFFICIENT_DATA",
+            incident_value=None,
+            incident_request_rate=None,
+            incident_samples=0,
+            onset_at=None,
+            last_breach_at=None,
+        )
         comparison["reason_codes"].append("BREACH_AFTER_INCIDENT_END")
         return True
 
