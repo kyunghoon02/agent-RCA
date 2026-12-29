@@ -198,8 +198,8 @@ profile은 여전히 edge가 하나 이상 필요하다.
    latency는 증가폭(ms)과 증가율을 모두 넘는 표본이 `minimum_incident_samples`개 이상
    연속해야 `DEGRADED`다. 표본이 빠진 자리는 연속 구간을 끊고, 시차도 실제 시각으로 맞춘다. 장애값은 그 표본만의 median이라 회복 후 표본이 섞이지 않는다.
    시계열 누락, 기준 표본 부족, 낮은 coverage나 traffic은 `INSUFFICIENT_DATA`다. 수집한 뒤에
-   Incident 종료가 확인됐고 악화가 종료 이후에 시작됐다면 이 Incident의 영향으로 보지 않는다
-   (`ONSET_AFTER_INCIDENT_END`).
+   Incident 종료가 확인됐고 악화 표본이 종료 이후까지 이어지면, 진입점과 child 모두 그 비교를
+   쓰지 않는다(`BREACH_AFTER_INCIDENT_END`). 저장된 요약값으로는 종료 뒤의 표본을 뺄 수 없다.
 3. **연관성.** 진입점과 child가 각각 `DEGRADED`이고, 위의 최대 시차 Pearson correlation과
    p-value 기준을 넘고, child의 시작이 진입점보다 허용 오차 이상 늦지 않아야 한다. child는
    실패율과 latency를 모두 평가하므로 하위 latency가 상위 오류로 나타난 경우도 다룬다.

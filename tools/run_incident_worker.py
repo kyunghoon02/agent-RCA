@@ -1158,6 +1158,7 @@ def build_worker(config: IncidentWorkerRuntimeConfig) -> IncidentWorker:
             KRCAPIEdgeEvidenceProjector(),
             SLIEntrypointEvidenceProjector(),
         ),
+        own_incident_relations=not config.kubernetes_enabled,
     )
     localization_service = ResolvedIncidentLocalizationService(
         resolver,

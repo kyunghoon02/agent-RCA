@@ -268,6 +268,7 @@ def assess_sli(
     )
     if not items:
         return None
+    items = [_within_incident(item, incident) for item in items]
     first = items[0]["facts"]["sli_assessment"]
     source_entity = incident["source_entity"]
     for item in items:
@@ -292,16 +293,6 @@ def assess_sli(
     policy = SLIAssessmentPolicy(**first["policy"])
     source = APIRef(first["source"]["service"], first["source"]["operation"])
     impact = copy.deepcopy(dict(first["source"]["comparison"]))
-    incident_end = incident["window"]["incident_end"]
-    if (
-        impact["status"] == "DEGRADED"
-        and incident_end is not None
-        and parse_time(impact["onset_at"], "SLI onset_at")
-        > parse_time(incident_end, "Incident.window.incident_end")
-    ):
-        # The end can arrive after collection. What started later is another event.
-        impact["status"] = "INSUFFICIENT_DATA"
-        impact["reason_codes"].append("ONSET_AFTER_INCIDENT_END")
     degraded = impact["status"] == "DEGRADED"
     # NOT_DEGRADED or insufficient sources never rank a hop, whatever children show.
     candidates = _associated_candidates(source, edges, policy) if degraded else ()
@@ -363,6 +354,47 @@ def assess_sli(
         "policy": asdict(policy),
         "causality_verified": False,
     }
+
+
+def _within_incident(
+    item: Mapping[str, Any], incident: Mapping[str, Any]
+) -> Mapping[str, Any]:
+    """Withdraw every comparison whose breaches run past the Incident end.
+
+    The end can arrive after collection. Only the summary of a series is stored,
+    so breaches of a later event cannot be separated from those of this Incident.
+    """
+
+    window = incident["window"]
+    end = window["recovery_end"] or window["incident_end"]
+    if end is None:
+        return item
+    limit = parse_time(end, "Incident window end")
+
+    def withdraw(comparison: Dict[str, Any]) -> bool:
+        if (
+            comparison["status"] != "DEGRADED"
+            or parse_time(comparison["last_breach_at"], "SLI last_breach_at") <= limit
+        ):
+            return False
+        comparison["status"] = "INSUFFICIENT_DATA"
+        comparison["reason_codes"].append("BREACH_AFTER_INCIDENT_END")
+        return True
+
+    item = copy.deepcopy(dict(item))
+    facts = item["facts"]["sli_assessment"]
+    source_withdrawn = withdraw(facts["source"]["comparison"])
+    for kind, comparison in facts["child"].items():
+        if withdraw(comparison) or source_withdrawn:
+            facts["associations"][kind].update(
+                status="NOT_EVALUATED",
+                correlation=None,
+                p_value=None,
+                lag_samples=None,
+                onset_offset_seconds=None,
+                reason_codes=["BREACH_AFTER_INCIDENT_END"],
+            )
+    return item
 
 
 def _api(value: Mapping[str, Any]) -> APIRef:

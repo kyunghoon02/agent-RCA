@@ -230,6 +230,9 @@ class InvestigationScope:
     relation_types: Tuple[str, ...] = field(default_factory=tuple)
     max_entities: int = 100
     max_depth: int = 4
+    # Without an inventory every relation comes from some Incident's Evidence, and
+    # one from an earlier Incident may name a call the adapter no longer declares.
+    own_incident_relations: bool = False
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "seed_entity_ids", tuple(self.seed_entity_ids))
@@ -243,8 +246,14 @@ class InvestigationScope:
         if start > end:
             raise ContractViolation("InvestigationScope start must not follow end")
 
+    @property
+    def relation_reference_suffix(self) -> str:
+        """The end of every relation reference_key to traverse; empty means any."""
+
+        return f"@{self.incident_id}" if self.own_incident_relations else ""
+
     def to_contract(self) -> Dict[str, Any]:
-        return {
+        contract = {
             "incident_id": self.incident_id,
             "seed_entity_ids": list(self.seed_entity_ids),
             "domains": list(self.domains),
@@ -257,6 +266,9 @@ class InvestigationScope:
             "max_entities": self.max_entities,
             "max_depth": self.max_depth,
         }
+        if self.own_incident_relations:
+            contract["own_incident_relations"] = True
+        return contract
 
 
 @dataclass(frozen=True)
@@ -1157,6 +1169,7 @@ class InMemoryStateGraphRepository:
                     not scope.relation_types
                     or relation["relation_type"] in scope.relation_types
                 )
+                and relation["reference_key"].endswith(scope.relation_reference_suffix)
             ]
             observed_relations.sort(
                 key=lambda item: (

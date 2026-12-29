@@ -49,6 +49,11 @@ SINGLE = ROOT / "config/examples/standalone-adapter.yaml"
 SINGLE_ALERTS = ROOT / "config/examples/standalone-alerts.yaml"
 
 
+# Latency around an Incident that starts at FIRED_AT and ends a minute later.
+RECOVERED = step(100.0, 500.0, until=FIRED_AT.timestamp())
+LATER = step(100.0, 900.0, onset=(FIRED_AT + timedelta(minutes=3)).timestamp())
+
+
 def compose():
     return yaml.safe_load((STANDALONE / "compose.yaml").read_text(encoding="utf-8"))
 
@@ -100,7 +105,15 @@ class StandaloneWorkerTests(unittest.TestCase):
     analyze = pipeline.SLIRCAPipelineTests.analyze
 
     def run_incident(
-        self, adapter_path, telemetry, payload, *, graph=None, now=NOW, collected=None
+        self,
+        adapter_path,
+        telemetry,
+        payload,
+        *,
+        graph=None,
+        now=NOW,
+        collected=None,
+        **settings,
     ):
         self.adapter = load_krca_runtime_config(adapter_path)
         self.incidents = InMemoryIncidentRepository()
@@ -133,6 +146,7 @@ class StandaloneWorkerTests(unittest.TestCase):
             "INCIDENT_WORKER_KRCA_CONFIG": str(adapter_path),
             "INCIDENT_WORKER_CLUSTER_ID": self.adapter.cluster_id,
             "INCIDENT_WORKER_TARGET_NAMESPACE": self.adapter.namespace,
+            **settings,
         }
         with ExitStack() as stack:
             stack.enter_context(patch.dict(os.environ, environment, clear=True))
@@ -228,19 +242,19 @@ class StandaloneWorkerTests(unittest.TestCase):
             second = self.run_incident(path, {}, payload, graph=self.graph)
         self.assertEqual(second["error_code"], "ENTITY_NOT_FOUND")
 
-    def run_with_a_regression_after_the_end(self, *, collected=None):
+    def run_with_latency(self, latency, *, collected=None):
         self.ending = single_payload()
         return self.run_incident(
             SINGLE,
-            single_telemetry(
-                step(100.0, 900.0, onset=(FIRED_AT + timedelta(minutes=3)).timestamp())
-            ),
+            single_telemetry(latency),
             single_payload(),
             now=NOW + timedelta(minutes=10),
             collected=collected,
         )
 
     def resolve(self, _=None):
+        """The alert ended one minute after it fired, but the notice comes late."""
+
         self.ending["alerts"][0].update(
             status="resolved", endsAt=format_time(FIRED_AT + timedelta(minutes=1))
         )
@@ -249,17 +263,88 @@ class StandaloneWorkerTests(unittest.TestCase):
         )
 
     def test_an_end_known_at_localization_rejects_later_telemetry(self):
-        localized = self.run_with_a_regression_after_the_end(collected=self.resolve)
+        localized = self.run_with_latency(LATER, collected=self.resolve)
         self.assertEqual(localized["status"], "FAILED", localized)
         self.assertEqual(self.incidents.get(self.incident_id)["status"], "FAILED")
 
-    def test_an_end_known_after_the_context_excludes_a_later_regression(self):
-        localized = self.run_with_a_regression_after_the_end()
-        self.assertEqual(localized["status"], "PROCESSED", localized)
+    def test_an_end_known_after_the_context_excludes_later_breaches(self):
+        def twice(timestamp):
+            return max(RECOVERED(timestamp), LATER(timestamp))
+
+        for name, latency in (("later", LATER), ("before and later", twice)):
+            with self.subTest(breaches=name):
+                localized = self.run_with_latency(latency)
+                self.assertEqual(localized["status"], "PROCESSED", localized)
+                self.resolve()
+                assessment = self.analyze(localized)[1]["sli_assessment"]
+                self.assertEqual(assessment["outcome"], "INSUFFICIENT_TELEMETRY")
+                self.assertIn(
+                    "BREACH_AFTER_INCIDENT_END", assessment["impact"]["reason_codes"]
+                )
+
+    def test_a_regression_that_recovered_before_the_end_is_kept(self):
+        localized = self.run_with_latency(RECOVERED)
         self.resolve()
         assessment = self.analyze(localized)[1]["sli_assessment"]
-        self.assertEqual(assessment["outcome"], "INSUFFICIENT_TELEMETRY")
-        self.assertIn("ONSET_AFTER_INCIDENT_END", assessment["impact"]["reason_codes"])
+        self.assertEqual(assessment["impact"]["status"], "DEGRADED")
+        self.assertAlmostEqual(assessment["impact"]["incident_value"], 500.0, delta=15)
+
+    def test_a_hop_that_breached_after_the_end_is_not_ranked(self):
+        end = FIRED_AT + timedelta(minutes=1)
+        telemetry = pipeline.healthy_telemetry()
+        for service in ("storefront", "orders"):
+            telemetry[(service, "failure_rate")] = step(0.001, 0.4, until=end.timestamp())
+        telemetry[("payments", "failure_rate")] = step(0.001, 0.4)
+        payload = alert_payload(ERROR_ALERT)
+        localized = self.run_incident(
+            BOOKSTORE, telemetry, payload, now=NOW + timedelta(minutes=5)
+        )
+        self.assertEqual(localized["status"], "PROCESSED", localized)
+        payload["alerts"][0].update(status="resolved", endsAt=format_time(end))
+        AlertmanagerIngestionService(self.incidents).ingest(
+            payload, received_at=NOW + timedelta(minutes=5)
+        )
+        assessment = self.analyze(localized)[1]["sli_assessment"]
+        self.assertEqual(assessment["leading_services"], ["orders"])
+        payments = next(h for h in assessment["hops"] if h["service"] == "payments")
+        self.assertEqual(payments["status"], "INSUFFICIENT_DATA")
+        self.assertIn("BREACH_AFTER_INCIDENT_END", payments["signal"]["reason_codes"])
+
+    def test_calls_of_an_earlier_incident_do_not_use_up_the_entity_budget(self):
+        raw = yaml.safe_load(
+            BOOKSTORE.read_text(encoding="utf-8").replace("payments", "archive")
+        )
+        telemetry = failing("payments", "orders", "storefront")
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "adapter.yaml"
+            path.write_text(yaml.safe_dump(raw), encoding="utf-8")
+            earlier = self.run_incident(path, telemetry, alert_payload(ERROR_ALERT))
+        self.assertEqual(earlier["status"], "PROCESSED", earlier)
+
+        payload = alert_payload(ERROR_ALERT)
+        payload["alerts"][0].update(
+            fingerprint="second", startsAt=format_time(FIRED_AT + timedelta(seconds=1))
+        )
+        localized = self.run_incident(
+            BOOKSTORE,
+            telemetry,
+            payload,
+            graph=self.graph,
+            INCIDENT_WORKER_LOCALIZATION_MAX_ENTITIES="4",
+        )
+        self.assertEqual(localized["status"], "PROCESSED", localized)
+        report = self.analyze(localized)[1]
+        self.assertEqual(report["sli_assessment"]["leading_services"], ["payments"])
+        context = self.incidents.get_context(report["context_id"])
+        self.assertTrue(context["scope"]["own_incident_relations"])
+        self.assertEqual(
+            {
+                entity["name"]
+                for path in context["state_paths"]
+                for entity in path["entities"]
+            },
+            {"storefront", "orders", "payments", "inventory"},
+        )
 
     def test_a_failed_sli_query_is_not_reported_as_an_ordinary_result(self):
         class FailingRate(FakePrometheus):

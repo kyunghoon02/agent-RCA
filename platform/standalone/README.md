@@ -88,8 +88,7 @@ Viewer는 <http://127.0.0.1:3100>에서 연다. 로그인이 없으므로 이 PC
   [설정 검사](../../config/examples/README.md#연결-순서)로 이유를 확인한다.
 - 어댑터나 `.env`를 바꾸면 `docker compose up --detach --force-recreate`를 실행한다. 데이터베이스
   비밀번호는 처음 실행할 때 정해지며, 나중에 `.env`만 바꾸면 접속하지 못한다.
-- 어댑터에서 뺀 서비스의 Alert는 이전 기록이 남아 있어도 `FAILED`로 끝난다. 서비스를 뺀 뒤 약 30분
-  동안은 다른 서비스의 Incident에 이전 호출 관계가 함께 보일 수 있다.
+- 어댑터에서 뺀 서비스의 Alert는 이전 기록이 남아 있어도 `FAILED`로 끝난다.
 - Alertmanager가 다른 PC에 있으면 `WEBHOOK_BIND_ADDRESS`를 이 PC의 내부망 주소로 바꾼다. 통신은
   암호화되지 않으므로 신뢰하는 내부망에서만 쓰고 인터넷에 공개하지 않는다.
 - 기본값은 규칙 기반 Report다. 모델을 쓰려면 `AGENT_RCA_MODEL_ENABLED=true`와

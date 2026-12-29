@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from typing import Any, List, Mapping, Optional, Protocol, Sequence, Tuple
 
@@ -52,9 +52,12 @@ class IncidentLocalizationService:
         incident_repository: IncidentRepository,
         stategraph_repository: StateGraphRepository,
         projectors: Sequence[EvidenceProjector],
+        *,
+        own_incident_relations: bool = False,
     ) -> None:
         if not projectors:
             raise ValueError("at least one EvidenceProjector is required")
+        self._own_incident_relations = own_incident_relations
         self._incident_repository = incident_repository
         self._stategraph_repository = stategraph_repository
         self._projectors = tuple(projectors)
@@ -106,6 +109,8 @@ class IncidentLocalizationService:
                 f"found {incident['status']}"
             )
         self._validate_scope(incident, scope, now)
+        if self._own_incident_relations:
+            scope = replace(scope, own_incident_relations=True)
 
         try:
             evidence = self._incident_repository.list_evidence(incident_id)
@@ -539,6 +544,7 @@ class AdaptiveScopeController:
             relation_types=scope.relation_types,
             max_entities=max_entities,
             max_depth=max_depth,
+            own_incident_relations=scope.own_incident_relations,
         )
 
     @staticmethod
