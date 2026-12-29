@@ -504,6 +504,10 @@ class KRCAGuidedIncidentLocalizationService:
             raise ContractViolation(
                 "KRCA feature Evidence does not cover the selected profile"
             )
+        if not expected_edges:
+            # A profile without call edges has nothing to drill into; the plan
+            # falls back to the Incident's own Service.
+            return (), request.window
         if len(windows) != 1:
             raise ContractViolation("KRCA feature Evidence windows are inconsistent")
         start, end = next(iter(windows))

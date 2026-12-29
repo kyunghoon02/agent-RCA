@@ -6,6 +6,7 @@ from typing import Any, Dict, Mapping, Tuple
 
 from ..contracts import validate_contract
 from ..errors import ContractViolation
+from ..sli import SLI_ENTRYPOINT_FEATURE_SET
 from ..stategraph import (
     EntityIdentity,
     GraphProjection,
@@ -135,3 +136,70 @@ class KRCAPIEdgeEvidenceProjector:
             "last_seen_at": evidence["window"]["end"],
             "evidence_ids": [evidence["evidence_id"]],
         }
+
+
+class SLIEntrypointEvidenceProjector:
+    """Attach an entrypoint comparison without call edges to its logical Service."""
+
+    projector_name = "sli-entrypoint-evidence-projector"
+    # The same event type as other metric summaries, so it never counts as a change.
+    event_type = "PROMETHEUS_METRIC_SUMMARY"
+
+    def supports(self, evidence: Mapping[str, Any]) -> bool:
+        facts = evidence.get("facts")
+        provenance = evidence.get("provenance")
+        return (
+            evidence.get("source") == "prometheus"
+            and evidence.get("kind") == "metric-summary"
+            and isinstance(facts, Mapping)
+            and facts.get("feature_set") == SLI_ENTRYPOINT_FEATURE_SET
+            and isinstance(provenance, Mapping)
+            and provenance.get("provider")
+            == "prometheus-krca-api-feature-provider"
+        )
+
+    def project(self, evidence: Mapping[str, Any]) -> GraphProjection:
+        validate_contract("evidence-item.schema.json", evidence)
+        if not self.supports(evidence):
+            raise ContractViolation(
+                "SLIEntrypointEvidenceProjector requires entrypoint SLI Evidence"
+            )
+        subject = evidence["subject"]
+        facts = evidence["facts"]
+        if not subject.get("cluster_id") or not subject.get("namespace"):
+            raise ContractViolation(
+                "Entrypoint SLI Evidence requires trusted cluster_id and namespace"
+            )
+        if (
+            subject.get("kind") != "Service"
+            or facts["sli_assessment"]["source"]["service"] != subject["name"]
+        ):
+            raise ContractViolation(
+                "Entrypoint SLI source must match the Evidence Service subject"
+            )
+        entity = KRCAPIEdgeEvidenceProjector._service_entity(
+            subject["cluster_id"], subject["namespace"], subject["name"], evidence
+        )
+        event = {
+            "record_type": "event_aggregate",
+            "event_id": stable_graph_id(
+                "evt",
+                {
+                    "projector": self.projector_name,
+                    "evidence_id": evidence["evidence_id"],
+                },
+            ),
+            "entity_id": entity["entity_id"],
+            "event_type": self.event_type,
+            "first_seen_at": evidence["window"]["start"],
+            "last_seen_at": evidence["window"]["end"],
+            "count": 1,
+            "attributes": {
+                "metric": facts["metric"],
+                "result_status": facts["result_status"],
+            },
+            "evidence_ids": [evidence["evidence_id"]],
+        }
+        validate_graph_record(entity)
+        validate_graph_record(event)
+        return GraphProjection((entity, event))

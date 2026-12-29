@@ -1,0 +1,19 @@
+# Prometheus rule file for standalone-adapter.yaml. Load it with `rule_files`.
+groups:
+  - name: app-server-agent-rca
+    interval: 15s
+    rules:
+      - alert: AppServerRequestSlow
+        expr: |
+          histogram_quantile(0.95, sum by (le) (rate(app_operation_duration_seconds_bucket{namespace="app",service="app-server",operation="handle-request"}[2m]))) > 0.5
+        for: 2m
+        labels:
+          namespace: app
+          service: app-server
+          operation: handle-request
+          severity: warning
+          rca_enabled: "true"
+          agent_rca_enabled: "true"
+          krca_profile: handle-request
+        annotations:
+          summary: Handling a request takes longer than 500 ms at p95

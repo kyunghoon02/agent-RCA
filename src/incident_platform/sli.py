@@ -29,6 +29,8 @@ from .repository import context_evidence_ids
 
 
 SLI_ASSESSMENT_VERSION = "sli-edge-v1"
+# Evidence of a profile without call edges: the entrypoint comparison alone.
+SLI_ENTRYPOINT_FEATURE_SET = "sli-entrypoint-v1"
 SLI_KINDS: Tuple[str, ...] = ("failure_rate", "latency")
 SLI_UNITS: Mapping[str, str] = {"failure_rate": "ratio", "latency": "milliseconds"}
 # Hops that regressed together with the entrypoint, in the order they are reported.
@@ -285,12 +287,14 @@ def assess_sli(
         ):
             raise ContractViolation("SLI Evidence disagrees about the affected entrypoint")
 
+    # Entrypoint-only Evidence has no child API and therefore no hop to rank.
+    edges = [item for item in items if "child" in item["facts"]]
     policy = SLIAssessmentPolicy(**first["policy"])
     source = APIRef(first["source"]["service"], first["source"]["operation"])
     impact = copy.deepcopy(dict(first["source"]["comparison"]))
     degraded = impact["status"] == "DEGRADED"
     # NOT_DEGRADED or insufficient sources never rank a hop, whatever children show.
-    candidates = _associated_candidates(source, items, policy) if degraded else ()
+    candidates = _associated_candidates(source, edges, policy) if degraded else ()
     # Only hops that precede another candidate on its selected path forward the
     # regression. Other edges between candidates, such as cycles, give no order.
     propagating = {api for candidate in candidates for api in candidate.path[1:-1]}
@@ -305,18 +309,18 @@ def assess_sli(
         hops.append(
             _hop(
                 candidate.api,
-                items,
+                edges,
                 status="PROPAGATING" if candidate.api in propagating else "ASSOCIATED",
                 path=candidate.path,
                 evidence_ids=candidate.evidence_ids,
             )
         )
-    for item in items:
+    for item in edges:
         api = _api(item["facts"]["child"])
         if api in seen:
             continue
         seen.add(api)
-        hops.append(_hop(api, items, status=None))
+        hops.append(_hop(api, edges, status=None))
 
     leaders = [item for item in ordered if item.api not in propagating]
     tied = {
