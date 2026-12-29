@@ -5,10 +5,13 @@ from __future__ import annotations
 import json
 import re
 import tempfile
+import threading
+import time
 import unittest
 from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
+from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
 import yaml
@@ -23,6 +26,7 @@ from incident_platform.evidence import format_time
 from incident_platform.krca_runtime import load_krca_runtime_config
 from incident_platform.providers.loki import LokiHTTPAPI
 from incident_platform.providers.prometheus import PrometheusRangeResult
+from incident_platform.providers.service_changes import LogCountProvider
 from incident_platform.reporting import render_markdown
 from incident_platform.service_changes import (
     CHANGE_FEATURE_SETS,
@@ -190,6 +194,18 @@ class LogComparisonTests(unittest.TestCase):
         self.assertEqual(window.count_times(), (30, 45, 60, 75, 90, 105))
         self.assertEqual(ComparisonWindow(4.0, 8.0, 12.0, STEP, 1).count_times(), ())
 
+    def test_a_rate_equal_to_the_threshold_is_a_change(self):
+        baseline = dict.fromkeys((15.0, 30.0, 45.0, 60.0), 1.0)
+        change = self.compare(
+            {**baseline, **dict.fromkeys(range(1215, 1305, STEP), 1.0)}
+        )
+        self.assertEqual((change["matches"], change["threshold"]), (6, 0.6))
+        self.assertEqual(change["status"], "CHANGED")
+        self.assertEqual(change["onset_at"], "1970-01-01T00:20:00Z")
+        exact = SignalPolicy("ratio", "ratio", "increase", minimum_change=0.2)
+        samples = series(lambda time: 0.3 if time >= 1500 else 0.1)
+        self.assertEqual(compare_signal(exact, samples, WINDOW)["status"], "CHANGED")
+
     def test_logs_that_stop_during_the_incident_are_not_normal(self):
         change = self.compare({}, lines=series(lambda _: 10, start=STEP, end=1200))
         self.assertEqual(change["status"], "INSUFFICIENT_DATA")
@@ -201,11 +217,15 @@ class LogComparisonTests(unittest.TestCase):
         for match in (
             r"(?<=a)b", r"a(?=b)", r"a(?!b)", r"(\w+)\1", r"(?P<a>b)(?P=a)", "a++",
             "a{2}+", "(?>a)b", r"\p{L}+", r"end\Z", "[[:alpha:]]+", "a{,3}", "(?#note)a",
-            r"(?x)a b", r"\N{BULLET}", r"\u0041", "a{0,501}",
+            r"(?x)a b", r"\N{BULLET}", r"\u0041", "a{0,501}", "a{02}", "a{1,02}",
         ):
             with self.subTest(match=match):
                 with self.assertRaisesRegex(ValueError, "RE2 and Python share"):
                     LogPattern("pattern", match)
+        started = time.monotonic()
+        with self.assertRaises(ValueError):
+            LogPattern("pattern", "[^a]" * 120 + "(?=")
+        self.assertLess(time.monotonic() - started, 1)
 
     def test_policies_reject_values_that_cannot_work(self):
         for match in ("(", ".*", "a|"):
@@ -424,7 +444,7 @@ LOGS = {
 class ServiceChangePipelineTests(standalone.StandaloneWorkerCase):
     """The real worker entrypoint, from an alert to a rendered report."""
 
-    def run_adapter(self, signals, loki=None, *, logs=None, latency=None):
+    def run_adapter(self, signals, loki=None, *, logs=None, latency=None, **settings):
         raw = yaml.safe_load(standalone.SINGLE.read_text(encoding="utf-8"))
         if logs is not None:
             raw["logs"] = logs
@@ -437,7 +457,8 @@ class ServiceChangePipelineTests(standalone.StandaloneWorkerCase):
                 standalone.single_telemetry(latency or step(100.0, 900.0)),
                 signals,
             )
-            settings = {"LOKI_BASE_URL": "http://loki:3100"} if loki else {}
+            if loki:
+                settings["LOKI_BASE_URL"] = "http://loki:3100"
             return self.run_incident(
                 path,
                 None,
@@ -581,22 +602,64 @@ class ServiceChangePipelineTests(standalone.StandaloneWorkerCase):
         self.assertNotIn("user@example", stored)
 
     def test_a_change_without_baseline_logs_says_so(self):
-        loki = Loki({"TimeoutError": step(0, 4)})
-        loki.lines = step(0, 20)
-        assessment = self.report({}, loki, logs=LOGS)["sli_assessment"]
+        loki = Loki({"TimeoutError": step(0, 4, onset=ONSET - 30)})
+        loki.lines = step(0, 20, onset=ONSET - 30)
+        report = self.report({}, loki, logs=LOGS)
+        assessment = report["sli_assessment"]
         self.assertEqual([item["change_id"] for item in assessment["changes"]], ["timeouts"])
         self.assertIn(
             "Usable data for app-server timeouts: NO_BASELINE_LOG_LINES",
             assessment["missing_evidence"],
         )
+        self.assertIn("before the regression (no log lines", render_markdown(report))
+        self.assertIn("(그 전에는 log가 전혀 없음)", render_markdown(report, language="ko"))
 
-    def test_a_failed_collector_is_missing_evidence(self):
-        report = self.report({}, Loki({}, error=RuntimeError("bug")), logs=LOGS)
-        self.assertEqual(self.collected["collector_statuses"]["logs"], "FAILED")
-        self.assertIn(
-            "A comparison of the declared log patterns: collector logs FAILED",
-            report["sli_assessment"]["missing_evidence"],
+    def test_an_unforeseen_error_costs_one_query_and_is_not_quoted(self):
+        class Malformed(Loki):
+            def count_range(self, expression, **window):
+                if "TimeoutError" in expression:
+                    return ({"metric": {"service": "app-server"}, "values": [{}]},)
+                if "HandledError" in expression:
+                    raise RuntimeError("user@example.com")
+                return super().count_range(expression, **window)
+
+        report = self.report(
+            {}, Malformed({"(?i)connection refused": step(0, 4)}), logs=LOGS
         )
+        self.assertEqual(
+            [item["change_id"] for item in report["sli_assessment"]["changes"]],
+            ["connection-refused"],
+        )
+        limitations = " ".join(report["limitations"])
+        self.assertIn("timeouts: series sample is malformed", limitations)
+        self.assertIn("handled: unexpected RuntimeError", limitations)
+        self.assertNotIn("user@example", json.dumps(report))
+
+    def test_a_query_that_hangs_leaves_time_for_the_rest(self):
+        released = threading.Event()
+        self.addCleanup(released.set)
+
+        class Hanging(Loki):
+            def count_range(self, expression, **window):
+                if "HandledError" in expression:
+                    released.wait(30)
+                return super().count_range(expression, **window)
+
+        loki = Hanging({"(?i)connection refused": step(0, 4)})
+        report = self.report(
+            {}, loki, logs=LOGS, INCIDENT_WORKER_PROVIDER_TIMEOUT_SECONDS="1"
+        )
+        self.assertEqual(self.collected["collector_statuses"]["logs"], "PARTIAL")
+        assessment = report["sli_assessment"]
+        self.assertEqual(
+            [item["change_id"] for item in assessment["changes"]], ["connection-refused"]
+        )
+        self.assertIn(
+            "Usable data for app-server handled: QUERY_FAILED", assessment["missing_evidence"]
+        )
+
+    def test_only_an_adapter_with_logs_reads_the_loki_address(self):
+        self.run_adapter({}, LOKI_BASE_URL="loki:3100")
 
     def test_only_counts_are_asked_of_loki(self):
         loki = Loki({})
@@ -610,7 +673,9 @@ class ServiceChangePipelineTests(standalone.StandaloneWorkerCase):
         with self.assertRaisesRegex(ValueError, "LOKI_BASE_URL is required"):
             self.run_adapter({}, None, logs=LOGS)
 
-    def test_the_suspected_downstream_service_is_compared_as_well(self):
+    def bookstore_assessment(self, *, failing_logs_of=None):
+        """The report of a regression that starts in payments, two hops downstream."""
+
         raw = yaml.safe_load(BOOKSTORE.read_text(encoding="utf-8"))
         raw["prometheus"]["signals"] = [
             {
@@ -621,7 +686,15 @@ class ServiceChangePipelineTests(standalone.StandaloneWorkerCase):
                 "minimum_change": 10,
             }
         ]
-        with tempfile.TemporaryDirectory() as directory:
+        raw["logs"] = LOGS
+        collect = LogCountProvider.collect
+
+        def fail_for_some(provider, request):
+            if failing_logs_of in request.scope.resource_names:
+                raise RetryableProviderError("collector failed")
+            return collect(provider, request)
+
+        with patch.object(LogCountProvider, "collect", fail_for_some), tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "adapter.yaml"
             path.write_text(yaml.safe_dump(raw), encoding="utf-8")
             localized = self.run_incident(
@@ -638,14 +711,28 @@ class ServiceChangePipelineTests(standalone.StandaloneWorkerCase):
                         }
                     },
                 ),
+                loki=Loki({}, services=SERVICES),
+                LOKI_BASE_URL="http://loki:3100",
             )
         self.assertEqual(localized["status"], "PROCESSED", localized)
-        assessment = self.analyze(localized)[1]["sli_assessment"]
+        return self.analyze(localized)[1]["sli_assessment"]
+
+    def test_the_suspected_downstream_service_is_compared_as_well(self):
+        assessment = self.bookstore_assessment()
+        self.assertNotIn("left no Evidence", " ".join(assessment["missing_evidence"]))
         self.assertEqual(assessment["leading_services"], ["payments"])
         self.assertEqual(
             [(item["service"], item["change_id"]) for item in assessment["changes"]],
             [("payments", "open_connections")],
         )
+
+    def test_a_failed_collector_is_missing_for_the_services_it_was_asked_about(self):
+        for failed, compared in (("storefront", "payments"), ("payments", "storefront")):
+            with self.subTest(failed=failed):
+                missing = self.bookstore_assessment(failing_logs_of=failed)["missing_evidence"]
+                text = "A comparison of the declared log patterns for {}: collector logs left no Evidence"
+                self.assertIn(text.format(failed), missing)
+                self.assertNotIn(text.format(compared), missing)
 
 
 class AdapterConfigurationTests(unittest.TestCase):

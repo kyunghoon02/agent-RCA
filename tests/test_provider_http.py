@@ -4,6 +4,7 @@ import io
 import json
 import unittest
 from email.message import Message
+from http.client import BadStatusLine, IncompleteRead, RemoteDisconnected
 from urllib.error import HTTPError, URLError
 
 from incident_platform.errors import PermanentProviderError, RetryableProviderError
@@ -99,6 +100,20 @@ class BoundedJSONTransportTests(unittest.TestCase):
                         "https://provider.example/api", timeout_seconds=1
                     )
                 self.assertNotIn("sensitive", str(raised.exception))
+
+    def test_broken_responses_are_retryable_and_never_quoted(self) -> None:
+        for error in (
+            BadStatusLine("user@example.com"),
+            RemoteDisconnected("user@example.com"),
+            IncompleteRead(b"user@example.com"),
+            ConnectionResetError("user@example.com"),
+        ):
+            with self.subTest(error=type(error).__name__):
+                with self.assertRaises(RetryableProviderError) as raised:
+                    BoundedJSONTransport(opener=FakeOpener(error)).get_json(
+                        "https://provider.example/api", timeout_seconds=1
+                    )
+                self.assertEqual(str(raised.exception), "provider HTTP request failed")
 
     def test_network_error_is_retryable(self) -> None:
         with self.assertRaisesRegex(RetryableProviderError, "request failed"):

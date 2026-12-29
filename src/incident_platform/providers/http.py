@@ -5,8 +5,9 @@ from __future__ import annotations
 import json
 import ssl
 from dataclasses import dataclass, field
+from http.client import HTTPException
 from typing import Any, Dict, Mapping, Optional
-from urllib.error import HTTPError, URLError
+from urllib.error import HTTPError
 from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_opener
 
 from ..errors import PermanentProviderError, RetryableProviderError
@@ -107,12 +108,14 @@ class BoundedJSONTransport:
             raise PermanentProviderError(
                 f"provider HTTP request failed with status {error.code}"
             ) from error
-        except (TimeoutError, URLError) as error:
+        except (OSError, HTTPException) as error:
+            # Covers timeouts, broken connections and malformed responses. The original
+            # text may quote the response, so it is not passed on.
             raise RetryableProviderError("provider HTTP request failed") from error
 
         try:
             decoded = json.loads(body)
-        except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        except (ValueError, RecursionError) as error:
             raise PermanentProviderError(
                 "provider returned malformed JSON"
             ) from error

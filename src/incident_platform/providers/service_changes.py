@@ -5,7 +5,9 @@ from __future__ import annotations
 import json
 import math
 import re
+import threading
 import time
+from concurrent.futures import Future
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import (
@@ -120,10 +122,11 @@ def _comparison_window(
 
 
 class _QueryBudget:
-    """Retry each query on its own, inside a fair share of the collector's time.
+    """Run each query on its own, inside a fair share of the collector's time.
 
-    A query that keeps failing becomes a permanent error of that query alone, so
-    it can neither discard finished comparisons nor use up the time of the rest.
+    Whatever goes wrong becomes a permanent error of that query alone, so it can
+    neither discard finished comparisons nor use up the time of the rest. The shares
+    add up to less than the budget, which leaves time to return what was compared.
     """
 
     def __init__(self, timeout_seconds: float, queries: int) -> None:
@@ -137,11 +140,36 @@ class _QueryBudget:
             if remaining <= 0:
                 raise PermanentProviderError("no collection time was left")
             try:
-                return query(remaining / (left * _QUERY_ATTEMPTS))
+                return _within(remaining / (left * _QUERY_ATTEMPTS), query)
             except RetryableProviderError as error:
                 if attempt == _QUERY_ATTEMPTS:
                     raise PermanentProviderError(str(error)) from error
+            except PermanentProviderError:
+                raise
+            except Exception as error:
+                # The text of an unforeseen error may quote the response.
+                raise PermanentProviderError(
+                    f"unexpected {type(error).__name__}"
+                ) from error
         raise AssertionError("unreachable")
+
+
+def _within(seconds: float, query: Callable[[float], _Result]) -> _Result:
+    """Stop waiting after ``seconds``; a socket timeout only limits each read."""
+
+    future: Future[_Result] = Future()
+
+    def run() -> None:
+        try:
+            future.set_result(query(seconds))
+        except BaseException as error:  # noqa: BLE001 - handed to the waiting caller
+            future.set_exception(error)
+
+    threading.Thread(target=run, name="service-change-query", daemon=True).start()
+    try:
+        return future.result(timeout=seconds)
+    except TimeoutError as error:
+        raise RetryableProviderError("the query exceeded its share of time") from error
 
 
 def _samples(
@@ -153,7 +181,7 @@ def _samples(
     for raw in values:
         try:
             timestamp, value = float(raw[0]), float(raw[1])
-        except (TypeError, ValueError, IndexError) as error:
+        except (TypeError, ValueError, LookupError) as error:
             raise PermanentProviderError("series sample is malformed") from error
         if math.isnan(value):
             continue
@@ -279,17 +307,20 @@ class PrometheusSignalProvider(_ServiceChangeProvider):
             window = _comparison_window(request, self._sli, query.step_seconds)
             expression = query.scoped_expression(request.scope.namespace, services)
             expressions.append(expression)
-            try:
-                result = budget.run(
-                    lambda timeout: self._client.query_range(
-                        expression,
-                        start=request.window.start,
-                        end=request.window.end,
-                        step_seconds=query.step_seconds,
-                        timeout_seconds=timeout,
-                    )
+
+            def fetch(timeout: float) -> Tuple[Dict[str, Dict[float, float]], bool]:
+                result = self._client.query_range(
+                    expression,
+                    start=request.window.start,
+                    end=request.window.end,
+                    step_seconds=query.step_seconds,
+                    timeout_seconds=timeout,
                 )
                 series = self._by_service(query, result.series, request, window)
+                return series, bool(result.warnings)
+
+            try:
+                series, warned = budget.run(fetch)
             except PermanentProviderError as error:
                 # One wrong query must not hide what the others show.
                 partial.append(f"{policy.signal_id}: {error}")
@@ -298,7 +329,7 @@ class PrometheusSignalProvider(_ServiceChangeProvider):
                         unavailable(policy.signal_id, policy.unit, "QUERY_FAILED")
                     )
                 continue
-            if result.warnings:
+            if warned:
                 partial.append(f"{policy.signal_id}: Prometheus returned warnings")
             for service in services:
                 changes[service].append(
@@ -375,26 +406,30 @@ class LogCountProvider(_ServiceChangeProvider):
                     f"{selector}{shown}[{self._step_seconds}s]))"
                 )
 
-            recorded.append(expression(name))
-            series = budget.run(
-                lambda timeout: self._client.count_range(
+            def fetch(timeout: float) -> Dict[str, Dict[float, float]]:
+                found: Dict[str, Dict[float, float]] = {}
+                for item in self._client.count_range(
                     expression(line_filter),
                     start=_time_text(times[0]),
                     end=_time_text(times[-1]),
                     step_seconds=self._step_seconds,
                     timeout_seconds=timeout,
-                )
-            )
-            found: Dict[str, Dict[float, float]] = {}
-            for item in series:
-                service = item["metric"].get(self._spec.service_label)
-                if service not in services or service in found:
-                    raise PermanentProviderError("a series is outside the requested scope")
-                samples = _samples(item["values"], window, self._max_samples)
-                if not samples.keys() <= set(times):
-                    raise PermanentProviderError("a count is not on the requested steps")
-                found[service] = samples
-            return found
+                ):
+                    service = item["metric"].get(self._spec.service_label)
+                    if service not in services or service in found:
+                        raise PermanentProviderError(
+                            "a series is outside the requested scope"
+                        )
+                    samples = _samples(item["values"], window, self._max_samples)
+                    if not samples.keys() <= set(times):
+                        raise PermanentProviderError(
+                            "a count is not on the requested steps"
+                        )
+                    found[service] = samples
+                return found
+
+            recorded.append(expression(name))
+            return budget.run(fetch)
 
         changes: Dict[str, List[Dict[str, Any]]] = {name: [] for name in services}
         partial = []

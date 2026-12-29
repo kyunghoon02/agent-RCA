@@ -254,8 +254,12 @@ def assess_sli(
     incident: Mapping[str, Any],
     context: Mapping[str, Any],
     evidence: Sequence[Mapping[str, Any]],
+    downstream: Optional[Mapping[str, Any]] = None,
 ) -> Optional[Dict[str, Any]]:
-    """Rank associated hops, or return None when no adapter SLI was collected."""
+    """Rank associated hops, or return None when no adapter SLI was collected.
+
+    ``downstream`` is the stored record of the collection from suspected services.
+    """
 
     allowed = context_evidence_ids(context)
     items = sorted(
@@ -343,7 +347,10 @@ def assess_sli(
     changes = reported_changes(
         incident, compared, regression_onset=impact["onset_at"]
     )
-    missing = [*_missing_evidence(outcome, impact, hops), *missing_changes(incident, compared)]
+    missing = [
+        *_missing_evidence(outcome, impact, hops),
+        *missing_changes(incident, compared, downstream),
+    ]
     return {
         "outcome": outcome,
         "alert_name": first["alert_name"],

@@ -198,7 +198,12 @@ class SLIAwareRCAService(AgentRCAService):
         context: Mapping[str, Any],
         evidence: Sequence[Mapping[str, Any]],
     ) -> Tuple[Dict[str, str], Optional[Dict[str, Any]]]:
-        assessment = assess_sli(incident, context, evidence)
+        assessment = assess_sli(
+            incident,
+            context,
+            evidence,
+            self._repository.get_localization_collection(incident["incident_id"]),
+        )
         self._state.assessment = assessment
         if assessment is None:
             return super()._localize(incident, context, evidence)
