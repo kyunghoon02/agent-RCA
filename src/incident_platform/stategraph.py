@@ -194,6 +194,20 @@ def validate_graph_record(record: Mapping[str, Any]) -> None:
             raise ContractViolation("Entity identity domain does not match Entity domain")
         if identity.entity_id != record["entity_id"]:
             raise ContractViolation("Entity entity_id does not match EntityIdentity")
+        scope = record["scope"]
+        described = {
+            "cluster_id": scope.get("cluster_id"),
+            "api_version": scope.get("api_version"),
+            "namespace": scope.get("namespace"),
+            "kind": record["entity_type"],
+            "name": record["name"],
+            "service_name": record["name"],
+        }
+        if any(
+            described.get(key, value) != value for key, value in identity.keys.items()
+        ):
+            # Lookups use the described coordinates and links use the identity's.
+            raise ContractViolation("Entity coordinates do not match EntityIdentity")
     _, redactions = redact(record)
     if redactions:
         raise ContractViolation(
@@ -553,6 +567,18 @@ def _build_reconciliation_plan(
     )
 
 
+def _resolution_identity(placeholder_id: str, resource_id: str) -> Dict[str, str]:
+    """Identify the relation from a placeholder to the resource it turned out to be."""
+
+    return {
+        "source_entity_id": placeholder_id,
+        "relation_type": "RESOLVES_TO",
+        "destination_entity_id": resource_id,
+        "reference_key": placeholder_id,
+        "projector": "stategraph-identity-reconciler",
+    }
+
+
 @runtime_checkable
 class StateGraphRepository(Protocol):
     """Storage port required by projection and bounded Graph localization.
@@ -617,6 +643,38 @@ class InMemoryStateGraphRepository:
         self._relations_by_key: Dict[str, List[Dict[str, Any]]] = {}
         self._events: Dict[str, Dict[str, Any]] = {}
         self._lock = RLock()
+
+    @classmethod
+    def from_stored(
+        cls,
+        *,
+        entities: Iterable[Mapping[str, Any]],
+        snapshots: Iterable[Mapping[str, Any]],
+        relations: Iterable[Mapping[str, Any]],
+        events: Iterable[Mapping[str, Any]],
+    ) -> "InMemoryStateGraphRepository":
+        """Restore records another adapter stored, without applying ingest rules.
+
+        Intervals must come in the order they were recorded. Older ones may be left
+        out: ingest looks only at the latest interval of an Entity or relation, and
+        reads only at those inside their window.
+        """
+
+        graph = cls()
+        for entity in entities:
+            graph._entities[entity["entity_id"]] = copy.deepcopy(dict(entity))
+            graph._snapshots_by_entity[entity["entity_id"]] = []
+        for snapshot in snapshots:
+            graph._snapshots_by_entity[snapshot["entity_id"]].append(
+                copy.deepcopy(dict(snapshot))
+            )
+        for relation in relations:
+            graph._relations_by_key.setdefault(relation["relation_key"], []).append(
+                copy.deepcopy(dict(relation))
+            )
+        for event in events:
+            graph._events[event["event_id"]] = copy.deepcopy(dict(event))
+        return graph
 
     def ingest(self, records: Sequence[Mapping[str, Any]]) -> None:
         """Ingest one projection while resolving entity references first."""
@@ -830,13 +888,9 @@ class InMemoryStateGraphRepository:
                     _parse_time(resource["first_seen_at"], "Entity.first_seen_at"),
                 )
             )
-            relation_identity = {
-                "source_entity_id": placeholder["entity_id"],
-                "relation_type": "RESOLVES_TO",
-                "destination_entity_id": resource["entity_id"],
-                "reference_key": placeholder["entity_id"],
-                "projector": "stategraph-identity-reconciler",
-            }
+            relation_identity = _resolution_identity(
+                placeholder["entity_id"], resource["entity_id"]
+            )
             relation_key = stable_graph_id("relkey", relation_identity)
             self.append_or_extend_relation(
                 {
@@ -1118,6 +1172,10 @@ class InMemoryStateGraphRepository:
     def get_entity(self, entity_id: str) -> Dict[str, Any]:
         with self._lock:
             return copy.deepcopy(self._require_entity(entity_id))
+
+    def list_entities(self) -> List[Dict[str, Any]]:
+        with self._lock:
+            return copy.deepcopy([self._entities[key] for key in sorted(self._entities)])
 
     def list_snapshots(self, entity_id: str) -> List[Dict[str, Any]]:
         with self._lock:

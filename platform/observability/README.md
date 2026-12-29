@@ -189,7 +189,7 @@ in-flight bounded commands, and the target watchdog remains independent of SSH.
 This drill **submits an evaluation alert to Alertmanager**, with
 `agent_rca_enabled=false`; it is not native Prometheus detection, an LLM run, or
 network root-cause accuracy evaluation. It verifies actual stored Hubble Evidence,
-the Neo4j Service event, the Frozen Context, and the deployed Agent's normal
+the StateGraph Service event, the Frozen Context, and the deployed Agent's normal
 candidate selector/read-only inspection tool without invoking the model. It does
 not create an RCA Report or force the verification Incident past `ANALYZING`.
 Hubble retention remains `UNKNOWN`, and warnings/partial collection stay visible.
@@ -204,7 +204,7 @@ does not change the frozen three-fault/no-fault accuracy matrices or taxonomy.
 For an existing run, replace the two fault-authorization flags with
 `--audit-only RUN_ID`. This performs no alert submission or policy write; it
 checks cleanup, unchanged Pod identities/restarts and Deployment specs, the
-`ANALYZING` state, the original Context hash, Neo4j facts and Agent tool access.
+`ANALYZING` state, the original Context hash, StateGraph facts and Agent tool access.
 It writes a separate `read-only-followup.json`, preserving the original result.
 
 The first 2026-09-08 reference check observed three successful product requests before
@@ -225,7 +225,7 @@ The bounded stored sample contained **205 flows and 18 `POLICY_DENY` observation
 these are flow observations, not a count of failed application requests.
 
 The run and a separate read-only follow-up both passed: policy/lock absent,
-unchanged Pod identities/restarts and Deployment specs, matching Neo4j facts,
+unchanged Pod identities/restarts and Deployment specs, matching StateGraph facts,
 unchanged Frozen Context hash, and successful deployed Agent tool inspection.
 `PARTIAL`, completeness 0.5, `CLI_RELAY_VERSION_MISMATCH` and retention `UNKNOWN`
 remained visible. The evaluation alert was resolved, the verification Incident

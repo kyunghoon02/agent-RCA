@@ -122,7 +122,6 @@ class StandaloneWorkerTests(unittest.TestCase):
         localization = InMemoryIncidentLocalizationWorkRepository(self.incidents)
         self.localization_work = localization
         prometheus = self.prometheus = FakePrometheus(self.adapter, telemetry)
-        driver = type("Driver", (), {"verify_connectivity": lambda self: None})()
 
         def forbidden(*_, **__):
             raise AssertionError("standalone runtime built a cluster client")
@@ -133,9 +132,7 @@ class StandaloneWorkerTests(unittest.TestCase):
             "PostgreSQLIncidentRepository": lambda factory: self.incidents,
             "PostgreSQLIncidentWorkRepository": lambda factory: collection,
             "PostgreSQLIncidentLocalizationWorkRepository": lambda factory: localization,
-            "create_neo4j_driver": lambda *args: driver,
-            "apply_neo4j_schema": lambda *args, **kwargs: None,
-            "Neo4jStateGraphRepository": lambda *args, **kwargs: self.graph,
+            "PostgreSQLStateGraphRepository": lambda factory: self.graph,
             "PrometheusHTTPAPI": lambda url: prometheus,
             "KubernetesHTTPAPI": forbidden,
             "LokiHTTPAPI": forbidden,
@@ -493,14 +490,11 @@ class ComposeTests(unittest.TestCase):
         self.assertEqual(settings["ADAPTER_CLUSTER_ID"], adapter.cluster_id)
         self.assertEqual(settings["ADAPTER_NAMESPACE"], adapter.namespace)
 
-    def test_database_images_match_the_cluster_pins(self):
+    def test_database_image_matches_the_cluster_pin(self):
         versions = yaml.safe_load((ROOT / "platform/versions.yaml").read_text())
-        services = compose()["services"]
-        for service, digest in (
-            ("postgresql", versions["incident_platform"]["postgresql"]["image_digest"]),
-            ("neo4j", versions["stategraph"]["neo4j"]["image_digest"]),
-        ):
-            self.assertTrue(services[service]["image"].endswith(f"@{digest}"), service)
+        digest = versions["incident_platform"]["postgresql"]["image_digest"]
+        image = compose()["services"]["postgresql"]["image"]
+        self.assertTrue(image.endswith(f"@{digest}"), image)
 
     def test_only_the_webhook_can_be_published_beyond_this_machine(self):
         self.assertEqual(example_settings()["WEBHOOK_BIND_ADDRESS"], "127.0.0.1")

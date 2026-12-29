@@ -96,6 +96,40 @@ resource is active. The Chaos-specific Make targets always use
 `ANSIBLE_INVENTORY`. StateGraph and Incident Platform run in the RCA control
 domain, not on this fault target.
 
+## Upgrading a cluster that still runs Neo4j
+
+The StateGraph now lives in the Incident Platform's PostgreSQL. Its records are
+not copied: reports, Evidence and frozen Contexts were already in PostgreSQL, and
+the reconciler rebuilds the inventory within five minutes.
+
+1. Build an image from this version with `make build-incident-platform-image` and
+   pin its tag and digest for `reconciler` and `worker` in
+   [versions.yaml](../../platform/versions.yaml) and `tools/validate_phase0.py`.
+   The deployment refuses the images that still need Neo4j.
+2. Deploy while no Incident is being processed, with the command that built the
+   environment: `make deploy-incident-platform` for a single cluster, or
+   `make deploy-three-domain` for separate failure domains. The first one points the
+   workers at their own cluster, so it must not be used on a three-domain setup. An
+   Incident localized before the first reconciliation ends in `ENTITY_NOT_FOUND`; the
+   verification reconciles once and requires a filled graph before it sends its
+   probe. `make deploy-incident-worker` refuses to run until this step is done.
+3. After that verification passes, check that the current context is the RCA control
+   cluster and that `graph-rca` holds nothing except Neo4j. Then remove what the
+   deployment no longer manages. This deletes the old graph and cannot be undone.
+
+   ```bash
+   kubectl config current-context
+   kubectl get all,pvc,configmap,secret --namespace graph-rca
+   kubectl delete secret stategraph-runtime-auth --namespace incident-platform
+   kubectl delete namespace graph-rca
+   ```
+
+   The Neo4j volume is kept by its `Retain` policy until its PersistentVolume and
+   the directory behind it are deleted by hand.
+4. A fault target that once hosted a full copy may still run Neo4j as well.
+   `make deploy-three-domain` no longer stops it; repeat step 3 there. The runtime
+   Secret may not exist on that cluster.
+
 ## Three-domain deployment
 
 Copy all three example inventories to their ignored counterparts and populate

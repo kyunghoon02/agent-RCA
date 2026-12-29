@@ -18,6 +18,7 @@
     - "{{ stategraph_smoke_remote_directory }}"
     - "{{ stategraph_smoke_remote_directory }}/src"
     - "{{ stategraph_smoke_remote_directory }}/contracts"
+    - "{{ stategraph_smoke_remote_directory }}/db"
     - "{{ stategraph_smoke_remote_directory }}/tools"
 
 - name: Copy the StateGraph smoke Python source
@@ -32,6 +33,14 @@
   ansible.builtin.copy:
     src: "{{ playbook_dir }}/../../../contracts/"
     dest: "{{ stategraph_smoke_remote_directory }}/contracts/"
+    owner: root
+    group: root
+    mode: preserve
+
+- name: Copy the PostgreSQL migrations
+  ansible.builtin.copy:
+    src: "{{ playbook_dir }}/../../../db/"
+    dest: "{{ stategraph_smoke_remote_directory }}/db/"
     owner: root
     group: root
     mode: preserve
@@ -83,22 +92,22 @@
   changed_when: false
   no_log: true
 
-- name: Read the Neo4j authentication Secret
+- name: Read the PostgreSQL authentication Secret
   ansible.builtin.command: >-
     kubectl --kubeconfig /etc/kubernetes/admin.conf
-    get secret {{ stategraph_auth_secret_name }}
-    --namespace {{ stategraph_namespace }} --output json
-  register: stategraph_auth_secret
+    get secret {{ incident_platform_postgresql_secret }}
+    --namespace {{ incident_platform_namespace }} --output json
+  register: stategraph_postgresql_secret
   changed_when: false
   no_log: true
 
-- name: Read the internal Neo4j Service address
+- name: Read the internal PostgreSQL Service address
   ansible.builtin.command: >-
     kubectl --kubeconfig /etc/kubernetes/admin.conf
-    get service {{ stategraph_service_name }}
-    --namespace {{ stategraph_namespace }}
+    get service {{ incident_platform_postgresql_service }}
+    --namespace {{ incident_platform_namespace }}
     --output jsonpath={.spec.clusterIP}
-  register: stategraph_service_cluster_ip
+  register: stategraph_postgresql_cluster_ip
   changed_when: false
 
 - name: Run the live StateGraph inventory and localization smoke
@@ -116,10 +125,10 @@
     KUBERNETES_API_SERVER: https://127.0.0.1:6443
     KUBERNETES_BEARER_TOKEN: "{{ stategraph_reader_token.stdout }}"
     KUBERNETES_CA_FILE: /etc/kubernetes/pki/ca.crt
-    NEO4J_URI: bolt://{{ stategraph_service_cluster_ip.stdout }}:7687
-    NEO4J_AUTH: >-
-      {{ ((stategraph_auth_secret.stdout | from_json).data.auth | b64decode) }}
-    NEO4J_DATABASE: "{{ stategraph.neo4j.database }}"
+    POSTGRES_HOST: "{{ stategraph_postgresql_cluster_ip.stdout }}"
+    POSTGRES_DATABASE: "{{ (stategraph_postgresql_secret.stdout | from_json).data.database | b64decode }}"
+    POSTGRES_USERNAME: "{{ (stategraph_postgresql_secret.stdout | from_json).data.username | b64decode }}"
+    POSTGRES_PASSWORD: "{{ (stategraph_postgresql_secret.stdout | from_json).data.password | b64decode }}"
   register: stategraph_live_smoke
   changed_when: false
   failed_when: false

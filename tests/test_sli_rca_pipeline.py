@@ -363,7 +363,6 @@ class SLIRCAPipelineTests(unittest.TestCase):
         """Call the real entrypoint; replace only external clients and storage."""
 
         self.prometheus = FakePrometheus(self.adapter, telemetry, oom_service)
-        driver = type("Driver", (), {"verify_connectivity": lambda self: None})()
         replacements = {
             "_postgres_connection_factory": lambda config: None,
             "apply_migrations": lambda factory: None,
@@ -372,9 +371,7 @@ class SLIRCAPipelineTests(unittest.TestCase):
             "PostgreSQLIncidentLocalizationWorkRepository": (
                 lambda factory: self.localization_work
             ),
-            "create_neo4j_driver": lambda *args: driver,
-            "apply_neo4j_schema": lambda *args, **kwargs: None,
-            "Neo4jStateGraphRepository": lambda *args, **kwargs: self.graph,
+            "PostgreSQLStateGraphRepository": lambda factory: self.graph,
             "PrometheusHTTPAPI": lambda url: self.prometheus,
             "KubernetesIncidentProvider": (
                 lambda *args, **kwargs: KubernetesProvider(oom_service)
