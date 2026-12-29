@@ -70,10 +70,6 @@ def config() -> IncidentWorkerRuntimeConfig:
         loki_base_url="http://loki-gateway.observability.svc.cluster.local",
         hubble_server="hubble-relay.kube-system.svc.cluster.local:80",
         krca_config_path="config/online-boutique-krca.yaml",
-        neo4j_uri="bolt://neo4j:7687",
-        neo4j_username="neo4j",
-        neo4j_password="test-only",
-        neo4j_database="neo4j",
         localization_max_candidates=10,
         localization_max_entities=40,
         localization_max_depth=4,
@@ -265,9 +261,6 @@ class IncidentWorkerRuntimeTests(unittest.TestCase):
             "LOKI_BASE_URL": "http://loki-gateway",
             "HUBBLE_SERVER": "hubble-relay.kube-system.svc.cluster.local:80",
             "INCIDENT_WORKER_KRCA_CONFIG": "config/online-boutique-krca.yaml",
-            "NEO4J_URI": "bolt://neo4j:7687",
-            "NEO4J_USERNAME": "neo4j",
-            "NEO4J_PASSWORD": "neo4j-password-with-newline\n",
             "POSTGRES_HOST": "postgresql",
             "POSTGRES_DATABASE": "agent_rca",
             "POSTGRES_USERNAME": "agent_rca",
@@ -276,9 +269,6 @@ class IncidentWorkerRuntimeTests(unittest.TestCase):
         with patch.dict("os.environ", environment, clear=True):
             runtime = IncidentWorkerRuntimeConfig.from_environment()
         self.assertEqual(runtime.postgres_password, "password-with-newline\n")
-        self.assertEqual(
-            runtime.neo4j_password, "neo4j-password-with-newline\n"
-        )
 
     def test_idle_poll_interval_defaults_above_the_poll_interval(self) -> None:
         self.assertEqual(config().idle_poll_interval_seconds, 30)

@@ -618,6 +618,49 @@ class InMemoryStateGraphRepository:
         self._events: Dict[str, Dict[str, Any]] = {}
         self._lock = RLock()
 
+    @classmethod
+    def from_stored(
+        cls,
+        *,
+        entities: Iterable[Mapping[str, Any]],
+        snapshots: Iterable[Mapping[str, Any]],
+        relations: Iterable[Mapping[str, Any]],
+        events: Iterable[Mapping[str, Any]],
+    ) -> "InMemoryStateGraphRepository":
+        """Restore records another adapter stored, without applying ingest rules.
+
+        ``snapshots`` and ``relations`` may omit older intervals: ingest looks only
+        at the latest one, and reads only at those inside their window.
+        """
+
+        graph = cls()
+        for entity in entities:
+            graph._entities[entity["entity_id"]] = copy.deepcopy(dict(entity))
+            graph._snapshots_by_entity[entity["entity_id"]] = []
+
+        def oldest_first(items: Iterable[Mapping[str, Any]], key: str) -> List[Any]:
+            # Two intervals can start together when the first one is empty; the one
+            # that ends later, or is still open, followed it.
+            return sorted(
+                copy.deepcopy([dict(item) for item in items]),
+                key=lambda item: (
+                    _parse_time(item["valid_from"], "valid_from"),
+                    item["valid_to"] is None,
+                    _parse_time(item["valid_to"] or item["valid_from"], "valid_to"),
+                    item[key],
+                ),
+            )
+
+        for snapshot in oldest_first(snapshots, "snapshot_id"):
+            graph._snapshots_by_entity[snapshot["entity_id"]].append(snapshot)
+        for relation in oldest_first(relations, "relation_id"):
+            graph._relations_by_key.setdefault(relation["relation_key"], []).append(
+                relation
+            )
+        for event in events:
+            graph._events[event["event_id"]] = copy.deepcopy(dict(event))
+        return graph
+
     def ingest(self, records: Sequence[Mapping[str, Any]]) -> None:
         """Ingest one projection while resolving entity references first."""
 
@@ -1118,6 +1161,10 @@ class InMemoryStateGraphRepository:
     def get_entity(self, entity_id: str) -> Dict[str, Any]:
         with self._lock:
             return copy.deepcopy(self._require_entity(entity_id))
+
+    def list_entities(self) -> List[Dict[str, Any]]:
+        with self._lock:
+            return copy.deepcopy([self._entities[key] for key in sorted(self._entities)])
 
     def list_snapshots(self, entity_id: str) -> List[Dict[str, Any]]:
         with self._lock:

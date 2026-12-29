@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Ingest bounded live Kubernetes inventory and freeze one Neo4j Context."""
+"""Ingest bounded live Kubernetes inventory and freeze one Context."""
 
 from __future__ import annotations
 
@@ -16,11 +16,8 @@ from incident_platform.evidence import (
     format_time,
 )
 from incident_platform.localization import IncidentLocalizationService
-from incident_platform.neo4j_stategraph import (
-    Neo4jStateGraphRepository,
-    apply_neo4j_schema,
-    create_neo4j_driver,
-)
+from incident_platform.postgresql import apply_migrations
+from incident_platform.postgresql_stategraph import PostgreSQLStateGraphRepository
 from incident_platform.projectors import KubernetesEvidenceProjector
 from incident_platform.providers.http import BoundedJSONTransport
 from incident_platform.providers.kubernetes import (
@@ -56,11 +53,8 @@ def _safe_error(error: Exception) -> str:
     message = " ".join(str(error).split())
     sensitive_values = {
         os.environ.get("KUBERNETES_BEARER_TOKEN", ""),
-        os.environ.get("NEO4J_AUTH", ""),
+        os.environ.get("POSTGRES_PASSWORD", ""),
     }
-    neo4j_auth = os.environ.get("NEO4J_AUTH", "")
-    if "/" in neo4j_auth:
-        sensitive_values.update(neo4j_auth.split("/", 1))
     for value in sorted(sensitive_values, key=len, reverse=True):
         if value:
             message = message.replace(value, "[redacted]")
@@ -81,93 +75,79 @@ def required_secret_environment(name: str) -> str:
     return value
 
 
-def graph_counts(driver, *, database: str, cluster_id: str, namespace: str) -> dict:
+def postgresql_connection_factory():
+    import psycopg
+
+    options = {
+        "host": required_environment("POSTGRES_HOST"),
+        "port": int(os.environ.get("POSTGRES_PORT", "5432")),
+        "dbname": required_environment("POSTGRES_DATABASE"),
+        "user": required_environment("POSTGRES_USERNAME"),
+        "password": required_secret_environment("POSTGRES_PASSWORD"),
+        "connect_timeout": 5,
+        "application_name": "stategraph-smoke",
+    }
+    return lambda: psycopg.connect(**options)
+
+
+def graph_counts(connect, *, cluster_id: str, namespace: str) -> dict:
+    parameters = {"cluster_id": cluster_id, "namespace": namespace}
     queries = {
         "entities": """
-            MATCH (entity:StateGraphEntity)
-            WHERE entity.cluster_id = $cluster_id
-              AND entity.namespace = $namespace
-            RETURN count(entity) AS count
+            SELECT count(*) FROM stategraph_entities
+            WHERE cluster_id = %(cluster_id)s AND namespace = %(namespace)s
         """,
         "snapshots": """
-            MATCH (entity:StateGraphEntity)-[:HAS_SNAPSHOT]->(snapshot)
-            WHERE entity.cluster_id = $cluster_id
-              AND entity.namespace = $namespace
-            RETURN count(snapshot) AS count
+            SELECT count(*) FROM stategraph_snapshots
+            JOIN stategraph_entities AS entity USING (entity_id)
+            WHERE entity.cluster_id = %(cluster_id)s
+              AND entity.namespace = %(namespace)s
         """,
-        "relations": """
-            MATCH (source:StateGraphEntity)-[relation:STATEGRAPH_RELATION]->
-                  (destination:StateGraphEntity)
-            WHERE source.cluster_id = $cluster_id
-              AND destination.cluster_id = $cluster_id
-              AND (
-                source.namespace = $namespace
-                OR destination.namespace = $namespace
-              )
-            RETURN count(relation) AS count
-        """,
+        "relations": f"SELECT count(*) FROM {_RELATIONS_IN_SCOPE}",
     }
-    counts = {}
-    with driver.session(database=database) as session:
-        for label, query in queries.items():
-            row = session.run(
-                query,
-                cluster_id=cluster_id,
-                namespace=namespace,
-            ).single()
-            counts[label] = int(row["count"])
-    return counts
+    with connect() as connection:
+        return {
+            label: int(connection.execute(query, parameters).fetchone()[0])
+            for label, query in queries.items()
+        }
+
+
+_RELATIONS_IN_SCOPE = """
+    stategraph_relations AS relation
+    JOIN stategraph_entities AS source
+      ON source.entity_id = relation.source_entity_id
+    JOIN stategraph_entities AS destination
+      ON destination.entity_id = relation.destination_entity_id
+    WHERE source.cluster_id = %(cluster_id)s
+      AND destination.cluster_id = %(cluster_id)s
+      AND %(namespace)s IN (source.namespace, destination.namespace)
+"""
 
 
 def logical_service_names(
-    driver,
-    *,
-    database: str,
-    cluster_id: str,
-    namespace: str,
+    connect, *, cluster_id: str, namespace: str
 ) -> tuple[str, ...]:
-    with driver.session(database=database) as session:
-        rows = session.run(
+    with connect() as connection:
+        rows = connection.execute(
             """
-            MATCH (entity:StateGraphEntity)
-            WHERE entity.cluster_id = $cluster_id
-              AND entity.namespace = $namespace
-              AND entity.domain = 'web-service'
-              AND entity.identity_type = 'logical-service'
-            RETURN entity.name AS name
+            SELECT name FROM stategraph_entities
+            WHERE cluster_id = %s AND namespace = %s
+              AND domain = 'web-service' AND identity_type = 'logical-service'
             ORDER BY name
             """,
-            cluster_id=cluster_id,
-            namespace=namespace,
+            (cluster_id, namespace),
         )
-        return tuple(row["name"] for row in rows)
+        return tuple(row[0] for row in rows)
 
 
-def relation_types(
-    driver,
-    *,
-    database: str,
-    cluster_id: str,
-    namespace: str,
-) -> tuple[str, ...]:
-    with driver.session(database=database) as session:
-        rows = session.run(
-            """
-            MATCH (source:StateGraphEntity)-[relation:STATEGRAPH_RELATION]->
-                  (destination:StateGraphEntity)
-            WHERE source.cluster_id = $cluster_id
-              AND destination.cluster_id = $cluster_id
-              AND (
-                source.namespace = $namespace
-                OR destination.namespace = $namespace
-              )
-            RETURN DISTINCT relation.relation_type AS relation_type
-            ORDER BY relation_type
-            """,
-            cluster_id=cluster_id,
-            namespace=namespace,
+def relation_types(connect, *, cluster_id: str, namespace: str) -> tuple[str, ...]:
+    with connect() as connection:
+        rows = connection.execute(
+            "SELECT DISTINCT relation.relation_type FROM "
+            f"{_RELATIONS_IN_SCOPE} ORDER BY relation.relation_type",
+            {"cluster_id": cluster_id, "namespace": namespace},
         )
-        return tuple(row["relation_type"] for row in rows)
+        return tuple(row[0] for row in rows)
 
 
 def _synthetic_entity(
@@ -222,13 +202,7 @@ def _synthetic_snapshot(entity_id: str, observed_at: str, evidence_id: str) -> d
     }
 
 
-def synthetic_reconciliation_smoke(
-    repository,
-    driver,
-    *,
-    database: str,
-    now: datetime,
-) -> dict:
+def synthetic_reconciliation_smoke(repository, connect, *, now: datetime) -> dict:
     """Verify close/reopen behavior without changing the target workload."""
 
     suffix = uuid4().hex[:12]
@@ -327,30 +301,33 @@ def synthetic_reconciliation_smoke(
             scope=scope,
             observed_at=third_at,
         )
-        with driver.session(database=database) as session:
-            row = session.run(
+        with connect() as connection:
+            relation_intervals, active_relations = connection.execute(
                 """
-                MATCH (source:StateGraphEntity)-[relation:STATEGRAPH_RELATION]->
-                      (destination:StateGraphEntity)
-                WHERE source.cluster_id = $cluster_id
-                  AND destination.cluster_id = $cluster_id
-                WITH source, destination, collect(relation) AS relations
-                MATCH (destination)-[:HAS_SNAPSHOT]->(snapshot:StateGraphSnapshot)
-                RETURN size(relations) AS relation_intervals,
-                       count(snapshot) AS snapshot_intervals,
-                       size([relation IN relations
-                             WHERE relation.valid_to IS NULL]) AS active_relations
+                SELECT count(*), count(*) FILTER (WHERE relation.valid_to IS NULL)
+                FROM stategraph_relations AS relation
+                JOIN stategraph_entities AS source
+                  ON source.entity_id = relation.source_entity_id
+                WHERE source.cluster_id = %s
                 """,
-                cluster_id=cluster_id,
-            ).single()
+                (cluster_id,),
+            ).fetchone()
+            (snapshot_intervals,) = connection.execute(
+                """
+                SELECT count(*) FROM stategraph_snapshots
+                JOIN stategraph_entities AS entity USING (entity_id)
+                WHERE entity.cluster_id = %s AND entity.name = %s
+                """,
+                (cluster_id, destination_name),
+            ).fetchone()
         result = {
             "disappeared_entities": disappeared.retired_entities,
             "closed_snapshots": disappeared.closed_snapshot_intervals,
             "closed_relations": disappeared.closed_relation_intervals,
             "reopened_current_entities": reappeared.current_entities,
-            "relation_intervals": int(row["relation_intervals"]),
-            "snapshot_intervals": int(row["snapshot_intervals"]),
-            "active_relations": int(row["active_relations"]),
+            "relation_intervals": relation_intervals,
+            "snapshot_intervals": snapshot_intervals,
+            "active_relations": active_relations,
         }
         if result != {
             "disappeared_entities": 1,
@@ -364,17 +341,14 @@ def synthetic_reconciliation_smoke(
             raise RuntimeError("synthetic StateGraph reconciliation contract failed")
         return result
     finally:
-        with driver.session(database=database) as session:
-            session.run(
-                """
-                MATCH (entity:StateGraphEntity {cluster_id: $cluster_id})
-                OPTIONAL MATCH (entity)-[:HAS_SNAPSHOT|HAS_EVENT]->(artifact)
-                WITH collect(DISTINCT artifact) + collect(DISTINCT entity) AS nodes
-                UNWIND nodes AS node
-                DETACH DELETE node
-                """,
-                cluster_id=cluster_id,
-            ).consume()
+        with connect() as connection:
+            owned = "(SELECT entity_id FROM stategraph_entities WHERE cluster_id = %s)"
+            for statement in (
+                f"DELETE FROM stategraph_snapshots WHERE entity_id IN {owned}",
+                f"DELETE FROM stategraph_relations WHERE source_entity_id IN {owned}",
+                "DELETE FROM stategraph_entities WHERE cluster_id = %s",
+            ):
+                connection.execute(statement, (cluster_id,))
 
 
 def incident(
@@ -450,12 +424,7 @@ def main() -> int:
     api_server = required_environment("KUBERNETES_API_SERVER")
     bearer_token = required_secret_environment("KUBERNETES_BEARER_TOKEN")
     ca_file = required_environment("KUBERNETES_CA_FILE")
-    neo4j_uri = required_environment("NEO4J_URI")
-    neo4j_auth = required_secret_environment("NEO4J_AUTH")
-    if "/" not in neo4j_auth:
-        raise SystemExit("NEO4J_AUTH must contain username/password")
-    neo4j_username, neo4j_password = neo4j_auth.split("/", 1)
-    neo4j_database = os.environ.get("NEO4J_DATABASE", "neo4j")
+    connect = postgresql_connection_factory()
 
     now = datetime.now(timezone.utc).replace(microsecond=0)
     window = EvidenceWindow(
@@ -492,191 +461,179 @@ def main() -> int:
     )
     projector = KubernetesEvidenceProjector()
 
-    _stage("neo4j_connectivity")
-    driver = create_neo4j_driver(neo4j_uri, neo4j_username, neo4j_password)
-    try:
-        driver.verify_connectivity()
-        _stage("neo4j_schema")
-        schema_objects = apply_neo4j_schema(driver, database=neo4j_database)
-        repository = Neo4jStateGraphRepository(driver, database=neo4j_database)
-        reconciler = KubernetesStateGraphReconciler(
-            inventory_provider,
-            repository,
-            InMemoryStateGraphObservationRepository(),
-            cluster_id=cluster_id,
-            projector=projector,
+    _stage("postgresql_migrations")
+    apply_migrations(connect)
+    repository = PostgreSQLStateGraphRepository(connect)
+    reconciler = KubernetesStateGraphReconciler(
+        inventory_provider,
+        repository,
+        InMemoryStateGraphObservationRepository(),
+        cluster_id=cluster_id,
+        projector=projector,
+    )
+    _stage("stategraph_reconciliation")
+    first_reconciliation = reconciler.reconcile(
+        collection_request,
+        collected_at=now,
+    )
+    evidence = first_reconciliation.evidence
+    source_evidence = next(
+        item
+        for item in evidence
+        if item["subject"]["kind"] == "Service"
+        and item["subject"]["name"] == seed_service
+    )
+    first_counts = graph_counts(
+        connect,
+        cluster_id=cluster_id,
+        namespace=namespace,
+    )
+    second_reconciliation = reconciler.reconcile(
+        collection_request,
+        collected_at=now,
+    )
+    second_counts = graph_counts(
+        connect,
+        cluster_id=cluster_id,
+        namespace=namespace,
+    )
+    if first_counts != second_counts:
+        raise RuntimeError("repeated StateGraph ingestion created duplicate records")
+    if any(
+        (
+            second_reconciliation.result.retired_entities,
+            second_reconciliation.result.closed_snapshot_intervals,
+            second_reconciliation.result.closed_relation_intervals,
         )
-        _stage("stategraph_reconciliation")
-        first_reconciliation = reconciler.reconcile(
-            collection_request,
-            collected_at=now,
+    ):
+        raise RuntimeError(
+            "repeated complete StateGraph reconciliation was not idempotent"
         )
-        evidence = first_reconciliation.evidence
-        source_evidence = next(
-            item
-            for item in evidence
-            if item["subject"]["kind"] == "Service"
-            and item["subject"]["name"] == seed_service
-        )
-        first_counts = graph_counts(
-            driver,
-            database=neo4j_database,
-            cluster_id=cluster_id,
-            namespace=namespace,
-        )
-        second_reconciliation = reconciler.reconcile(
-            collection_request,
-            collected_at=now,
-        )
-        second_counts = graph_counts(
-            driver,
-            database=neo4j_database,
-            cluster_id=cluster_id,
-            namespace=namespace,
-        )
-        if first_counts != second_counts:
-            raise RuntimeError("repeated StateGraph ingestion created duplicate records")
-        if any(
-            (
-                second_reconciliation.result.retired_entities,
-                second_reconciliation.result.closed_snapshot_intervals,
-                second_reconciliation.result.closed_relation_intervals,
-            )
-        ):
-            raise RuntimeError(
-                "repeated complete StateGraph reconciliation was not idempotent"
-            )
 
-        _stage("synthetic_reconciliation")
-        reconciliation_contract = synthetic_reconciliation_smoke(
-            repository,
-            driver,
-            database=neo4j_database,
+    _stage("synthetic_reconciliation")
+    reconciliation_contract = synthetic_reconciliation_smoke(
+        repository,
+        connect,
+        now=now,
+    )
+
+    _stage("incident_localization")
+    incident_repository = InMemoryIncidentRepository()
+    incident_repository.create_or_get_by_deduplication_key(
+        incident(
+            incident_id=incident_id,
+            namespace=namespace,
+            seed_service=seed_service,
+            source_entity=dict(source_evidence["subject"]),
+            window=window,
             now=now,
-        )
-
-        _stage("incident_localization")
-        incident_repository = InMemoryIncidentRepository()
-        incident_repository.create_or_get_by_deduplication_key(
-            incident(
-                incident_id=incident_id,
-                namespace=namespace,
-                seed_service=seed_service,
-                source_entity=dict(source_evidence["subject"]),
-                window=window,
-                now=now,
-            ),
-            occurred_at=now,
-        )
-        incident_repository.store_evidence(incident_id, evidence)
-        localization = ResolvedIncidentLocalizationService(
-            ServiceToEntityResolver(repository),
-            IncidentLocalizationService(
-                incident_repository,
-                repository,
-                (projector,),
-            ),
-        ).localize_service(
-            EntityResolutionRequest(
-                incident_id=incident_id,
-                cluster_id=cluster_id,
-                namespace=namespace,
-                service_name=seed_service,
-                window=window,
-            ),
-            frozen_at=now,
-            max_entities=40,
-            max_depth=4,
-        )
-        if localization.resolution.status != "RESOLVED":
-            raise RuntimeError(
-                f"live Entity resolution returned {localization.resolution.status}"
-            )
-        if localization.localization is None:
-            raise RuntimeError("live StateGraph localization did not freeze a Context")
-        context = localization.localization.context
-        _stage("graph_assertions")
-        live_services = logical_service_names(
-            driver,
-            database=neo4j_database,
+        ),
+        occurred_at=now,
+    )
+    incident_repository.store_evidence(incident_id, evidence)
+    localization = ResolvedIncidentLocalizationService(
+        ServiceToEntityResolver(repository),
+        IncidentLocalizationService(
+            incident_repository,
+            repository,
+            (projector,),
+        ),
+    ).localize_service(
+        EntityResolutionRequest(
+            incident_id=incident_id,
             cluster_id=cluster_id,
             namespace=namespace,
+            service_name=seed_service,
+            window=window,
+        ),
+        frozen_at=now,
+        max_entities=40,
+        max_depth=4,
+    )
+    if localization.resolution.status != "RESOLVED":
+        raise RuntimeError(
+            f"live Entity resolution returned {localization.resolution.status}"
         )
-        missing_services = sorted(set(service_names) - set(live_services))
-        if missing_services:
-            raise RuntimeError(
-                "StateGraph is missing logical services: " + ", ".join(missing_services)
-            )
-        live_relation_types = relation_types(
-            driver,
-            database=neo4j_database,
-            cluster_id=cluster_id,
-            namespace=namespace,
+    if localization.localization is None:
+        raise RuntimeError("live StateGraph localization did not freeze a Context")
+    context = localization.localization.context
+    _stage("graph_assertions")
+    live_services = logical_service_names(
+        connect,
+        cluster_id=cluster_id,
+        namespace=namespace,
+    )
+    missing_services = sorted(set(service_names) - set(live_services))
+    if missing_services:
+        raise RuntimeError(
+            "StateGraph is missing logical services: " + ", ".join(missing_services)
         )
-        required_relations = {
-            "OWNS",
-            "REPRESENTED_BY",
-            "ROUTES_TO",
-            "SCHEDULED_ON",
-            "SELECTS",
-        }
-        missing_relations = sorted(required_relations - set(live_relation_types))
-        if missing_relations:
-            raise RuntimeError(
-                "StateGraph is missing topology relationships: "
-                + ", ".join(missing_relations)
-            )
-        output = {
-            "status": "CONNECTED",
-            "cluster_id": cluster_id,
-            "namespace": namespace,
-            "inventory_evidence_count": len(evidence),
-            "projected_record_count": first_reconciliation.projected_record_count,
-            "idempotent_reingest": first_counts == second_counts,
-            "reconciliation": {
-                "current_entities": first_reconciliation.result.current_entities,
-                "current_relations": first_reconciliation.result.current_relations,
-                "retired_entities": first_reconciliation.result.retired_entities,
-                "closed_snapshot_intervals": (
-                    first_reconciliation.result.closed_snapshot_intervals
-                ),
-                "closed_relation_intervals": (
-                    first_reconciliation.result.closed_relation_intervals
-                ),
-            },
-            "reconciliation_contract": reconciliation_contract,
-            "observation_cycle": {
-                "status": first_reconciliation.cycle.status,
-                "evidence_count": len(first_reconciliation.cycle.evidence_ids),
-            },
-            "graph_counts": second_counts,
-            "application_service_count": len(
-                set(service_names) & set(live_services)
+    live_relation_types = relation_types(
+        connect,
+        cluster_id=cluster_id,
+        namespace=namespace,
+    )
+    required_relations = {
+        "OWNS",
+        "REPRESENTED_BY",
+        "ROUTES_TO",
+        "SCHEDULED_ON",
+        "SELECTS",
+    }
+    missing_relations = sorted(required_relations - set(live_relation_types))
+    if missing_relations:
+        raise RuntimeError(
+            "StateGraph is missing topology relationships: "
+            + ", ".join(missing_relations)
+        )
+    output = {
+        "status": "CONNECTED",
+        "cluster_id": cluster_id,
+        "namespace": namespace,
+        "inventory_evidence_count": len(evidence),
+        "projected_record_count": first_reconciliation.projected_record_count,
+        "idempotent_reingest": first_counts == second_counts,
+        "reconciliation": {
+            "current_entities": first_reconciliation.result.current_entities,
+            "current_relations": first_reconciliation.result.current_relations,
+            "retired_entities": first_reconciliation.result.retired_entities,
+            "closed_snapshot_intervals": (
+                first_reconciliation.result.closed_snapshot_intervals
             ),
-            "application_services_present": sorted(
-                set(service_names) & set(live_services)
+            "closed_relation_intervals": (
+                first_reconciliation.result.closed_relation_intervals
             ),
-            "relation_types": list(live_relation_types),
-            "resolution": {
-                "service": seed_service,
-                "status": localization.resolution.status,
-                "method": localization.resolution.method,
-                "candidate_count": len(localization.resolution.candidates),
-            },
-            "context": {
-                "status": localization.localization.incident["status"],
-                "entity_count": localization.localization.context["localization"][
-                    "candidate_entities_after"
-                ],
-                "path_count": len(context["state_paths"]),
-                "evidence_count": len(context["evidence_ids"]),
-                "completeness": context["localization"]["context_completeness"],
-            },
-            "schema_object_count": len(schema_objects),
-        }
-        print(json.dumps(output, ensure_ascii=True, sort_keys=True))
-    finally:
-        driver.close()
+        },
+        "reconciliation_contract": reconciliation_contract,
+        "observation_cycle": {
+            "status": first_reconciliation.cycle.status,
+            "evidence_count": len(first_reconciliation.cycle.evidence_ids),
+        },
+        "graph_counts": second_counts,
+        "application_service_count": len(
+            set(service_names) & set(live_services)
+        ),
+        "application_services_present": sorted(
+            set(service_names) & set(live_services)
+        ),
+        "relation_types": list(live_relation_types),
+        "resolution": {
+            "service": seed_service,
+            "status": localization.resolution.status,
+            "method": localization.resolution.method,
+            "candidate_count": len(localization.resolution.candidates),
+        },
+        "context": {
+            "status": localization.localization.incident["status"],
+            "entity_count": localization.localization.context["localization"][
+                "candidate_entities_after"
+            ],
+            "path_count": len(context["state_paths"]),
+            "evidence_count": len(context["evidence_ids"]),
+            "completeness": context["localization"]["context_completeness"],
+        },
+    }
+    print(json.dumps(output, ensure_ascii=True, sort_keys=True))
     return 0
 
 

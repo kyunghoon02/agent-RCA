@@ -48,7 +48,6 @@ runtime_topology:
 platform_namespaces:
   - incident-platform
   - observability
-  - graph-rca
   - load-test
 
 service_chains:

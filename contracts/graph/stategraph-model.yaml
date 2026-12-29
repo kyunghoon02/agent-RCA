@@ -246,8 +246,9 @@ retention:
 
 persistence:
   port: StateGraphRepository
-  primary_adapter: Neo4jStateGraphRepository
-  target_engine: Neo4j Community
+  primary_adapter: PostgreSQLStateGraphRepository
+  target_engine: PostgreSQL
+  rules_implemented_once_in: InMemoryStateGraphRepository
   incident_artifact_store: PostgreSQL
   observation_journal:
     port: StateGraphObservationRepository

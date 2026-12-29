@@ -23,10 +23,6 @@ def runtime_config() -> RuntimeConfig:
         kubernetes_api_server="https://kubernetes.default.svc",
         kubernetes_token_file="/var/run/secrets/token",
         kubernetes_ca_file="/var/run/secrets/ca.crt",
-        neo4j_uri="bolt://neo4j.graph-rca.svc.cluster.local:7687",
-        neo4j_username="neo4j",
-        neo4j_password="test-only",
-        neo4j_database="neo4j",
         postgres_host="postgresql.incident-platform.svc.cluster.local",
         postgres_port=5432,
         postgres_database="agent_rca",
@@ -97,9 +93,6 @@ class StateGraphRuntimeTests(unittest.TestCase):
             "STATEGRAPH_CLUSTER_ID": "agent-rca-runtime-test",
             "STATEGRAPH_TARGET_NAMESPACE": "online-boutique",
             "STATEGRAPH_APPLICATION_SERVICES": "frontend,checkoutservice",
-            "NEO4J_URI": "bolt://neo4j.graph-rca.svc.cluster.local:7687",
-            "NEO4J_USERNAME": "neo4j",
-            "NEO4J_PASSWORD": "neo4j-test-password\n",
             "POSTGRES_HOST": "postgresql.incident-platform.svc.cluster.local",
             "POSTGRES_DATABASE": "agent_rca",
             "POSTGRES_USERNAME": "agent_rca",
@@ -109,7 +102,6 @@ class StateGraphRuntimeTests(unittest.TestCase):
         with patch.dict("os.environ", environment, clear=True):
             config = RuntimeConfig.from_environment()
 
-        self.assertEqual(config.neo4j_password, "neo4j-test-password\n")
         self.assertEqual(config.postgres_password, "postgres-test-password\n")
 
 
