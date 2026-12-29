@@ -12,6 +12,7 @@ import math
 import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from fractions import Fraction
 from statistics import median
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
@@ -30,29 +31,42 @@ SIGNAL_UNITS: Tuple[str, ...] = (
     "per_second",
 )
 LOG_UNIT = "per_minute"
+NO_BASELINE_LOGS = "NO_BASELINE_LOG_LINES"
 MAXIMUM_REPORTED_CHANGES = 20
-# What a report calls the comparisons of a collector that returned none of them.
+# A collector, the Evidence it yields per service, and what a report calls that.
 _CHANGE_COLLECTORS = {
-    "prometheus-signals": "the declared runtime metrics",
-    "logs": "the declared log patterns",
+    "prometheus-signals": (SIGNAL_FEATURE_SET, "the declared runtime metrics"),
+    "logs": (LOG_FEATURE_SET, "the declared log patterns"),
 }
 _CHANGE_ID = re.compile(r"^[a-z][a-z0-9_-]{2,63}$")
-# Loki evaluates RE2, which this process cannot run. Only syntax that RE2 and Python
-# read the same way is accepted. Loki also refuses large repetitions, from {0,501} or
-# a product above 1000; two digits leave only nested ones, which fail when queried.
-_SHARED_REGEX = re.compile(
-    r"""(?:
+# Loki decides with RE2 what a pattern matches; this process only checks that RE2 will
+# accept it. So a pattern may use just the syntax both read alike, one token at a time.
+# Loki also refuses large repetitions, from {0,501} or a product above 1000; two digits
+# leave only nested ones, which fail when queried.
+_COUNT = r"(?:0|[1-9][0-9]?)"
+_SHARED_TOKEN = re.compile(
+    r"""
         \\[dDwWsSbBAnrtfv]                      # classes, boundaries, control characters
       | \\x[0-9A-Fa-f]{2}
-      | \\[!-/:-@\[-`{-~]                     # an escaped punctuation character
+      | \\[!-/:-@\[-`{-~]                       # an escaped punctuation character
       | \[\^?\]?(?:\\[dDwWsSnrtfv]|\\x[0-9A-Fa-f]{2}|\\[!-/:-@\[-`{-~]
-            |\[(?!:)|[^\\\[\]])*\]               # a class without POSIX names
+            |\[(?!:)|[^\\\[\]])*\]              # a class without POSIX names
       | \((?!\?) | \(\?: | \(\?[ims]+[:)] | \(\?P<[A-Za-z_][A-Za-z0-9_]*>
-      | [*+?](?!\+) | \{[0-9]{1,2}(?:,(?:[0-9]{1,2})?)?\}(?!\+)
+      | [*+?](?!\+) | \{ """ + _COUNT + r"""(?:,""" + _COUNT + r"""?)?\}(?!\+)
       | [^\\\[({*+?]
-    )+""",
+    """,
     re.VERBOSE | re.ASCII,
 )
+
+
+def _uses_shared_syntax(pattern: str) -> bool:
+    position = 0
+    while position < len(pattern):
+        token = _SHARED_TOKEN.match(pattern, position)
+        if token is None:
+            return False
+        position = token.end()
+    return True
 
 
 @dataclass(frozen=True)
@@ -85,6 +99,8 @@ class SignalPolicy:
         return baseline + change if self.direction == "increase" else baseline - change
 
     def breached(self, value: float, threshold: float) -> bool:
+        if math.isclose(value, threshold, rel_tol=1e-9):
+            return True  # 0.1 + 0.2 must reach a threshold of 0.3.
         return value >= threshold if self.direction == "increase" else value <= threshold
 
 
@@ -98,13 +114,13 @@ class LogPattern:
     def __post_init__(self) -> None:
         if not _CHANGE_ID.fullmatch(self.pattern_id):
             raise ValueError("invalid log pattern_id")
-        if not _SHARED_REGEX.fullmatch(self.match):
+        if not _uses_shared_syntax(self.match):
             raise ValueError(
                 f"log pattern {self.pattern_id} uses regex syntax outside the subset "
                 "that RE2 and Python share"
             )
         try:
-            matches_nothing = re.compile(self.match).search("") is not None
+            matches_nothing = re.compile(self.match, re.ASCII).search("") is not None
         except re.error as error:
             raise ValueError(f"log pattern {self.pattern_id} is not a valid regex") from error
         if matches_nothing:
@@ -223,31 +239,32 @@ def compare_log_counts(
         return result
     if not logged_before:
         # The service may be silent while healthy, or its logs may only just arrive.
-        result["reason_codes"].append("NO_BASELINE_LOG_LINES")
+        result["reason_codes"].append(NO_BASELINE_LOGS)
 
-    def per_minute(selected: Sequence[int]) -> float:
-        return sum(counts.get(time, 0) for time in selected) * 60 / (len(selected) * step)
+    def total(selected: Sequence[int]) -> Fraction:
+        return sum((Fraction(counts.get(time, 0)) for time in selected), Fraction(0))
 
+    def per_minute(selected: Sequence[int]) -> Fraction:
+        return total(selected) * 60 / (len(selected) * step)
+
+    # Exact, so that a rate equal to the threshold reaches it.
     baseline = per_minute(before)
     rate = per_minute(after)
-    threshold = baseline * policy.minimum_rate_ratio
-    matches = sum(counts.get(time, 0) for time in after)
+    threshold = baseline * Fraction(str(policy.minimum_rate_ratio))
+    matches = total(after)
     changed = matches >= policy.minimum_matches and rate >= threshold
     if changed:
-        # The busiest step is at least the mean, so one always reaches the threshold;
-        # taking the smaller value only guards against rounding.
-        peak = max(counts.get(time, 0) for time in after)
-        raised = min(threshold * step / 60, peak)
         matched = [time for time in after if counts.get(time, 0) > 0]
-        first = next(time for time in matched if counts[time] >= raised)
+        # The busiest step is at least the mean, so one always reaches the threshold.
+        first = next(time for time in matched if per_minute([time]) >= threshold)
         result["onset_at"] = _text(first - step)
         result["last_change_at"] = _text(matched[-1])
         rate = per_minute(range(first, matched[-1] + 1, step))
     result.update(
         status="CHANGED" if changed else "UNCHANGED",
-        baseline_value=round(baseline, 6),
-        incident_value=round(rate, 6),
-        threshold=round(threshold, 6),
+        baseline_value=round(float(baseline), 6),
+        incident_value=round(float(rate), 6),
+        threshold=round(float(threshold), 6),
         matches=int(matches),
     )
     return result
@@ -300,25 +317,42 @@ def is_change_evidence(item: Mapping[str, Any]) -> bool:
 
 
 def missing_changes(
-    incident: Mapping[str, Any], evidence: Sequence[Mapping[str, Any]]
+    incident: Mapping[str, Any],
+    evidence: Sequence[Mapping[str, Any]],
+    downstream: Optional[Mapping[str, Any]] = None,
 ) -> List[str]:
-    """Name every comparison that could not be made, or lacks part of its data."""
+    """Name every comparison that could not be made, or lacks part of its data.
 
+    ``downstream`` is the stored record of the later collection from the suspected
+    services. A failed collector leaves no Evidence, so the services it was asked
+    about are checked against what arrived, separately for both collections.
+    """
+
+    compared = [item for item in evidence if is_change_evidence(item)]
+    arrived = {
+        (item["facts"]["feature_set"], item["subject"]["name"]) for item in compared
+    }
+    asked = [((incident["source_entity"]["name"],), incident.get("collector_statuses", ()))]
+    if downstream is not None:
+        asked.append(
+            (downstream["selection"]["services"], downstream["collector_statuses"])
+        )
     return [
         *(
             f"Usable data for {item['subject']['name']} {change['change_id']}: "
             + ", ".join(change["reason_codes"])
-            for item in evidence
-            if is_change_evidence(item)
+            for item in compared
             for change in item["facts"]["changes"]
             if change["reason_codes"]
         ),
         *(
-            f"A comparison of {_CHANGE_COLLECTORS[item['collector']]}: "
-            f"collector {item['collector']} {item['status']}"
-            for item in incident.get("collector_statuses", ())
-            if item["collector"] in _CHANGE_COLLECTORS
-            and item["status"] in {"FAILED", "TIMED_OUT"}
+            f"A comparison of {name} for {service}: collector {collector} left no Evidence"
+            for services, statuses in asked
+            for collector in (item["collector"] for item in statuses)
+            if collector in _CHANGE_COLLECTORS
+            for feature_set, name in (_CHANGE_COLLECTORS[collector],)
+            for service in services
+            if (feature_set, service) not in arrived
         ),
     ]
 

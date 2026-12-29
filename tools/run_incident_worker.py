@@ -771,7 +771,11 @@ def build_collection_service(
         tuple(specs[name] for name in _COLLECTOR_ORDER if name in specs),
         prometheus_client,
         krca_config,
-        loki_client=LokiHTTPAPI(config.loki_base_url) if config.loki_base_url else None,
+        loki_client=(
+            LokiHTTPAPI(config.loki_base_url)
+            if krca_config.logs is not None and config.loki_base_url
+            else None
+        ),
         provider_timeout_seconds=config.provider_timeout_seconds,
     )
 

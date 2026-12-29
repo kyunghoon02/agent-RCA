@@ -207,7 +207,7 @@ describe("Symptom and fault localization", () => {
       incident_value: 9e8,
       onset_at: "2026-01-01T00:00:00Z",
       onset_offset_seconds: -75,
-      reason_codes: [],
+      reason_codes: [] as string[],
       evidence_id: "ev-frontend-memory-01",
     };
     detail.reports[0].report.sli_assessment = {
@@ -223,6 +223,7 @@ describe("Symptom and fault localization", () => {
           baseline_value: 0,
           incident_value: 60.04,
           onset_offset_seconds: 0,
+          reason_codes: ["NO_BASELINE_LOG_LINES"],
         },
       ],
     };
@@ -240,6 +241,7 @@ describe("Symptom and fault localization", () => {
     const section = screen.getByText("함께 바뀐 것").closest("section");
     expect(section).toHaveTextContent("resident_memory381.5 MiB → 858.3 MiB악화 75초 전부터");
     expect(section).toHaveTextContent("connection-refused0/min → 60.04/min악화와 동시에");
+    expect(screen.getAllByText("그 전에는 log가 전혀 없음")).toHaveLength(1);
     expect(section).toHaveTextContent("증명된 원인이 아닙니다");
     section?.querySelector("button")?.click();
     expect(focused).toEqual([change.evidence_id]);

@@ -16,7 +16,7 @@ from .errors import ContractViolation
 from .fault_localization import ASSOCIATION_METHOD, attach_localization
 from .network_policy import NETWORK_POLICY_CAUSE
 from .repository import report_evidence_ids
-from .service_changes import format_change_value
+from .service_changes import NO_BASELINE_LOGS, format_change_value
 from .sli import (
     apply_sli_assessment,
     describe_hop,
@@ -620,6 +620,7 @@ _MARKDOWN_LABELS: Dict[str, Dict[str, str]] = {
         "change_after": "{seconds:.0f}s after the regression",
         "change_together": "together with the regression",
         "change_from": "from {onset}",
+        "change_no_baseline_logs": "no log lines at all before it",
         "root_cause": "Root cause",
         "no_root_cause": "No single root cause was proven.",
         "taxonomy_id": "Taxonomy ID",
@@ -681,6 +682,7 @@ _MARKDOWN_LABELS: Dict[str, Dict[str, str]] = {
         "change_after": "악화 {seconds:.0f}초 뒤부터",
         "change_together": "악화와 동시에",
         "change_from": "{onset}부터",
+        "change_no_baseline_logs": "그 전에는 log가 전혀 없음",
         "root_cause": "근본 원인",
         "no_root_cause": "단일 근본 원인이 증명되지 않았습니다.",
         "taxonomy_id": "원인 분류 ID",
@@ -743,6 +745,8 @@ def _change_line(change: Mapping[str, Any], text: Mapping[str, str]) -> str:
         format_change_value(change[key], change["unit"])
         for key in ("baseline_value", "incident_value")
     )
+    if NO_BASELINE_LOGS in change["reason_codes"]:
+        timing += f" ({text['change_no_baseline_logs']})"
     return (
         f"{change['service']} {change['change_id']}: {values}, {timing} "
         f"[{change['evidence_id']}]"

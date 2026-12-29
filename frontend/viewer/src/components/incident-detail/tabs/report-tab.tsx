@@ -444,6 +444,11 @@ function ChangesSection({
               >
                 {changeTiming(change)}
               </span>
+              {change.reason_codes.includes("NO_BASELINE_LOG_LINES") && (
+                <span className="text-[11px] text-status-warning">
+                  그 전에는 log가 전혀 없음
+                </span>
+              )}
             </div>
             <EvidenceIdList
               label="근거"
