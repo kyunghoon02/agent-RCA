@@ -211,6 +211,10 @@ Report에는 이 순위가 `fault_localization`으로 들어가고, 아래 전�
 ([Report의 진원지 후보](#report의-진원지-후보)). `sli_assessment`에는 영향과 모든 hop의 비교
 근거가 남는다.
 
+`sli_assessment.changes`에는 어댑터가 선언한 상태 지표와 log 횟수 중 같은 기준 구간에서 달라진
+것을 악화 시작과의 시차와 함께 싣는다. Incident 종료 뒤까지 이어진 변화는 위와 같은 이유로 뺀다.
+순위와 `outcome`에는 쓰지 않는다.
+
 시계열 표본은 서로 독립이 아니므로 p-value는 실제보다 작게 나올 수 있다. 결과는 조사
 순서이며 원인 증명이 아니다. `causality_verified`는 항상 `false`이고, Evidence Gate와 등록된
 원인별 증명 조건은 바뀌지 않는다. 확정 원인이 없는 Report에서는 모델이 `supported`로 적은
@@ -242,7 +246,7 @@ ANALYZING: 기존 bounded Agent → Evidence Gate
   무후보·불완전 resolution은 기존 exact source fallback을 유지한다.
 - 원래 source를 제외한 최대 3개 service를 한 batch로 조회한다. Kubernetes,
   Prometheus service/workload metric, Loki kernel OOM, deployment history와 Hubble만
-  허용하며 일반 application log·trace Provider를 새로 연결하는 것은 아니다.
+  허용한다. 어댑터가 선언하면 상태 지표와 log 횟수도 같은 서비스에서 비교한다. trace Provider는 없다.
 - cluster·namespace는 worker 설정에 고정한다. Pod prefix는 선택된 service에서 파생하고,
   ConfigMap은 UID-backed Pod reference가 입증된 경우에만 허용한다. 각 Provider의 기존
   timeout·retry·item budget을 전체 후보 batch에 적용하며 service별로 예산을 곱하지 않는다.

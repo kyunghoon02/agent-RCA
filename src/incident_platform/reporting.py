@@ -16,6 +16,7 @@ from .errors import ContractViolation
 from .fault_localization import ASSOCIATION_METHOD, attach_localization
 from .network_policy import NETWORK_POLICY_CAUSE
 from .repository import report_evidence_ids
+from .service_changes import NO_BASELINE_LOGS, format_change_value
 from .sli import (
     apply_sli_assessment,
     describe_hop,
@@ -610,6 +611,17 @@ _MARKDOWN_LABELS: Dict[str, Dict[str, str]] = {
         "alert": "Alert",
         "causality_verified": "Causality verified",
         "call_path_hops": "Call-path hops, most plausible first",
+        "changes": "What else changed, closest before the regression first",
+        "changes_note": (
+            "Timing only. A change that began before the regression is a clue to "
+            "follow, not a proven cause."
+        ),
+        "change_before": "{seconds:.0f}s before the regression",
+        "change_after": "{seconds:.0f}s after the regression",
+        "change_together": "together with the regression",
+        "change_from": "from {onset}",
+        "change_no_baseline_logs": "no log lines in the baseline period",
+        "incomplete_changes": "Not compared, or compared with incomplete data",
         "root_cause": "Root cause",
         "no_root_cause": "No single root cause was proven.",
         "taxonomy_id": "Taxonomy ID",
@@ -662,6 +674,17 @@ _MARKDOWN_LABELS: Dict[str, Dict[str, str]] = {
         "alert": "Alert",
         "causality_verified": "인과관계 검증 여부",
         "call_path_hops": "호출 경로 구간 (가능성이 높은 순)",
+        "changes": "함께 바뀐 것 (악화 직전에 바뀐 순)",
+        "changes_note": (
+            "시점만 비교한 결과입니다. 악화보다 먼저 바뀐 것은 따라가 볼 단서이며 "
+            "증명된 원인이 아닙니다."
+        ),
+        "change_before": "악화 {seconds:.0f}초 전부터",
+        "change_after": "악화 {seconds:.0f}초 뒤부터",
+        "change_together": "악화와 동시에",
+        "change_from": "{onset}부터",
+        "change_no_baseline_logs": "기준 구간에 log 없음",
+        "incomplete_changes": "비교하지 못했거나 자료가 부족한 항목",
         "root_cause": "근본 원인",
         "no_root_cause": "단일 근본 원인이 증명되지 않았습니다.",
         "taxonomy_id": "원인 분류 ID",
@@ -709,6 +732,27 @@ _MARKDOWN_LABELS: Dict[str, Dict[str, str]] = {
     },
 }
 MARKDOWN_LANGUAGES = frozenset(_MARKDOWN_LABELS)
+
+
+def _change_line(change: Mapping[str, Any], text: Mapping[str, str]) -> str:
+    offset = change["onset_offset_seconds"]
+    if offset is None:
+        timing = text["change_from"].format(onset=change["onset_at"])
+    elif offset == 0:
+        timing = text["change_together"]
+    else:
+        key = "change_after" if offset > 0 else "change_before"
+        timing = text[key].format(seconds=abs(offset))
+    values = " → ".join(
+        format_change_value(change[key], change["unit"])
+        for key in ("baseline_value", "incident_value")
+    )
+    if NO_BASELINE_LOGS in change["reason_codes"]:
+        timing += f" ({text['change_no_baseline_logs']})"
+    return (
+        f"{change['service']} {change['change_id']}: {values}, {timing} "
+        f"[{change['evidence_id']}]"
+    )
 
 
 def render_markdown(report: Mapping[str, Any], *, language: str = "en") -> str:
@@ -778,6 +822,31 @@ def render_markdown(report: Mapping[str, Any], *, language: str = "en") -> str:
                 "",
             ]
         )
+        # Reports written before changes were collected do not carry these fields.
+        changes = assessment.get("changes", [])
+        incomplete = assessment.get("incomplete_changes", [])
+        if changes or incomplete:
+            lines.extend(
+                [
+                    f"## {text['changes']}",
+                    "",
+                    text["changes_note"],
+                    "",
+                    *_markdown_list(
+                        [_change_line(item, text) for item in changes],
+                        empty=text["none"],
+                    ),
+                    "",
+                ]
+            )
+        if incomplete:
+            lines.extend(
+                [
+                    f"{text['incomplete_changes']}:",
+                    *_markdown_list(incomplete, empty=text["none"]),
+                    "",
+                ]
+            )
     lines.extend([f"## {text['root_cause']}", ""])
     if report["root_cause"] is None:
         lines.append(text["no_root_cause"])

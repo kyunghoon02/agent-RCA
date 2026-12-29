@@ -52,10 +52,62 @@
             "restart_count_delta": {"type": "string", "minLength": 10, "maxLength": 2000}
           }
         },
+        "signals": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 10,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["signal_id", "query", "unit", "direction", "minimum_change"],
+            "properties": {
+              "signal_id": {"$ref": "#/$defs/changeId"},
+              "query": {"type": "string", "minLength": 10, "maxLength": 2000},
+              "unit": {"enum": ["ratio", "count", "bytes", "seconds", "milliseconds", "per_second"]},
+              "direction": {"enum": ["increase", "decrease"]},
+              "minimum_change": {"type": "number", "exclusiveMinimum": 0},
+              "minimum_change_ratio": {"type": "number", "minimum": 0},
+              "minimum_samples": {"type": "integer", "minimum": 1, "maximum": 1000}
+            }
+          }
+        },
         "step_seconds": {"type": "integer", "minimum": 5, "maximum": 300},
         "max_samples_per_query": {"type": "integer", "minimum": 100, "maximum": 10000},
         "minimum_aligned_samples": {"type": "integer", "minimum": 3, "maximum": 1000},
         "maximum_time_lag": {"type": "integer", "minimum": 0, "maximum": 20}
+      }
+    },
+    "logs": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["labels", "patterns"],
+      "properties": {
+        "labels": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["namespace", "service"],
+          "properties": {
+            "namespace": {"type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"},
+            "service": {"type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"},
+            "cluster": {"type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"}
+          }
+        },
+        "patterns": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 10,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["pattern_id", "match"],
+            "properties": {
+              "pattern_id": {"$ref": "#/$defs/changeId"},
+              "match": {"type": "string", "minLength": 1, "maxLength": 500}
+            }
+          }
+        },
+        "minimum_matches": {"type": "integer", "minimum": 1},
+        "minimum_rate_ratio": {"type": "number", "exclusiveMinimum": 1}
       }
     },
     "collection": {
@@ -152,10 +204,12 @@
       "else": {
         "properties": {
           "sli": false,
+          "logs": false,
           "prometheus": {
             "properties": {
               "labels": {"properties": {"cluster": false}},
-              "workload_queries": false
+              "workload_queries": false,
+              "signals": false
             }
           },
           "profiles": {
@@ -172,6 +226,7 @@
     }
   ],
   "$defs": {
+    "changeId": {"type": "string", "pattern": "^[a-z][a-z0-9_-]{2,63}$"},
     "apiRef": {
       "type": "object",
       "additionalProperties": false,
