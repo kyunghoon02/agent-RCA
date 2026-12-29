@@ -78,6 +78,10 @@
       "type": "integer",
       "minimum": 0,
       "maximum": 16
+    },
+    "own_incident_relations": {
+      "description": "Present when only relations derived from this Incident's Evidence are traversed.",
+      "const": true
     }
   }
 }

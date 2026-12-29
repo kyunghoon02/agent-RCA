@@ -1198,6 +1198,7 @@ class Neo4jStateGraphRepository:
               relation_id: $relation_id,
               relation_key: $relation_key,
               relation_type: $relation_type,
+              reference_key: $reference_key,
               projector: $projector,
               source_entity_id: $source_entity_id,
               destination_entity_id: $destination_entity_id,
@@ -1211,6 +1212,7 @@ class Neo4jStateGraphRepository:
             relation_id=relation["relation_id"],
             relation_key=relation["relation_key"],
             relation_type=relation["relation_type"],
+            reference_key=relation["reference_key"],
             projector=relation["projector"],
             source_entity_id=relation["source_entity_id"],
             destination_entity_id=relation["destination_entity_id"],
@@ -1371,6 +1373,10 @@ class Neo4jStateGraphRepository:
                         size($relation_types) = 0
                         OR relation.relation_type IN $relation_types
                       )
+                      AND (
+                        $reference_suffix = ''
+                        OR relation.reference_key ENDS WITH $reference_suffix
+                      )
                       AND relation.valid_from <= $window_end
                       AND (
                         relation.valid_to IS NULL
@@ -1402,6 +1408,7 @@ class Neo4jStateGraphRepository:
                     visited_entity_ids=sorted(visited),
                     domains=list(scope.domains),
                     relation_types=list(scope.relation_types),
+                    reference_suffix=scope.relation_reference_suffix,
                     window_start=window_start,
                     window_end=window_end,
                     result_limit=remaining + len(visited),

@@ -5,6 +5,7 @@ import json
 import os
 import unittest
 import uuid
+from dataclasses import replace
 from datetime import datetime, timezone
 
 from incident_platform.errors import ContractViolation
@@ -235,7 +236,7 @@ class Neo4jStateGraphLiveContractTests(unittest.TestCase):
             "source_entity_id": self._source["entity_id"],
             "relation_type": "CALLS",
             "destination_entity_id": self._destination["entity_id"],
-            "reference_key": "api-contract",
+            "reference_key": f"api-contract@{self._incident_id}",
             "projector": "neo4j-contract-projector",
         }
         relation_key = stable_graph_id("relkey", relation_identity)
@@ -343,6 +344,11 @@ class Neo4jStateGraphLiveContractTests(unittest.TestCase):
         self.assertEqual(len(localized.entities), 2)
         self.assertEqual(localized.paths[-1].relation_types, ("CALLS",))
         self.assertIn(self._evidence_ids[3], localized.evidence_ids)
+        for incident_id, entity_count in ((self._incident_id, 2), ("inc-another-one", 1)):
+            own = repository.find_state_paths(
+                replace(scope, incident_id=incident_id, own_incident_relations=True)
+            )
+            self.assertEqual(len(own.entities), entity_count)
 
         pin = repository.pin_incident_history(
             scope,
