@@ -144,9 +144,18 @@ credential과 개인정보를 redaction한 `log-pattern` EvidenceItem을 반환�
 - 원본 log는 Loki retention에 남기고 Graph에는 저장하지 않는다.
 - 로그가 없다는 사실과 LogsProvider 실패를 구분한다.
 
-현재 특수 목적 `LokiKernelOOMProvider`는 Alloy가 read-only host journal에서 수집한
-`CONSTRAINT_MEMCG` kernel OOM만 Loki query API로 읽는다. 일반 application log pattern
-adapter는 후속 범위다.
+`LogCountProvider`는 1.1.0 어댑터의 `logs`가 있을 때 `logs` collector로 동작한다. 서비스의 전체 줄
+수, 등록된 정규식과 오류 이름별 일치 수를 `count_over_time` metric query로만 조회하므로 log 원문은
+응답에 들어오지 않는다. 오류 이름은 `Error`나 `Exception`으로 끝나는 식별자만 추출한다. 서비스마다
+`service-logs-v1` Evidence 하나를 만든다. 전체 줄 수가 0이면 일치가 없는 것과 구분해
+`NO_LOG_LINES`로 남긴다. 어댑터의 `prometheus.signals`는 같은 방식으로 `prometheus-signals`
+collector가 `service-signals-v1` Evidence로 만든다. 둘 다 SLI와 같은 기준 구간을 쓰고
+([service_changes.py](../src/incident_platform/service_changes.py)), 한 조회의 실패는 나머지를 유지한
+`PARTIAL`이다. `ServiceChangeEvidenceProjector`는 달라진 항목이 있을 때만 시작 시각의
+`SERVICE_CHANGE` Event를 만들어 `recent_change_evidence_ids`에 들어가게 한다.
+
+특수 목적 `LokiKernelOOMProvider`는 Alloy가 read-only host journal에서 수집한
+`CONSTRAINT_MEMCG` kernel OOM만 Loki query API로 읽는다.
 
 - 먼저 Kubernetes API에서 exact Service root로 파생된 Pod name/UID를 bounded list하고,
   그 UID regex를 Loki stream selector에 넣는다.

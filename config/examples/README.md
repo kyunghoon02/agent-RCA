@@ -110,6 +110,34 @@ OOMKilled, image pull failure, missing ConfigMap 증명 조건을 만족할 때�
 `incident_platform_agent_model_enabled`를 `false`로 바꾼다. 배포가 worker에 이 값을 설정하고
 API key를 요구하지 않는다.
 
+## 상태 지표와 log
+
+두 항목은 선택이다. 적어 두면 장애 전 기준 구간과 비교해, 달라진 것만 Report의 `함께 바뀐 것`에
+악화 시작과의 시차와 함께 나온다. 악화보다 먼저 바뀐 것부터, 가까운 순서로 적는다. 진입점 서비스와,
+KRCA가 고른 하위 서비스(최대 3개)를 비교한다. 시점만 비교하므로 원인으로 확정하지 않는다.
+
+**`prometheus.signals`** (최대 10개)는 서비스마다 시계열 하나를 돌려주는 PromQL이다. instance가
+여럿이면 `max by (namespace, service)`처럼 합친다.
+
+| 항목 | 의미 |
+|---|---|
+| `direction` | 나빠지는 방향. `increase` 또는 `decrease` |
+| `minimum_change`, `minimum_change_ratio` | 기준값에서 이만큼 벗어나야 변화로 본다. 둘 중 큰 쪽을 쓴다 |
+| `minimum_samples` | 연속으로 벗어나야 하는 표본 수. 기본 4. 재시작처럼 한 번이면 충분한 것은 1 |
+
+**`logs`** 는 Loki에서 횟수만 센다. log 원문은 요청하지 않으므로 Evidence, Report와 모델에 들어가지
+않는다.
+
+- `labels`는 Loki stream label의 이름이다. `service` label 값은 어댑터의 서비스 이름과 같아야 한다.
+- `patterns`(최대 10개)의 `match`는 RE2 정규식이다. 맞는 줄 수를 센다.
+- `TimeoutError`, `java.net.ConnectException`처럼 `Error`나 `Exception`으로 끝나는 이름은 적지 않아도
+  센다. 한 줄에서 첫 번째 이름만 쓰고, 많이 늘어난 5개까지 남긴다. 끄려면 `error_names: false`로 둔다.
+- 장애 구간에 `minimum_matches`번 이상 나오고 분당 횟수가 기준의 `minimum_rate_ratio`배 이상이면
+  변화로 본다.
+- worker에 `LOKI_BASE_URL`이 필요하다. 인증이 필요한 Loki는 지원하지 않는다.
+
+조회하지 못했거나 비교할 표본이 없는 항목은 정상으로 보지 않고 `부족한 근거`에 남긴다.
+
 ## 정책 조정
 
 `sli` 값은 초기 기본값이며 실제 장애로 보정되지 않았다. `onset_lead_seconds`는 Alert의

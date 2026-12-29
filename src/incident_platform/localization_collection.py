@@ -16,6 +16,8 @@ LOCALIZATION_COLLECTORS = frozenset(
         "kubernetes",
         "prometheus",
         "prometheus-workload",
+        "prometheus-signals",
+        "logs",
         "loki-kernel-oom",
         "deployment",
         "hubble",

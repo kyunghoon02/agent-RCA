@@ -27,6 +27,7 @@ COLLECTOR_NAMES = frozenset(
     {
         "prometheus",
         "prometheus-api",
+        "prometheus-signals",
         "prometheus-workload",
         "loki-kernel-oom",
         "logs",

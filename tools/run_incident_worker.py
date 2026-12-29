@@ -63,6 +63,7 @@ from incident_platform.projectors import (
     NetworkPolicyPathEvidenceProjector,
     PrometheusMetricEvidenceProjector,
     PrometheusWorkloadMetricEvidenceProjector,
+    ServiceChangeEvidenceProjector,
     SLIEntrypointEvidenceProjector,
 )
 from incident_platform.providers.change import DeploymentHistoryProvider
@@ -91,6 +92,7 @@ from incident_platform.resolution import (
     ResolvedIncidentLocalizationService,
     ServiceToEntityResolver,
 )
+from incident_platform.sli import SLIAssessmentRequest
 
 
 UTC = timezone.utc
@@ -234,7 +236,9 @@ class IncidentWorkerRuntimeConfig:
             ),
             prometheus_base_url=_required_environment("PROMETHEUS_BASE_URL"),
             loki_base_url=(
-                _required_environment("LOKI_BASE_URL") if kubernetes_enabled else ""
+                _required_environment("LOKI_BASE_URL")
+                if kubernetes_enabled
+                else os.environ.get("LOKI_BASE_URL", "").strip()
             ),
             hubble_server=(
                 _required_environment("HUBBLE_SERVER") if kubernetes_enabled else ""
@@ -461,8 +465,14 @@ class ProfileAwareIncidentCollectionService:
         prometheus_client: PrometheusHTTPAPI,
         krca_config: KRCARuntimeConfig,
         *,
+        loki_client: LokiHTTPAPI | None = None,
+        provider_timeout_seconds: float = 20.0,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
+        if krca_config.logs is not None and loki_client is None:
+            raise ValueError("the adapter declares logs, so LOKI_BASE_URL is required")
+        self._loki_client = loki_client
+        self._provider_timeout_seconds = provider_timeout_seconds
         self._clock = clock
         self._repository = repository
         self._base_specs = base_specs
@@ -503,6 +513,7 @@ class ProfileAwareIncidentCollectionService:
                     ),
                 )
             )
+            specs.extend(self._change_specs(sli))
         service = IncidentCollectionService(
             self._repository,
             CollectorOrchestrator(tuple(specs)),
@@ -513,6 +524,32 @@ class ProfileAwareIncidentCollectionService:
             work_repository=work_repository,
             scope=scope,
             observed_at=observed_at,
+        )
+
+    def _change_specs(
+        self, sli: SLIAssessmentRequest | None
+    ) -> tuple[CollectorSpec, ...]:
+        """Compare declared metrics and logs over the same interval as the SLI."""
+
+        if sli is None:
+            return ()
+        providers: dict[str, Any] = {}
+        if self._krca_config.signals:
+            providers["prometheus-signals"] = self._krca_config.signal_provider(
+                self._prometheus_client, sli
+            )
+        if self._krca_config.logs is not None:
+            assert self._loki_client is not None
+            providers["logs"] = self._krca_config.log_provider(self._loki_client, sli)
+        return tuple(
+            CollectorSpec(
+                name,
+                provider,
+                timeout_seconds=self._provider_timeout_seconds,
+                max_attempts=2,
+                request_window=self._krca_config.sli_window(sli),
+            )
+            for name, provider in providers.items()
         )
 
     def _rooted_specs(self, scope: ResourceScope) -> tuple[CollectorSpec, ...]:
@@ -573,7 +610,10 @@ class ProfileAwareIncidentCollectionService:
         )
         specs = tuple(
             spec
-            for spec in self._rooted_specs(scope)
+            for spec in (
+                *self._rooted_specs(scope),
+                *self._change_specs(self._krca_config.sli_request(profile, incident)),
+            )
             if spec.name in LOCALIZATION_COLLECTORS
         )
         return CollectorOrchestrator(specs).collect(
@@ -731,6 +771,8 @@ def build_collection_service(
         tuple(specs[name] for name in _COLLECTOR_ORDER if name in specs),
         prometheus_client,
         krca_config,
+        loki_client=LokiHTTPAPI(config.loki_base_url) if config.loki_base_url else None,
+        provider_timeout_seconds=config.provider_timeout_seconds,
     )
 
 
@@ -1134,6 +1176,7 @@ def build_worker(config: IncidentWorkerRuntimeConfig) -> IncidentWorker:
             PrometheusMetricEvidenceProjector(),
             PrometheusWorkloadMetricEvidenceProjector(),
             KRCAPIEdgeEvidenceProjector(),
+            ServiceChangeEvidenceProjector(),
             SLIEntrypointEvidenceProjector(),
         ),
         own_incident_relations=not config.kubernetes_enabled,

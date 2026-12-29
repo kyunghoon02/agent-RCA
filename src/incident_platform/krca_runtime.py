@@ -18,7 +18,15 @@ from .providers.krca_metrics import (
     PrometheusAPIFeatureProvider,
     PrometheusAPIFeatureQuerySpec,
 )
-from .providers.prometheus import PrometheusRangeClient
+from .providers.prometheus import PrometheusQuerySpec, PrometheusRangeClient
+from .providers.service_changes import (
+    LogCountClient,
+    LogCountProvider,
+    LogQuerySpec,
+    PrometheusSignalProvider,
+    SignalSpec,
+)
+from .service_changes import LogPattern, LogPolicy, SignalPolicy
 from .sli import SLIAssessmentPolicy, SLIAssessmentRequest
 
 
@@ -70,6 +78,8 @@ class KRCARuntimeConfig:
     profiles: Tuple[KRCARuntimeProfile, ...]
     sli_policy: Optional[SLIAssessmentPolicy] = None
     workload_queries: Optional[KRCAWorkloadQueries] = None
+    signals: Tuple[SignalSpec, ...] = ()
+    logs: Optional[LogQuerySpec] = None
 
     @property
     def service_names(self) -> Tuple[str, ...]:
@@ -105,6 +115,27 @@ class KRCARuntimeConfig:
             max_edges=self.collection.max_edges,
             max_queries=self.collection.max_queries,
             sli=sli,
+        )
+
+    def signal_provider(
+        self, client: PrometheusRangeClient, sli: SLIAssessmentRequest
+    ) -> PrometheusSignalProvider:
+        return PrometheusSignalProvider(
+            client, self.signals, sli, cluster_id=self.cluster_id
+        )
+
+    def log_provider(
+        self, client: LogCountClient, sli: SLIAssessmentRequest
+    ) -> LogCountProvider:
+        if self.logs is None:
+            raise ContractViolation("the adapter declares no logs")
+        return LogCountProvider(
+            client,
+            self.logs,
+            sli,
+            cluster_id=self.cluster_id,
+            step_seconds=self.query_spec.step_seconds,
+            max_samples=self.query_spec.max_samples_per_query,
         )
 
     def sli_request(
@@ -207,7 +238,58 @@ def load_krca_runtime_config(path: Path) -> KRCARuntimeConfig:
         workload_queries=(
             KRCAWorkloadQueries(**workload_raw) if workload_raw is not None else None
         ),
+        signals=_signals(prometheus.get("signals", ()), query_spec),
+        logs=_logs(raw["logs"], raw["cluster_id"]) if "logs" in raw else None,
     )
+
+
+def _signals(
+    raw: Sequence[Mapping[str, Any]], query_spec: PrometheusAPIFeatureQuerySpec
+) -> Tuple[SignalSpec, ...]:
+    signal_ids = [str(item["signal_id"]) for item in raw]
+    if len(signal_ids) != len(set(signal_ids)):
+        raise ContractViolation("service signal_id values must be unique")
+    try:
+        return tuple(
+            SignalSpec(
+                policy=SignalPolicy(
+                    **{key: value for key, value in item.items() if key != "query"}
+                ),
+                query=PrometheusQuerySpec(
+                    query_id=str(item["signal_id"]),
+                    expression_template=str(item["query"]),
+                    namespace_label=query_spec.namespace_label,
+                    resource_label=query_spec.service_label,
+                    step_seconds=query_spec.step_seconds,
+                    max_samples=query_spec.max_samples_per_query,
+                    maximum_scope_slots=query_spec.maximum_scope_slots,
+                    cluster_label=query_spec.cluster_label,
+                    cluster_id=query_spec.cluster_id,
+                ),
+            )
+            for item in raw
+        )
+    except ValueError as error:
+        raise ContractViolation(f"service signal is invalid: {error}") from error
+
+
+def _logs(raw: Mapping[str, Any], cluster_id: str) -> LogQuerySpec:
+    labels = raw["labels"]
+    limits = {
+        key: raw[key] for key in ("minimum_matches", "minimum_rate_ratio") if key in raw
+    }
+    try:
+        return LogQuerySpec(
+            namespace_label=str(labels["namespace"]),
+            service_label=str(labels["service"]),
+            patterns=tuple(LogPattern(**item) for item in raw.get("patterns", ())),
+            policy=LogPolicy(**limits),
+            count_error_names=bool(raw.get("error_names", True)),
+            cluster_label=labels.get("cluster"),
+            cluster_id=str(cluster_id) if labels.get("cluster") else None,
+        )
+    except ValueError as error:
+        raise ContractViolation(f"log configuration is invalid: {error}") from error
 
 
 def _sli_policy(

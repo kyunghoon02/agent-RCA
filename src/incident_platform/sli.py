@@ -26,6 +26,7 @@ from .krca import (
     KRCADrilldownPolicy,
 )
 from .repository import context_evidence_ids
+from .service_changes import missing_changes, reported_changes
 
 
 SLI_ASSESSMENT_VERSION = "sli-edge-v1"
@@ -338,7 +339,11 @@ def assess_sli(
     else:
         outcome = "TIED_HOPS" if len(tied) > 1 else "ASSOCIATED_HOP"
 
-    missing = _missing_evidence(outcome, impact, hops)
+    compared = [item for item in evidence if item["evidence_id"] in allowed]
+    changes = reported_changes(
+        incident, compared, regression_onset=impact["onset_at"]
+    )
+    missing = [*_missing_evidence(outcome, impact, hops), *missing_changes(compared)]
     return {
         "outcome": outcome,
         "alert_name": first["alert_name"],
@@ -349,10 +354,16 @@ def assess_sli(
         "impact": impact,
         "leading_services": sorted(tied),
         "hops": hops,
-        "evidence_ids": [item["evidence_id"] for item in items],
+        "evidence_ids": sorted(
+            {
+                *(item["evidence_id"] for item in items),
+                *(change["evidence_id"] for change in changes),
+            }
+        ),
         "missing_evidence": missing,
         "policy": asdict(policy),
         "causality_verified": False,
+        "changes": changes,
     }
 
 
@@ -653,7 +664,13 @@ def sli_hypotheses(
                     assessment, context, assessment["entrypoint"]["service"]
                 ),
                 "unresolved",
-                assessment["evidence_ids"],
+                # A change elsewhere is listed separately; it does not support this.
+                [
+                    evidence_id
+                    for evidence_id in assessment["evidence_ids"]
+                    if evidence_id
+                    not in {item["evidence_id"] for item in assessment["changes"]}
+                ],
                 assessment["missing_evidence"],
             )
         )

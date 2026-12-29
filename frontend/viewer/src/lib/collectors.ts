@@ -31,6 +31,10 @@ export const COLLECTOR_CATALOG: Record<string, Omit<CollectorDescriptor, "collec
     label: "Prometheus Workload",
     description: "Per-workload memory, restart and saturation series for the incident window.",
   },
+  "prometheus-signals": {
+    label: "Service Signals",
+    description: "Runtime metrics from the service adapter compared with their baseline.",
+  },
   "loki-kernel-oom": {
     label: "Loki Kernel OOM",
     description: "Kernel memcg OOM-kill log patterns corroborating Pod termination.",
@@ -41,7 +45,7 @@ export const COLLECTOR_CATALOG: Record<string, Omit<CollectorDescriptor, "collec
   },
   logs: {
     label: "Logs",
-    description: "Bounded log pattern matches from the configured log Provider.",
+    description: "How often declared patterns and error names matched, never the lines.",
   },
   trace: {
     label: "Traces",
