@@ -546,7 +546,7 @@ class ProfileAwareIncidentCollectionService:
                 name,
                 provider,
                 timeout_seconds=self._provider_timeout_seconds,
-                max_attempts=2,
+                max_attempts=1,  # These providers retry each query themselves.
                 request_window=self._krca_config.sli_window(sli),
             )
             for name, provider in providers.items()

@@ -48,6 +48,7 @@ from .proof_binding import bound_root_proof
 from .reporting import render_markdown
 from .repository import IncidentRepository, context_evidence_ids
 from .root_cause_taxonomy import ROOT_CAUSE_IDS, RootCauseId
+from .service_changes import is_change_evidence
 from .network_policy import NETWORK_POLICY_CAUSE
 from .stategraph import stable_graph_id
 
@@ -1019,6 +1020,10 @@ observation that would confirm or reject each hypothesis. The status rules
 above are unchanged, so an explanation without inspected positive Evidence is
 unresolved, and a localization candidate is never by itself supporting Evidence
 for a cause.
+Evidence whose facts.feature_set is service-signals-v1 or service-logs-v1 only
+shows that a runtime metric or a log count changed at a time. Use it to choose
+what to explain and what to verify next, and describe it in the summary, but
+never list its Evidence ID in supporting_evidence_ids.
 Every field ending in _ko is the Korean translation of the field it is named
 after: summary_ko of summary, and each _ko array of its English array with the
 same number of items in the same order. Write the English field first and
@@ -1066,6 +1071,7 @@ def _agent_input(invocation: AgentInvocation) -> str:
             "inspect_before_citation": True,
             "evidence_tool_uses_candidate_refs": True,
             "references_are_not_evidence": True,
+            "service_change_evidence_is_never_support": True,
             "read_only": True,
             "allowed_root_cause_ids": list(ROOT_CAUSE_IDS),
             "allowed_claim_entity_ids": allowed_claim_entity_ids,
@@ -1211,6 +1217,15 @@ class EvidenceGate:
             raise EvidenceGateViolation(
                 "GATE_HYPOTHESIS_SUPPORT_MISSING",
                 "Supported or competing Agent hypotheses require supporting Evidence",
+            )
+
+        change_evidence = {
+            item["evidence_id"] for item in evidence if is_change_evidence(item)
+        }
+        if any(change_evidence & set(claim["supporting_evidence_ids"]) for claim in claims):
+            raise EvidenceGateViolation(
+                "GATE_CHANGE_EVIDENCE_AS_SUPPORT",
+                "Agent cited a service change, which only shows timing, as support",
             )
 
         root_cause = candidate["root_cause"]

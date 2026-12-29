@@ -45,12 +45,14 @@ prometheus:
   maximum_time_lag: 5
 
 # Optional; needs LOKI_BASE_URL. Matches are counted inside Loki and lines are never
-# read. Error names such as TimeoutError are counted without being declared.
+# read, so a Report shows the pattern_id and how often it matched.
 # logs:
 #   labels: {namespace: namespace, service: service}
 #   patterns:
 #     - pattern_id: connection-refused
 #       match: "(?i)connection refused"
+#     - pattern_id: any-error
+#       match: '(?:Exception|Error)\b'
 #   minimum_matches: 5      # Fewer matches than this are ignored.
 #   minimum_rate_ratio: 3   # How many times the baseline rate counts as a change.
 

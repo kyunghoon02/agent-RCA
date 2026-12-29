@@ -12,6 +12,20 @@ from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_ope
 from ..errors import PermanentProviderError, RetryableProviderError
 
 
+# Error codes that Prometheus and Loki document. They end up in Reports, so any other
+# content of the field is replaced rather than repeated.
+_QUERY_ERROR_TYPES = frozenset(
+    {"bad_data", "canceled", "execution", "internal", "not_found", "timeout", "unavailable"}
+)
+
+
+def query_error_type(payload: Mapping[str, Any]) -> str:
+    """Name why a query failed, without passing on text from the response."""
+
+    value = payload.get("errorType")
+    return value if isinstance(value, str) and value in _QUERY_ERROR_TYPES else "unknown"
+
+
 class ProviderNotFound(PermanentProviderError):
     """A scoped provider resource does not exist."""
 

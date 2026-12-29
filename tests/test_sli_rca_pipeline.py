@@ -254,11 +254,15 @@ class AssociationClaimingRunner:
     def __init__(self, *, root_cause=False):
         self.root_cause = root_cause
 
+    @staticmethod
+    def cites(facts):
+        return "sli_assessment" in facts
+
     def run(self, invocation):
         evidence_id = next(
             item["evidence_id"]
             for item in invocation.evidence
-            if "sli_assessment" in item["facts"]
+            if self.cites(item["facts"])
             and item["evidence_id"] in invocation.tool_runtime.context_evidence_ids
         )
         invocation.tool_runtime.inspect_evidence(evidence_id)

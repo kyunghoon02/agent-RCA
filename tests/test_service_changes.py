@@ -6,7 +6,8 @@ import json
 import re
 import tempfile
 import unittest
-from datetime import datetime
+from dataclasses import replace
+from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
@@ -18,11 +19,13 @@ from incident_platform.errors import (
     PermanentProviderError,
     RetryableProviderError,
 )
+from incident_platform.evidence import format_time
 from incident_platform.krca_runtime import load_krca_runtime_config
 from incident_platform.providers.loki import LokiHTTPAPI
 from incident_platform.providers.prometheus import PrometheusRangeResult
 from incident_platform.reporting import render_markdown
 from incident_platform.service_changes import (
+    CHANGE_FEATURE_SETS,
     ComparisonWindow,
     LogPattern,
     LogPolicy,
@@ -37,6 +40,7 @@ from tests.test_sli_rca_pipeline import (
     ERROR_ALERT,
     ONSET,
     SERVICES,
+    AssociationClaimingRunner,
     FakePrometheus,
     alert_payload,
     failing,
@@ -47,6 +51,17 @@ from tests.test_sli_rca_pipeline import (
 STEP = 15
 WINDOW = ComparisonWindow(
     start=0.0, boundary=1200.0, end=1800.0, step_seconds=STEP, minimum_baseline_samples=40
+)
+# Also sent to a real Loki when this list changes: every entry must be valid RE2.
+SHARED_PATTERNS = (
+    "(?i)connection refused",
+    r"\b(?:[\w.$]+\.)?\w+(?:Exception|Error)\b",
+    r"^\[(?P<level>WARN|ERROR)\]\s+\S{3,40}?",
+    r"took [1-9]\d{3,} ?ms$",
+    r"[^]a-z\d\-]+x[]\[]",
+    r"\{\"level\":\"error\"\}|\x41{2}\tq\+\+",
+    "(?s:a.b)|시간 초과",
+    r"\Astart\B",
 )
 MEMORY = SignalPolicy("memory", "bytes", "increase", minimum_change=100.0)
 
@@ -94,11 +109,18 @@ class SignalComparisonTests(unittest.TestCase):
             (series(lambda _: 1, start=900), "NO_USABLE_BASELINE"),
             (series(lambda _: 1, end=1100), "NO_INCIDENT_SAMPLES"),
             ({}, "NO_USABLE_BASELINE"),
+            (
+                {**series(lambda _: 1, end=1185), 1500.0: 900.0},
+                "TOO_FEW_INCIDENT_SAMPLES",
+            ),
         ):
             change = compare_signal(MEMORY, samples, WINDOW)
             self.assertEqual(change["status"], "INSUFFICIENT_DATA")
             self.assertIn(reason, change["reason_codes"])
             self.assertIsNone(change["incident_value"])
+        once = SignalPolicy("restarts", "count", "increase", 1, minimum_samples=1)
+        change = compare_signal(once, {**series(lambda _: 0, end=1185), 1500.0: 1.0}, WINDOW)
+        self.assertEqual(change["status"], "CHANGED")
 
 
 class LogComparisonTests(unittest.TestCase):
@@ -134,6 +156,56 @@ class LogComparisonTests(unittest.TestCase):
         late = self.compare({1515.0: 9.0}, lines={1515.0: 9.0})
         self.assertEqual(late["status"], "CHANGED")
         self.assertEqual(late["reason_codes"], ["NO_BASELINE_LOG_LINES"])
+
+    def test_nothing_after_the_last_match_influences_the_report(self):
+        counts = {1515.0: 5.0, 1530.0: 1.0}
+        whole = self.compare(counts)
+        # The last match counts, although it is below the threshold of a single step.
+        noisy = self.compare({**series(lambda _: 1, start=STEP, end=1200), 1215.0: 40.0,
+                              **series(lambda _: 1, start=1230, end=1800), 1500.0: 90.0})
+        self.assertEqual(noisy["last_change_at"], "1970-01-01T00:30:00Z")
+        self.assertEqual(whole["last_change_at"], "1970-01-01T00:25:30Z")
+        self.assertEqual(whole["incident_value"], 12)
+        shorter = compare_log_counts(
+            "pattern", counts, self.lines, replace(WINDOW, end=1530.0), LogPolicy()
+        )
+        self.assertEqual(shorter, whole)
+
+    def test_a_spread_out_increase_still_has_an_onset(self):
+        window = ComparisonWindow(0.0, 65.0, 120.0, STEP, 4)
+        counts = {15.0: 1.0, 30.0: 1.0, 45.0: 1.0, 75.0: 2.0, 90.0: 2.0, 105.0: 2.0, 120.0: 2.0}
+        lines = dict.fromkeys(window.count_times(), 10.0)
+        for ratio, status in ((3, "UNCHANGED"), (2.5, "CHANGED")):
+            change = compare_log_counts(
+                "pattern", counts, lines, window, LogPolicy(minimum_rate_ratio=ratio)
+            )
+            self.assertEqual(change["status"], status)
+        # 60-75s crosses the boundary at 65s, so it belongs to neither side.
+        self.assertEqual(change["matches"], 6)
+        self.assertEqual(change["baseline_value"], 3)
+        self.assertEqual(change["onset_at"], "1970-01-01T00:01:15Z")
+
+    def test_only_steps_wholly_inside_the_window_count(self):
+        window = ComparisonWindow(4.0, 60.0, 118.0, STEP, 1)
+        self.assertEqual(window.count_times(), (30, 45, 60, 75, 90, 105))
+        self.assertEqual(ComparisonWindow(4.0, 8.0, 12.0, STEP, 1).count_times(), ())
+
+    def test_logs_that_stop_during_the_incident_are_not_normal(self):
+        change = self.compare({}, lines=series(lambda _: 10, start=STEP, end=1200))
+        self.assertEqual(change["status"], "INSUFFICIENT_DATA")
+        self.assertEqual(change["reason_codes"], ["NO_INCIDENT_LOG_LINES"])
+
+    def test_patterns_use_only_syntax_that_re2_shares(self):
+        for match in SHARED_PATTERNS:
+            self.assertEqual(LogPattern("pattern", match).match, match)
+        for match in (
+            r"(?<=a)b", r"a(?=b)", r"a(?!b)", r"(\w+)\1", r"(?P<a>b)(?P=a)", "a++",
+            "a{2}+", "(?>a)b", r"\p{L}+", r"end\Z", "[[:alpha:]]+", "a{,3}", "(?#note)a",
+            r"(?x)a b", r"\N{BULLET}", r"\u0041", "a{1001}",
+        ):
+            with self.subTest(match=match):
+                with self.assertRaisesRegex(ValueError, "RE2 and Python share"):
+                    LogPattern("pattern", match)
 
     def test_policies_reject_values_that_cannot_work(self):
         for match in ("(", ".*", "a|"):
@@ -233,8 +305,11 @@ class LokiCountTests(unittest.TestCase):
     def test_errors_keep_their_class(self):
         with self.assertRaises(RetryableProviderError):
             self.count({"status": "error", "errorType": "timeout"})
-        with self.assertRaises(PermanentProviderError):
-            self.count({"status": "error", "errorType": "bad_data"})
+        for error_type, shown in (
+            ("bad_data", "bad_data"), ("user@example.com", "unknown"), (["x"], "unknown"),
+        ):
+            with self.assertRaisesRegex(PermanentProviderError, f"failed: {shown}$"):
+                self.count({"status": "error", "errorType": error_type})
 
 
 class Telemetry(FakePrometheus):
@@ -253,6 +328,10 @@ class Telemetry(FakePrometheus):
                 found = self.signals.get(signal.policy.signal_id, {})
                 if isinstance(found, Exception):
                     raise found
+                if isinstance(found, list):  # Fails once per listed error, then works.
+                    if len(found) > 1:
+                        raise found.pop(0)
+                    found = found[0]
                 return PrometheusRangeResult(
                     tuple(
                         {
@@ -272,6 +351,10 @@ def quoted(service):
     return json.dumps(re.escape(service))[1:-1]
 
 
+def text_time(value):
+    return format_time(datetime.fromtimestamp(value, tz=timezone.utc))
+
+
 def sampled(value, *, start, end, step_seconds, **_):
     first, last = (
         datetime.fromisoformat(item.replace("Z", "+00:00")).timestamp()
@@ -286,31 +369,34 @@ def sampled(value, *, start, end, step_seconds, **_):
 
 
 class Loki:
-    """Counts per pattern; a line can never be returned."""
+    """Counts per pattern; a line can never be returned.
 
-    def __init__(self, counts, *, services=("app-server",), error=None):
+    As the real one does, it evaluates on multiples of the step whatever it is asked.
+    """
+
+    def __init__(self, counts, *, services=("app-server",), error=None, failing=""):
         self.counts, self.services, self.error = counts, services, error
+        self.failing = failing
         self.queries = []
 
-    def count_range(self, expression, **window):
+    def count_range(self, expression, *, start, end, step_seconds, **window):
         self.queries.append(expression)
-        if self.error is not None:
+        if self.error is not None and self.failing in expression:
             raise self.error
+        start, end = (
+            datetime.fromisoformat(item.replace("Z", "+00:00")).timestamp()
+            for item in (start, end)
+        )
+        window.update(
+            start=text_time(start // step_seconds * step_seconds),
+            end=text_time(-(-end // step_seconds) * step_seconds),
+            step_seconds=step_seconds,
+        )
         found = []
         for service in self.services:
             if quoted(service) not in expression:
                 continue
-            if "error_name" in expression:
-                named = {
-                    key.split(":", 1)[1]: value
-                    for key, value in self.counts.items()
-                    if key.startswith("error:")
-                }
-                found += [
-                    ({"service": service, "error_name": name}, value)
-                    for name, value in named.items()
-                ]
-            elif "|~" in expression:
+            if "|~" in expression:
                 found += [
                     ({"service": service}, value)
                     for key, value in self.counts.items()
@@ -326,7 +412,11 @@ class Loki:
 
 LOGS = {
     "labels": {"namespace": "namespace", "service": "service"},
-    "patterns": [{"pattern_id": "connection-refused", "match": "(?i)connection refused"}],
+    "patterns": [
+        {"pattern_id": "connection-refused", "match": "(?i)connection refused"},
+        {"pattern_id": "timeouts", "match": "TimeoutError"},
+        {"pattern_id": "handled", "match": "HandledError"},
+    ],
 }
 
 
@@ -372,8 +462,8 @@ class ServiceChangePipelineTests(standalone.StandaloneWorkerCase):
             Loki(
                 {
                     "(?i)connection refused": step(0, 4, onset=ONSET + 30),
-                    "error:java.net.ConnectException": step(0, 3, onset=ONSET - 30),
-                    "error:HandledError": step(2, 2),
+                    "TimeoutError": step(0, 3, onset=ONSET - 30),
+                    "HandledError": step(2, 2),
                 }
             ),
             logs=LOGS,
@@ -391,7 +481,7 @@ class ServiceChangePipelineTests(standalone.StandaloneWorkerCase):
         assessment = report["sli_assessment"]
         self.assertEqual(
             [item["change_id"] for item in assessment["changes"]],
-            ["error:java.net.ConnectException", "resident_memory", "connection-refused"],
+            ["timeouts", "resident_memory", "connection-refused"],
         )
         offsets = [item["onset_offset_seconds"] for item in assessment["changes"]]
         self.assertTrue(offsets[0] < 0 and offsets[1] < 0 < offsets[2], offsets)
@@ -434,7 +524,7 @@ class ServiceChangePipelineTests(standalone.StandaloneWorkerCase):
         )
         statuses = self.collected["collector_statuses"]
         self.assertEqual(statuses["prometheus-signals"], "PARTIAL")
-        self.assertEqual(statuses["logs"], "FAILED")
+        self.assertEqual(statuses["logs"], "PARTIAL")
         self.assertEqual(
             [item["change_id"] for item in report["sli_assessment"]["changes"]],
             ["process_restarts"],
@@ -442,13 +532,67 @@ class ServiceChangePipelineTests(standalone.StandaloneWorkerCase):
         limitations = " ".join(report["limitations"])
         self.assertIn("Collector logs was incomplete", limitations)
         self.assertIn("resident_memory: bad query", limitations)
+        missing = report["sli_assessment"]["missing_evidence"]
+        for change_id in ("resident_memory", "connection-refused", "timeouts", "handled"):
+            self.assertIn(f"Usable data for app-server {change_id}: QUERY_FAILED", missing)
+
+    def test_a_passing_error_is_retried_and_a_lasting_one_costs_only_itself(self):
+        busy = RetryableProviderError("provider HTTP request failed with status 503")
+        report = self.report(
+            {
+                "resident_memory": [busy, {"app-server": step(4e8, 9e8)}],
+                "process_restarts": busy,
+            },
+            Loki(
+                {"(?i)connection refused": step(0, 4)}, error=busy, failing="TimeoutError"
+            ),
+            logs=LOGS,
+        )
+        self.assertEqual(
+            {item["change_id"] for item in report["sli_assessment"]["changes"]},
+            {"resident_memory", "connection-refused"},
+        )
+        missing = " ".join(report["sli_assessment"]["missing_evidence"])
+        for change_id in ("process_restarts", "timeouts"):
+            self.assertIn(f"app-server {change_id}: QUERY_FAILED", missing)
+
+    def test_a_model_cannot_cite_a_change_as_support(self):
+        for feature_set in CHANGE_FEATURE_SETS:
+            with self.subTest(feature_set=feature_set):
+                runner = AssociationClaimingRunner()
+                runner.cites = lambda facts: facts.get("feature_set") == feature_set
+                localized = self.run_adapter(
+                    {"resident_memory": {"app-server": step(4e8, 9e8)}},
+                    Loki({"TimeoutError": step(0, 4)}),
+                    logs=LOGS,
+                )
+                result, report = self.analyze(localized, runner)
+                self.assertEqual(result["analysis_mode"], "deterministic")
+                run = self.incidents.get_agent_run(result["agent_run_id"])
+                self.assertEqual(run["reason_code"], "GATE_CHANGE_EVIDENCE_AS_SUPPORT")
+                self.assertEqual(len(report["sli_assessment"]["changes"]), 2)
+
+    def test_evidence_names_a_pattern_without_quoting_it(self):
+        logs = {**LOGS, "patterns": [{"pattern_id": "one-user", "match": "user@example.com"}]}
+        self.report({}, Loki({"user@example.com": step(0, 4)}), logs=logs)
+        stored = json.dumps(self.incidents.list_evidence(self.incident_id))
+        self.assertIn("|~ <one-user>", stored)
+        self.assertNotIn("user@example", stored)
+
+    def test_a_failed_collector_is_missing_evidence(self):
+        report = self.report({}, Loki({}, error=RuntimeError("bug")), logs=LOGS)
+        self.assertEqual(self.collected["collector_statuses"]["logs"], "FAILED")
+        self.assertIn(
+            "A comparison of the declared log patterns: collector logs FAILED",
+            report["sli_assessment"]["missing_evidence"],
+        )
 
     def test_only_counts_are_asked_of_loki(self):
         loki = Loki({})
         self.report({}, loki, logs=LOGS)
-        self.assertEqual(len(loki.queries), 3)
+        self.assertEqual(len(loki.queries), 4)
         for query in loki.queries:
-            self.assertRegex(query, r"^sum by \(service(, error_name)?\) \(count_over_time\(")
+            self.assertRegex(query, r"^sum by \(service\) \(count_over_time\(")
             self.assertIn('{namespace="app",service=~"^(?:app\\\\-server)$"}', query)
 
     def test_logs_need_an_endpoint(self):
@@ -503,11 +647,6 @@ class AdapterConfigurationTests(unittest.TestCase):
             path.write_text(yaml.safe_dump(raw), encoding="utf-8")
             return load_krca_runtime_config(path)
 
-    def test_error_names_are_counted_unless_switched_off(self):
-        self.assertTrue(self.load(lambda raw: None).logs.count_error_names)
-        off = self.load(lambda raw: raw["logs"].update(error_names=False))
-        self.assertFalse(off.logs.count_error_names)
-
     def test_invalid_declarations_fail_when_loading(self):
         signals = "prometheus", "signals"
 
@@ -520,7 +659,8 @@ class AdapterConfigurationTests(unittest.TestCase):
             (signal(direction="sideways"), "direction"),
             (lambda raw: raw["logs"]["patterns"][0].update(match="("), "regex"),
             (lambda raw: raw["logs"]["patterns"][0].update(match=".*"), "every line"),
-            (lambda raw: raw["logs"].update(patterns=[], error_names=False), "needs a pattern"),
+            (lambda raw: raw["logs"].pop("patterns"), "patterns"),
+            (lambda raw: raw["logs"].update(patterns=[]), "logs"),
             (lambda raw: raw["logs"]["labels"].update(service="namespace"), "distinct"),
         ):
             with self.subTest(message=message):

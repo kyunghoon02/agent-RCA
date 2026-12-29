@@ -342,7 +342,24 @@ export interface RcaReport {
   sli_assessment?: {
     evidence_ids: string[];
     hops: { evidence_ids: string[] }[];
+    /** Absent on Reports written before changes were collected. */
+    changes?: ServiceChange[];
   };
+}
+
+/** A runtime metric or log count that changed around the regression; timing only. */
+export interface ServiceChange {
+  service: string;
+  source: "prometheus" | "logs";
+  change_id: string;
+  unit: string;
+  baseline_value: number;
+  incident_value: number;
+  onset_at: string;
+  /** Negative when the change began before the regression; null without its onset. */
+  onset_offset_seconds: number | null;
+  reason_codes: string[];
+  evidence_id: string;
 }
 
 export interface ReportBundle {
@@ -391,6 +408,7 @@ export interface AgentRunAudit {
     | "GATE_ENTITY_OUT_OF_SCOPE"
     | "GATE_HYPOTHESIS_RANK_INVALID"
     | "GATE_HYPOTHESIS_SUPPORT_MISSING"
+    | "GATE_CHANGE_EVIDENCE_AS_SUPPORT"
     | "GATE_ROOT_LEADING_MISMATCH"
     | "GATE_PROOF_INSUFFICIENT"
     | "GATE_CONCLUSIVE_ROOT_MISSING"
