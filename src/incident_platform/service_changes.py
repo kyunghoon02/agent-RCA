@@ -59,14 +59,61 @@ _SHARED_TOKEN = re.compile(
 )
 
 
-def _uses_shared_syntax(pattern: str) -> bool:
+_ZERO_WIDTH = frozenset({"^", "$", r"\b", r"\B", r"\A"})
+
+
+def _shared_tokens(pattern: str) -> Optional[List[str]]:
+    """Split a pattern into tokens, or return None at syntax that is not shared."""
+
+    tokens = []
     position = 0
     while position < len(pattern):
         token = _SHARED_TOKEN.match(pattern, position)
         if token is None:
-            return False
+            return None
+        tokens.append(token.group())
         position = token.end()
-    return True
+    return tokens
+
+
+def _always_reads(tokens: Sequence[str]) -> bool:
+    """Whether every match of a valid pattern reads at least one character.
+
+    This looks at the structure only. Trying the pattern instead could backtrack for
+    longer than anyone waits.
+    """
+
+    # For each open group: whether its finished alternatives read, and whether each
+    # item of the current alternative does.
+    groups: List[Tuple[List[bool], List[bool]]] = [([], [])]
+    quantified = False
+    for token in tokens:
+        alternatives, items = groups[-1]
+        is_quantifier = token[0] in "*+?{"
+        if is_quantifier:
+            # A second one, as in "a+?", only makes the first one lazy.
+            if not quantified and (token in ("*", "?") or token.startswith("{0")):
+                items[-1] = False
+        elif token == ")":
+            groups.pop()
+            groups[-1][1].append(all([*alternatives, any(items)]))
+        elif token == "|":
+            alternatives.append(any(items))
+            items.clear()
+        elif token[0] == "(":
+            if not token.endswith(")"):  # "(?i)" sets flags without opening a group.
+                groups.append(([], []))
+        else:
+            items.append(token not in _ZERO_WIDTH)
+        quantified = is_quantifier
+    alternatives, items = groups[0]
+    return all([*alternatives, any(items)])
+
+
+def _exact(value: float) -> Fraction:
+    """The decimal number that a float is written as, so that 0.1 + 0.2 is 0.3."""
+
+    return Fraction(str(value))
 
 
 @dataclass(frozen=True)
@@ -94,13 +141,14 @@ class SignalPolicy:
         if self.minimum_samples < 1:
             raise ValueError("service signal minimum_samples must be positive")
 
-    def threshold(self, baseline: float) -> float:
-        change = max(self.minimum_change, abs(baseline) * self.minimum_change_ratio)
+    def threshold(self, baseline: Fraction) -> Fraction:
+        change = max(
+            _exact(self.minimum_change),
+            abs(baseline) * _exact(self.minimum_change_ratio),
+        )
         return baseline + change if self.direction == "increase" else baseline - change
 
-    def breached(self, value: float, threshold: float) -> bool:
-        if math.isclose(value, threshold, rel_tol=1e-9):
-            return True  # 0.1 + 0.2 must reach a threshold of 0.3.
+    def breached(self, value: Fraction, threshold: Fraction) -> bool:
         return value >= threshold if self.direction == "increase" else value <= threshold
 
 
@@ -114,17 +162,21 @@ class LogPattern:
     def __post_init__(self) -> None:
         if not _CHANGE_ID.fullmatch(self.pattern_id):
             raise ValueError("invalid log pattern_id")
-        if not _uses_shared_syntax(self.match):
+        tokens = _shared_tokens(self.match)
+        if tokens is None:
             raise ValueError(
                 f"log pattern {self.pattern_id} uses regex syntax outside the subset "
                 "that RE2 and Python share"
             )
         try:
-            matches_nothing = re.compile(self.match, re.ASCII).search("") is not None
+            re.compile(self.match, re.ASCII)
         except re.error as error:
             raise ValueError(f"log pattern {self.pattern_id} is not a valid regex") from error
-        if matches_nothing:
-            raise ValueError(f"log pattern {self.pattern_id} would match every line")
+        if not _always_reads(tokens):
+            raise ValueError(
+                f"log pattern {self.pattern_id} can match without reading a character, "
+                "so it would not tell lines apart"
+            )
 
 
 @dataclass(frozen=True)
@@ -168,9 +220,13 @@ def compare_signal(
     """Compare one metric series with its own pre-incident baseline."""
 
     result = _comparison(policy.signal_id, policy.unit)
-    baseline = [value for time, value in samples.items() if time < window.boundary]
+    baseline = [
+        _exact(value) for time, value in samples.items() if time < window.boundary
+    ]
     evaluated = sorted(
-        (time, value) for time, value in samples.items() if time >= window.boundary
+        (time, _exact(value))
+        for time, value in samples.items()
+        if time >= window.boundary
     )
     if len(baseline) < window.minimum_baseline_samples:
         result["reason_codes"].append("NO_USABLE_BASELINE")
@@ -195,11 +251,11 @@ def compare_signal(
     values = dict(evaluated)
     result.update(
         status="CHANGED" if breaches else "UNCHANGED",
-        baseline_value=round(normal, 6),
+        baseline_value=round(float(normal), 6),
         incident_value=round(
-            median(values[time] for time in breaches or values), 6
+            float(median(values[time] for time in breaches or values)), 6
         ),
-        threshold=round(threshold, 6),
+        threshold=round(float(threshold), 6),
     )
     if breaches:
         result["onset_at"] = _text(breaches[0])
@@ -209,8 +265,8 @@ def compare_signal(
 
 def compare_log_counts(
     change_id: str,
-    counts: Mapping[float, float],
-    lines: Mapping[float, float],
+    counts: Mapping[float, int],
+    lines: Mapping[float, int],
     window: ComparisonWindow,
     policy: LogPolicy,
 ) -> Dict[str, Any]:
@@ -250,7 +306,7 @@ def compare_log_counts(
     # Exact, so that a rate equal to the threshold reaches it.
     baseline = per_minute(before)
     rate = per_minute(after)
-    threshold = baseline * Fraction(str(policy.minimum_rate_ratio))
+    threshold = baseline * _exact(policy.minimum_rate_ratio)
     matches = total(after)
     changed = matches >= policy.minimum_matches and rate >= threshold
     if changed:
@@ -316,7 +372,7 @@ def is_change_evidence(item: Mapping[str, Any]) -> bool:
     return isinstance(facts, Mapping) and facts.get("feature_set") in CHANGE_FEATURE_SETS
 
 
-def missing_changes(
+def incomplete_changes(
     incident: Mapping[str, Any],
     evidence: Sequence[Mapping[str, Any]],
     downstream: Optional[Mapping[str, Any]] = None,

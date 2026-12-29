@@ -2,13 +2,23 @@
 
 from __future__ import annotations
 
+import io
 import json
+import socket
 import ssl
+import time
 from dataclasses import dataclass, field
-from http.client import HTTPException
+from functools import partial
+from http.client import HTTPConnection, HTTPException, HTTPResponse, HTTPSConnection
 from typing import Any, Dict, Mapping, Optional
 from urllib.error import HTTPError
-from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_opener
+from urllib.request import (
+    HTTPHandler,
+    HTTPRedirectHandler,
+    HTTPSHandler,
+    Request,
+    build_opener,
+)
 
 from ..errors import PermanentProviderError, RetryableProviderError
 
@@ -38,6 +48,65 @@ class ProviderPageExpired(RetryableProviderError):
 class _RejectRedirects(HTTPRedirectHandler):
     def redirect_request(self, request, file_pointer, code, message, headers, new_url):
         return None
+
+
+class _DeadlineReader(io.RawIOBase):
+    """Give every read of a response only the time that the whole request has left.
+
+    A plain socket timeout starts again with each read, so a server that keeps
+    sending single bytes could hold the connection for as long as it likes.
+    """
+
+    def __init__(self, sock: socket.socket, raw: io.RawIOBase, deadline: float) -> None:
+        self._sock = sock
+        self._raw = raw
+        self._deadline = deadline
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, buffer: Any) -> Optional[int]:
+        remaining = self._deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("the request deadline has passed")
+        self._sock.settimeout(remaining)
+        return self._raw.readinto(buffer)
+
+    def close(self) -> None:
+        self._raw.close()
+        super().close()
+
+
+class _DeadlineResponse(HTTPResponse):
+    def __init__(self, sock: Any, *args: Any, deadline: float, **kwargs: Any) -> None:
+        super().__init__(sock, *args, **kwargs)
+        self.fp = io.BufferedReader(_DeadlineReader(sock, self.fp.detach(), deadline))
+
+
+def _until_deadline(connection: type[HTTPConnection], host: str, **options: Any) -> Any:
+    """Open a connection whose ``timeout`` limits the request as a whole."""
+
+    opened = connection(host, **options)
+    opened.response_class = partial(
+        _DeadlineResponse, deadline=time.monotonic() + options["timeout"]
+    )
+    return opened
+
+
+class _HTTPHandler(HTTPHandler):
+    def http_open(self, request):
+        return self.do_open(partial(_until_deadline, HTTPConnection), request)
+
+
+class _HTTPSHandler(HTTPSHandler):
+    def __init__(self, context: Optional[ssl.SSLContext]) -> None:
+        super().__init__(context=context)
+        self._tls = context
+
+    def https_open(self, request):
+        return self.do_open(
+            partial(_until_deadline, HTTPSConnection), request, context=self._tls
+        )
 
 
 @dataclass(frozen=True)
@@ -70,10 +139,9 @@ class BoundedJSONTransport:
         request = Request(url, headers=request_headers, method="GET")
         opener = self.opener
         if opener is None:
-            handlers = [_RejectRedirects()]
-            if self.ssl_context is not None:
-                handlers.append(HTTPSHandler(context=self.ssl_context))
-            opener = build_opener(*handlers)
+            opener = build_opener(
+                _RejectRedirects(), _HTTPHandler(), _HTTPSHandler(self.ssl_context)
+            )
         try:
             with opener.open(
                 request,

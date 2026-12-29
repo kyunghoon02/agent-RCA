@@ -219,6 +219,7 @@ export function ReportTab({
 
           <ChangesSection
             changes={report.sli_assessment?.changes ?? []}
+            incomplete={report.sli_assessment?.incomplete_changes ?? []}
             onFocusEvidence={onFocusEvidence}
           />
 
@@ -409,12 +410,14 @@ function SymptomSection({
 /** Runtime metrics and log counts that moved with the regression, in Report order. */
 function ChangesSection({
   changes,
+  incomplete,
   onFocusEvidence,
 }: {
   changes: ServiceChange[];
+  incomplete: string[];
   onFocusEvidence: (evidenceId: string) => void;
 }) {
-  if (changes.length === 0) return null;
+  if (changes.length === 0 && incomplete.length === 0) return null;
   return (
     <section lang="ko" className="rounded border border-border px-3 py-2.5">
       <h3 className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
@@ -422,7 +425,9 @@ function ChangesSection({
         함께 바뀐 것
       </h3>
       <p className="mt-1.5 text-[11px] text-muted-foreground">
-        악화 직전에 바뀐 순서입니다. 시점만 비교한 것이며 증명된 원인이 아닙니다.
+        {changes.length > 0
+          ? "악화 직전에 바뀐 순서입니다. 시점만 비교한 것이며 증명된 원인이 아닙니다."
+          : "비교한 항목 중에는 바뀐 것이 없습니다."}
       </p>
       <ul className="mt-1.5 flex flex-col gap-1.5">
         {changes.map((change) => (
@@ -446,7 +451,7 @@ function ChangesSection({
               </span>
               {change.reason_codes.includes("NO_BASELINE_LOG_LINES") && (
                 <span className="text-[11px] text-status-warning">
-                  그 전에는 log가 전혀 없음
+                  기준 구간에 log 없음
                 </span>
               )}
             </div>
@@ -459,6 +464,20 @@ function ChangesSection({
           </li>
         ))}
       </ul>
+      {incomplete.length > 0 && (
+        <div className="mt-2">
+          <h4 className="text-[11px] text-status-warning">
+            비교하지 못했거나 자료가 부족한 항목
+          </h4>
+          <ul lang="en" className="mt-1 flex list-disc flex-col gap-1 pl-4 text-xs">
+            {incomplete.map((item) => (
+              <li key={item} className="break-words">
+                {item}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
     </section>
   );
 }

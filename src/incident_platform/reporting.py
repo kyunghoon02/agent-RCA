@@ -620,7 +620,8 @@ _MARKDOWN_LABELS: Dict[str, Dict[str, str]] = {
         "change_after": "{seconds:.0f}s after the regression",
         "change_together": "together with the regression",
         "change_from": "from {onset}",
-        "change_no_baseline_logs": "no log lines at all before it",
+        "change_no_baseline_logs": "no log lines in the baseline period",
+        "incomplete_changes": "Not compared, or compared with incomplete data",
         "root_cause": "Root cause",
         "no_root_cause": "No single root cause was proven.",
         "taxonomy_id": "Taxonomy ID",
@@ -682,7 +683,8 @@ _MARKDOWN_LABELS: Dict[str, Dict[str, str]] = {
         "change_after": "악화 {seconds:.0f}초 뒤부터",
         "change_together": "악화와 동시에",
         "change_from": "{onset}부터",
-        "change_no_baseline_logs": "그 전에는 log가 전혀 없음",
+        "change_no_baseline_logs": "기준 구간에 log 없음",
+        "incomplete_changes": "비교하지 못했거나 자료가 부족한 항목",
         "root_cause": "근본 원인",
         "no_root_cause": "단일 근본 원인이 증명되지 않았습니다.",
         "taxonomy_id": "원인 분류 ID",
@@ -820,8 +822,10 @@ def render_markdown(report: Mapping[str, Any], *, language: str = "en") -> str:
                 "",
             ]
         )
-        # Reports written before changes were collected do not carry the field.
-        if assessment.get("changes"):
+        # Reports written before changes were collected do not carry these fields.
+        changes = assessment.get("changes", [])
+        incomplete = assessment.get("incomplete_changes", [])
+        if changes or incomplete:
             lines.extend(
                 [
                     f"## {text['changes']}",
@@ -829,9 +833,17 @@ def render_markdown(report: Mapping[str, Any], *, language: str = "en") -> str:
                     text["changes_note"],
                     "",
                     *_markdown_list(
-                        [_change_line(item, text) for item in assessment["changes"]],
+                        [_change_line(item, text) for item in changes],
                         empty=text["none"],
                     ),
+                    "",
+                ]
+            )
+        if incomplete:
+            lines.extend(
+                [
+                    f"{text['incomplete_changes']}:",
+                    *_markdown_list(incomplete, empty=text["none"]),
                     "",
                 ]
             )

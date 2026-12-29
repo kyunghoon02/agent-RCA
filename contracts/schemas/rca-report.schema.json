@@ -547,6 +547,11 @@
         "causality_verified": {
           "const": false
         },
+        "incomplete_changes": {
+          "description": "Declared metrics and log patterns that could not be compared, or only with incomplete data. Shown whether or not a root cause was proven.",
+          "type": "array",
+          "items": {"type": "string", "minLength": 1}
+        },
         "changes": {
           "description": "Runtime metrics and log counts that changed around the regression, closest before it first. Timing only, never a cause.",
           "type": "array",

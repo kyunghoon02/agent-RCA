@@ -26,7 +26,7 @@ from .krca import (
     KRCADrilldownPolicy,
 )
 from .repository import context_evidence_ids
-from .service_changes import missing_changes, reported_changes
+from .service_changes import incomplete_changes, reported_changes
 
 
 SLI_ASSESSMENT_VERSION = "sli-edge-v1"
@@ -347,10 +347,6 @@ def assess_sli(
     changes = reported_changes(
         incident, compared, regression_onset=impact["onset_at"]
     )
-    missing = [
-        *_missing_evidence(outcome, impact, hops),
-        *missing_changes(incident, compared, downstream),
-    ]
     return {
         "outcome": outcome,
         "alert_name": first["alert_name"],
@@ -367,10 +363,12 @@ def assess_sli(
                 *(change["evidence_id"] for change in changes),
             }
         ),
-        "missing_evidence": missing,
+        "missing_evidence": _missing_evidence(outcome, impact, hops),
         "policy": asdict(policy),
         "causality_verified": False,
         "changes": changes,
+        # Kept apart from missing_evidence, which only unproven hypotheses repeat.
+        "incomplete_changes": incomplete_changes(incident, compared, downstream),
     }
 
 

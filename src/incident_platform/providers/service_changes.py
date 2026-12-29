@@ -43,7 +43,9 @@ from .prometheus import PrometheusQuerySpec, PrometheusRangeClient, _parse_times
 
 _LABEL_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _QUERY_ATTEMPTS = 2
+_MAXIMUM_COUNT = 2**53  # Loki counts in floats, which are exact up to here.
 _Result = TypeVar("_Result")
+_Number = TypeVar("_Number", int, float)
 
 
 @dataclass(frozen=True)
@@ -172,25 +174,37 @@ def _within(seconds: float, query: Callable[[float], _Result]) -> _Result:
         raise RetryableProviderError("the query exceeded its share of time") from error
 
 
+def _metric(raw: Any) -> Optional[float]:
+    value = float(raw)
+    if math.isinf(value):
+        raise ValueError("a metric sample must be finite")
+    return None if math.isnan(value) else value
+
+
+def _count(raw: Any) -> int:
+    value = float(raw)
+    if not value.is_integer() or not 0 <= value <= _MAXIMUM_COUNT:
+        raise ValueError("a count must be a whole number of lines")
+    return int(value)
+
+
 def _samples(
-    values: Any, window: ComparisonWindow, maximum: int
-) -> Dict[float, float]:
+    values: Any,
+    window: ComparisonWindow,
+    maximum: int,
+    parse: Callable[[Any], Optional[_Number]],
+) -> Dict[float, _Number]:
     if not isinstance(values, list) or len(values) > maximum:
         raise PermanentProviderError("series is malformed or exceeds the sample limit")
-    samples: Dict[float, float] = {}
+    samples: Dict[float, _Number] = {}
     for raw in values:
         try:
-            timestamp, value = float(raw[0]), float(raw[1])
+            timestamp, value = float(raw[0]), parse(raw[1])
         except (TypeError, ValueError, LookupError) as error:
             raise PermanentProviderError("series sample is malformed") from error
-        if math.isnan(value):
+        if value is None:
             continue
-        if (
-            not math.isfinite(timestamp)
-            or not math.isfinite(value)
-            or not window.start <= timestamp <= window.end
-            or timestamp in samples
-        ):
+        if not window.start <= timestamp <= window.end or timestamp in samples:
             raise PermanentProviderError("series sample is outside its valid range")
         samples[timestamp] = value
     return samples
@@ -308,7 +322,7 @@ class PrometheusSignalProvider(_ServiceChangeProvider):
             expression = query.scoped_expression(request.scope.namespace, services)
             expressions.append(expression)
 
-            def fetch(timeout: float) -> Tuple[Dict[str, Dict[float, float]], bool]:
+            def compare(timeout: float) -> Tuple[Dict[str, Dict[str, Any]], bool]:
                 result = self._client.query_range(
                     expression,
                     start=request.window.start,
@@ -317,10 +331,14 @@ class PrometheusSignalProvider(_ServiceChangeProvider):
                     timeout_seconds=timeout,
                 )
                 series = self._by_service(query, result.series, request, window)
-                return series, bool(result.warnings)
+                compared = {
+                    service: compare_signal(policy, series.get(service, {}), window)
+                    for service in services
+                }
+                return compared, bool(result.warnings)
 
             try:
-                series, warned = budget.run(fetch)
+                compared, warned = budget.run(compare)
             except PermanentProviderError as error:
                 # One wrong query must not hide what the others show.
                 partial.append(f"{policy.signal_id}: {error}")
@@ -332,9 +350,7 @@ class PrometheusSignalProvider(_ServiceChangeProvider):
             if warned:
                 partial.append(f"{policy.signal_id}: Prometheus returned warnings")
             for service in services:
-                changes[service].append(
-                    compare_signal(policy, series.get(service, {}), window)
-                )
+                changes[service].append(compared[service])
         return self._batch(request, changes, expressions, partial, lambda _: {})
 
     @staticmethod
@@ -356,7 +372,9 @@ class PrometheusSignalProvider(_ServiceChangeProvider):
                 raise PermanentProviderError("a series is outside the requested scope")
             if service in found:
                 raise PermanentProviderError("the query returned two series for a service")
-            found[service] = _samples(item.get("values"), window, query.max_samples)
+            found[service] = _samples(
+                item.get("values"), window, query.max_samples, _metric
+            )
         return found
 
 
@@ -399,15 +417,19 @@ class LogCountProvider(_ServiceChangeProvider):
         # A pattern may quote sensitive text, so Evidence names it by its ID only.
         recorded: List[str] = []
 
-        def counts(line_filter: str, name: str) -> Dict[str, Dict[float, float]]:
+        def counts(
+            line_filter: str,
+            name: str,
+            read: Callable[[Dict[str, Dict[float, int]]], _Result],
+        ) -> _Result:
             def expression(shown: str) -> str:
                 return (
                     f"sum by ({self._spec.service_label}) (count_over_time("
                     f"{selector}{shown}[{self._step_seconds}s]))"
                 )
 
-            def fetch(timeout: float) -> Dict[str, Dict[float, float]]:
-                found: Dict[str, Dict[float, float]] = {}
+            def fetch(timeout: float) -> _Result:
+                found: Dict[str, Dict[float, int]] = {}
                 for item in self._client.count_range(
                     expression(line_filter),
                     start=_time_text(times[0]),
@@ -420,51 +442,64 @@ class LogCountProvider(_ServiceChangeProvider):
                         raise PermanentProviderError(
                             "a series is outside the requested scope"
                         )
-                    samples = _samples(item["values"], window, self._max_samples)
+                    samples = _samples(
+                        item["values"], window, self._max_samples, _count
+                    )
                     if not samples.keys() <= set(times):
                         raise PermanentProviderError(
                             "a count is not on the requested steps"
                         )
                     found[service] = samples
-                return found
+                return read(found)
 
             recorded.append(expression(name))
             return budget.run(fetch)
 
         changes: Dict[str, List[Dict[str, Any]]] = {name: [] for name in services}
         partial = []
-        lines: Optional[Dict[str, Dict[float, float]]] = None
+        lines: Optional[Dict[str, Dict[float, int]]] = None
         try:
-            lines = counts("", "")
+            lines = counts("", "", lambda found: found)
         except PermanentProviderError as error:
             partial.append(f"line count: {error}")
         for pattern in self._spec.patterns:
-            matched = None
+            pattern_id = pattern.pattern_id
+            compared = {
+                service: unavailable(pattern_id, LOG_UNIT, "QUERY_FAILED")
+                for service in services
+            }
             if lines is not None:
+                logged = lines
+
+                def compare(
+                    matched: Dict[str, Dict[float, int]]
+                ) -> Dict[str, Dict[str, Any]]:
+                    return {
+                        service: compare_log_counts(
+                            pattern_id,
+                            matched.get(service, {}),
+                            logged.get(service, {}),
+                            window,
+                            self._spec.policy,
+                        )
+                        for service in services
+                    }
+
                 try:
-                    matched = counts(
+                    compared = counts(
                         f" |~ {json.dumps(pattern.match, ensure_ascii=False)}",
-                        f" |~ <{pattern.pattern_id}>",
+                        f" |~ <{pattern_id}>",
+                        compare,
                     )
                 except PermanentProviderError as error:
-                    partial.append(f"{pattern.pattern_id}: {error}")
+                    partial.append(f"{pattern_id}: {error}")
             for service in services:
-                changes[service].append(
-                    unavailable(pattern.pattern_id, LOG_UNIT, "QUERY_FAILED")
-                    if lines is None or matched is None
-                    else compare_log_counts(
-                        pattern.pattern_id,
-                        matched.get(service, {}),
-                        lines.get(service, {}),
-                        window,
-                        self._spec.policy,
-                    )
-                )
+                changes[service].append(compared[service])
 
         def line_count(service: str) -> Dict[str, Any]:
             if lines is None:
                 return {"line_count": None}
-            return {"line_count": int(sum(lines.get(service, {}).values()))}
+            return {"line_count": sum(lines.get(service, {}).values())}
 
         return self._batch(request, changes, recorded, partial, line_count)
 
