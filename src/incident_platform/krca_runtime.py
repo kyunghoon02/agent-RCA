@@ -72,6 +72,14 @@ class KRCARuntimeConfig:
     workload_queries: Optional[KRCAWorkloadQueries] = None
 
     @property
+    def service_names(self) -> Tuple[str, ...]:
+        """Every Service this configuration declares."""
+
+        return tuple(
+            sorted({name for item in self.profiles for name in item.resource_names})
+        )
+
+    @property
     def is_service_adapter(self) -> bool:
         """Whether this is an opt-in v1.1 adapter with SLI assessment."""
 
@@ -285,7 +293,7 @@ def _validate_profile(
         api
         for edge in profile.dependencies
         for api in (edge.parent, edge.child)
-    }
+    } or {profile.alerting_api}
     if profile.alerting_api not in apis:
         raise ContractViolation(
             f"KRCA profile {profile.profile_id} alerting API is not in its dependency graph"

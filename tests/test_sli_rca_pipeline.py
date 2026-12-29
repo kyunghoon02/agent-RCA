@@ -116,7 +116,7 @@ class FakePrometheus:
             for profile in adapter.profiles
             for edge in profile.dependencies
             for api in (edge.parent, edge.child)
-        }
+        } | {profile.alerting_api for profile in adapter.profiles}
         for api in apis:
             for metric in ("failure_rate", "latency", "qps", "latency_baseline"):
                 expression = spec.scoped_expression(

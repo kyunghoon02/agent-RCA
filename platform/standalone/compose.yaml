@@ -1,0 +1,189 @@
+# Agent-RCA on one machine, without Kubernetes. Setup: platform/standalone/README.md
+# Prometheus and Alertmanager stay with the monitored service; this file connects to them.
+name: agent-rca
+
+x-postgres: &postgres
+  POSTGRES_HOST: postgresql
+  POSTGRES_PORT: "5432"
+  POSTGRES_DATABASE: agent_rca
+  POSTGRES_USERNAME: agent_rca
+  POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+
+x-hardening: &hardening
+  read_only: true
+  tmpfs:
+    - /tmp
+  cap_drop:
+    - ALL
+  security_opt:
+    - no-new-privileges:true
+  restart: unless-stopped
+
+x-runtime: &runtime
+  <<: *hardening
+  image: agent-rca-runtime:local
+  build:
+    context: ../..
+    dockerfile: platform/incident-platform/Dockerfile
+
+services:
+  postgresql:
+    image: docker.io/library/postgres:17.6-bookworm@sha256:f3bd19c606e442c3d7bdfa8002e03fe260a1023351e0ea4598032022b68dd6e3
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: agent_rca
+      POSTGRES_USER: agent_rca
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_INITDB_ARGS: --data-checksums --auth-host=scram-sha-256
+      VIEWER_POSTGRES_PASSWORD: ${VIEWER_POSTGRES_PASSWORD:?set VIEWER_POSTGRES_PASSWORD in .env}
+    volumes:
+      - postgresql-data:/var/lib/postgresql/data
+      - ./initdb:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", 'pg_isready --username="$$POSTGRES_USER" --dbname="$$POSTGRES_DB"']
+      interval: 5s
+      timeout: 3s
+      retries: 30
+
+  neo4j:
+    image: docker.io/library/neo4j:5.26.29-community@sha256:89d577f2e49606de76441eca8cf7a0fe88e594cbaac4d2a3d86c6e59676e2b1e
+    restart: unless-stopped
+    environment:
+      NEO4J_AUTH: neo4j/${NEO4J_PASSWORD:?set NEO4J_PASSWORD in .env}
+      NEO4J_server_default__listen__address: 0.0.0.0
+      NEO4J_server_http_enabled: "false"
+      NEO4J_server_https_enabled: "false"
+      NEO4J_server_memory_heap_initial__size: 256m
+      NEO4J_server_memory_heap_max__size: 512m
+      NEO4J_server_memory_pagecache_size: 256m
+    volumes:
+      - neo4j-data:/data
+    healthcheck:
+      test: ["CMD", "bash", "-c", "</dev/tcp/127.0.0.1/7687"]
+      interval: 5s
+      timeout: 3s
+      retries: 60
+
+  # Its first health check applies the database migrations, so the others wait for it.
+  incident-webhook:
+    <<: *runtime
+    entrypoint: ["gunicorn"]
+    command:
+      - --bind=0.0.0.0:8080
+      - --workers=1
+      - --threads=4
+      - --worker-class=gthread
+      - --timeout=30
+      - --access-logfile=-
+      - --error-logfile=-
+      - --no-control-socket
+      - tools.run_incident_receiver:application
+    environment:
+      <<: *postgres
+      WEBHOOK_BEARER_TOKEN: ${WEBHOOK_BEARER_TOKEN:?set WEBHOOK_BEARER_TOKEN in .env}
+    ports:
+      - "${WEBHOOK_BIND_ADDRESS:-127.0.0.1}:${WEBHOOK_PORT:-8080}:8080"
+    depends_on:
+      postgresql:
+        condition: service_healthy
+    healthcheck: &http-health
+      test:
+        - CMD
+        - python
+        - -c
+        - import urllib.request; urllib.request.urlopen("http://127.0.0.1:8080/healthz", timeout=3)
+      interval: 10s
+      timeout: 5s
+      retries: 12
+
+  incident-worker:
+    <<: *runtime
+    entrypoint: ["python", "/app/tools/run_incident_worker.py"]
+    environment:
+      <<: *postgres
+      INCIDENT_WORKER_ID: standalone-incident-worker
+      INCIDENT_WORKER_KUBERNETES_ENABLED: "false"
+      INCIDENT_WORKER_KRCA_CONFIG: /etc/agent-rca/adapter.yaml
+      INCIDENT_WORKER_CLUSTER_ID: ${ADAPTER_CLUSTER_ID:?set ADAPTER_CLUSTER_ID in .env}
+      INCIDENT_WORKER_TARGET_NAMESPACE: ${ADAPTER_NAMESPACE:?set ADAPTER_NAMESPACE in .env}
+      PROMETHEUS_BASE_URL: ${PROMETHEUS_BASE_URL:?set PROMETHEUS_BASE_URL in .env}
+      NEO4J_URI: bolt://neo4j:7687
+      NEO4J_USERNAME: neo4j
+      NEO4J_PASSWORD: ${NEO4J_PASSWORD:?set NEO4J_PASSWORD in .env}
+    volumes:
+      - type: bind
+        source: ${ADAPTER_FILE:?set ADAPTER_FILE in .env}
+        target: /etc/agent-rca/adapter.yaml
+        read_only: true
+        bind:
+          create_host_path: false
+    extra_hosts:
+      - host.docker.internal:host-gateway
+    depends_on:
+      incident-webhook:
+        condition: service_healthy
+      neo4j:
+        condition: service_healthy
+
+  agent-worker:
+    <<: *runtime
+    entrypoint: ["python", "/app/tools/run_agent_worker.py"]
+    environment:
+      <<: *postgres
+      AGENT_WORKER_ID: standalone-agent-worker
+      # Only later Incidents are analysed. A new installation has no older ones.
+      AGENT_WORKER_ACTIVATED_AT: "2026-01-01T00:00:00Z"
+      AGENT_RCA_MODEL_ENABLED: ${AGENT_RCA_MODEL_ENABLED:-false}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+    depends_on:
+      incident-webhook:
+        condition: service_healthy
+
+  viewer-api:
+    <<: *runtime
+    entrypoint: ["gunicorn"]
+    command:
+      - --bind=0.0.0.0:8080
+      - --workers=1
+      - --threads=4
+      - --worker-class=gthread
+      - --timeout=30
+      - --error-logfile=-
+      - --no-control-socket
+      - tools.run_incident_viewer:application
+    environment:
+      <<: *postgres
+      # A role that can only read, created by initdb/viewer-role.sql.
+      POSTGRES_USERNAME: agent_rca_viewer
+      POSTGRES_PASSWORD: ${VIEWER_POSTGRES_PASSWORD:?set VIEWER_POSTGRES_PASSWORD in .env}
+      VIEWER_BEARER_TOKEN: ${VIEWER_BEARER_TOKEN:?set VIEWER_BEARER_TOKEN in .env}
+    depends_on:
+      incident-webhook:
+        condition: service_healthy
+    healthcheck: *http-health
+
+  viewer:
+    <<: *hardening
+    image: agent-rca-viewer:local
+    build:
+      context: ../../frontend/viewer
+      args:
+        NEXT_PUBLIC_VIEWER_ENVIRONMENT: standalone
+    tmpfs:
+      - /tmp
+      - /app/.next/cache
+    environment:
+      NEXT_PUBLIC_VIEWER_API_BASE_URL: /api/viewer
+      NEXT_PUBLIC_VIEWER_ENVIRONMENT: standalone
+      VIEWER_API_ORIGIN: http://viewer-api:8080
+      VIEWER_API_TOKEN: ${VIEWER_BEARER_TOKEN:?set VIEWER_BEARER_TOKEN in .env}
+    # The Viewer has no login of its own, so it is published to this machine only.
+    ports:
+      - "127.0.0.1:${VIEWER_PORT:-3100}:3100"
+    depends_on:
+      viewer-api:
+        condition: service_healthy
+
+volumes:
+  postgresql-data:
+  neo4j-data:

@@ -3,22 +3,26 @@
 서비스 어댑터는 `INCIDENT_WORKER_KRCA_CONFIG`가 가리키는 YAML 하나다. 코드나 별도
 pipeline을 추가하지 않고, 사용자가 겪는 오류율·p95 latency Alert를 해당 서비스의
 Prometheus metric과 호출 경로에 연결한다. [bookstore-adapter.yaml](bookstore-adapter.yaml)과
-[bookstore-alerts.yaml](bookstore-alerts.yaml)을 복사해 시작한다.
+[bookstore-alerts.yaml](bookstore-alerts.yaml)을 복사해 시작한다. 대상이 Kubernetes에 없으면
+[standalone-adapter.yaml](standalone-adapter.yaml)을 복사하고
+[Standalone Runtime](../../platform/standalone/README.md)의 순서를 따른다. 아래 연결 순서의
+3번부터는 Kubernetes 배포에만 해당하고, Alert 계약과 판정은 양쪽이 같다.
 
 `schema_version: "1.1.0"`만 아래 SLI 판정을 켠다. `1.0.0`인 Online Boutique profile의
 동작은 바뀌지 않는다.
 
 ## 전제 조건
 
-- Kubernetes와 Prometheus range query API를 지원한다. 다른 metric backend는 지원하지 않는다.
+- Prometheus range query API가 필요하다. 다른 metric backend는 지원하지 않는다.
 - worker 하나는 cluster 하나와 namespace 하나를 담당한다. 여러 namespace는 worker를 나눈다.
-- 어댑터의 `service` 이름은 Kubernetes Service 이름이자 Prometheus service label 값이다.
+- 어댑터의 `service` 이름은 Prometheus service label 값이다. Kubernetes에서는 Service 이름과도 같아야 한다.
 - 각 operation은 요청 수, 실패율, p95 latency를 제공해야 한다.
-- Loki와 Hubble endpoint 설정은 worker에 여전히 필요하다. 조회가 실패하면 Report는
+- Kubernetes에서는 Loki와 Hubble endpoint 설정이 worker에 여전히 필요하다. 조회가 실패하면 Report는
   `partial`이 되지만 SLI 판정은 유지된다.
 - Prometheus 조회 전체가 실패하면 판정할 근거가 없으므로 Report 없이 `FAILED`로 끝난다.
   일부 시계열만 없으면 Report에 부족한 근거로 남는다.
 - 호출 관계는 자동 발견하지 않는다. `dependencies`에 적지 않은 서비스는 후보가 될 수 없다.
+  서비스가 하나면 `dependencies: []`로 두며, 진입점을 자신의 기준값과만 비교한다.
 
 ## 연결 순서
 
@@ -92,7 +96,7 @@ traffic, 표본 coverage, hop별 비교, Evidence ID, 부족한 근거가 남는
 |---|---|
 | `ASSOCIATED_HOP` | 진입점 악화와 함께 움직인 가장 깊은 hop이 하나의 서비스로 모임 |
 | `TIED_HOPS` | 여러 서비스가 비슷하게 연관되어 하나를 고르지 않음 |
-| `NO_ASSOCIATED_HOP` | 진입점 악화는 확인됐지만 연관된 하위 hop이 없음 |
+| `NO_ASSOCIATED_HOP` | 진입점 악화는 확인됐지만 연관된 하위 hop이 없음. `dependencies`가 비어 있으면 악화 시 항상 이 결과다 |
 | `NO_SLI_REGRESSION` | 수집한 telemetry에서 지속된 악화를 확인하지 못함 |
 | `INSUFFICIENT_TELEMETRY` | 기준 구간, 표본 또는 traffic이 부족해 비교하지 못함 |
 

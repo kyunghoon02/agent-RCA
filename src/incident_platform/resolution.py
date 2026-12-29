@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any, Dict, Mapping, Optional, Tuple
+from typing import Any, Collection, Dict, Mapping, Optional, Tuple
 
 from .errors import ContractViolation
 from .evidence import EvidenceWindow, parse_time
@@ -126,10 +126,29 @@ class EntityResolutionResult:
 class ServiceToEntityResolver:
     """Resolve logical Service first, then exact Kubernetes Service as fallback."""
 
-    def __init__(self, repository: StateGraphRepository) -> None:
+    def __init__(
+        self,
+        repository: StateGraphRepository,
+        *,
+        declared_services: Optional[Collection[str]] = None,
+    ) -> None:
+        """``declared_services`` limits resolution where no inventory retires Entities."""
+
         self._repository = repository
+        self._declared_services = (
+            frozenset(declared_services) if declared_services is not None else None
+        )
 
     def resolve(self, request: EntityResolutionRequest) -> EntityResolutionResult:
+        if (
+            self._declared_services is not None
+            and request.service_name not in self._declared_services
+        ):
+            return EntityResolutionResult(
+                status="NOT_FOUND",
+                request=request,
+                reason="the Service is not declared by the adapter",
+            )
         logical = self._repository.find_entities(
             EntityLookup(
                 cluster_id=request.cluster_id,

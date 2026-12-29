@@ -117,14 +117,13 @@
           },
           "resource_names": {
             "type": "array",
-            "minItems": 2,
+            "minItems": 1,
             "maxItems": 20,
             "uniqueItems": true,
             "items": {"type": "string", "pattern": "^[a-z][a-z0-9-]{1,62}$"}
           },
           "dependencies": {
             "type": "array",
-            "minItems": 1,
             "maxItems": 20,
             "items": {
               "type": "object",
@@ -159,7 +158,15 @@
               "workload_queries": false
             }
           },
-          "profiles": {"items": {"properties": {"alert_bindings": false}}}
+          "profiles": {
+            "items": {
+              "properties": {
+                "alert_bindings": false,
+                "resource_names": {"minItems": 2},
+                "dependencies": {"minItems": 1}
+              }
+            }
+          }
         }
       }
     }

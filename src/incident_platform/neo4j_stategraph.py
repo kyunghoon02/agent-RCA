@@ -122,7 +122,13 @@ def create_neo4j_driver(uri: str, username: str, password: str) -> Any:
         from neo4j import GraphDatabase
     except ImportError as error:  # pragma: no cover - depends on runtime install
         raise RuntimeError("install the neo4j package to create a runtime driver") from error
-    return GraphDatabase.driver(uri, auth=(username, password))
+    # Without the Kubernetes projector some relationship types never exist, and the
+    # server would log every such query in full as "unrecognized".
+    return GraphDatabase.driver(
+        uri,
+        auth=(username, password),
+        notifications_disabled_categories=["UNRECOGNIZED"],
+    )
 
 
 def apply_neo4j_schema(driver: Any, *, database: Optional[str] = None) -> Tuple[str, ...]:
@@ -1134,6 +1140,9 @@ class Neo4jStateGraphRepository:
         )
         if any(latest[field] != candidate[field] for field in identity_fields):
             raise ContractViolation("relation_key collision with different relation identity")
+        if latest == candidate:
+            # A retry after an interrupted localization repeats the same record.
+            return latest
         latest_from = _parse_time(latest["valid_from"], "Relation.valid_from")
         latest_to = (
             _parse_time(latest["valid_to"], "Relation.valid_to")
@@ -1189,6 +1198,7 @@ class Neo4jStateGraphRepository:
               relation_id: $relation_id,
               relation_key: $relation_key,
               relation_type: $relation_type,
+              reference_key: $reference_key,
               projector: $projector,
               source_entity_id: $source_entity_id,
               destination_entity_id: $destination_entity_id,
@@ -1202,6 +1212,7 @@ class Neo4jStateGraphRepository:
             relation_id=relation["relation_id"],
             relation_key=relation["relation_key"],
             relation_type=relation["relation_type"],
+            reference_key=relation["reference_key"],
             projector=relation["projector"],
             source_entity_id=relation["source_entity_id"],
             destination_entity_id=relation["destination_entity_id"],
@@ -1362,6 +1373,10 @@ class Neo4jStateGraphRepository:
                         size($relation_types) = 0
                         OR relation.relation_type IN $relation_types
                       )
+                      AND (
+                        $reference_suffix = ''
+                        OR relation.reference_key ENDS WITH $reference_suffix
+                      )
                       AND relation.valid_from <= $window_end
                       AND (
                         relation.valid_to IS NULL
@@ -1393,6 +1408,7 @@ class Neo4jStateGraphRepository:
                     visited_entity_ids=sorted(visited),
                     domains=list(scope.domains),
                     relation_types=list(scope.relation_types),
+                    reference_suffix=scope.relation_reference_suffix,
                     window_start=window_start,
                     window_end=window_end,
                     result_limit=remaining + len(visited),
