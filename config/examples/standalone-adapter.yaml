@@ -1,0 +1,70 @@
+# Example service adapter for one process outside Kubernetes.
+# cluster_id and namespace are plain names here; every metric must carry the
+# namespace, service and operation labels. Setup: platform/standalone/README.md
+schema_version: "1.1.0"
+cluster_id: single-host
+namespace: app
+
+prometheus:
+  labels:
+    namespace: namespace
+    service: service
+    operation: operation
+  # One histogram per operation is enough. The failure counter may be absent.
+  queries:
+    failure_rate: >-
+      (sum by (namespace, service, operation) (rate(app_operation_failures_total{{scope}}[2m]))
+      or 0 * sum by (namespace, service, operation) (rate(app_operation_duration_seconds_count{{scope}}[2m])))
+      / (sum by (namespace, service, operation) (rate(app_operation_duration_seconds_count{{scope}}[2m])) > 0)
+    latency: >-
+      1000 * histogram_quantile(0.95, sum by (namespace, service, operation, le)
+      (rate(app_operation_duration_seconds_bucket{{scope}}[2m]))) >= 0
+    qps: sum by (namespace, service, operation) (rate(app_operation_duration_seconds_count{{scope}}[2m]))
+    latency_baseline: >-
+      1000 * histogram_quantile(0.95, sum by (namespace, service, operation, le)
+      (rate(app_operation_duration_seconds_bucket{{scope}}[10m] offset 1h))) >= 0
+  step_seconds: 15
+  max_samples_per_query: 4000
+  minimum_aligned_samples: 8
+  maximum_time_lag: 5
+
+collection:
+  window_seconds: 2400
+  timeout_seconds: 30
+  max_evidence_items: 16
+  max_edges: 16
+  max_queries: 64
+
+sli:
+  baseline_seconds: 1200
+  # Must cover the alert's `for` duration plus its rate() window.
+  onset_lead_seconds: 300
+  minimum_baseline_samples: 40
+  minimum_incident_samples: 4
+  minimum_coverage: 0.7
+  minimum_request_rate: 0.1
+  failure_rate_minimum: 0.05
+  failure_rate_minimum_increase: 0.03
+  latency_minimum_increase_milliseconds: 50
+  latency_minimum_increase_ratio: 0.5
+  association_minimum_correlation: 0.8
+  association_significance_alpha: 0.05
+  association_onset_tolerance_seconds: 30
+  association_tie_margin: 0.05
+
+profiles:
+  - profile_id: handle-request
+    alerting_api:
+      service: app-server
+      operation: handle-request
+    alert_bindings:
+      - alertname: AppServerRequestSlow
+        sli: latency
+    resource_names:
+      - app-server
+    # Empty compares only the request with its own baseline. Declare the operations
+    # it waits for to learn which of them slowed down with it, for example:
+    #   - edge_id: request-write-file
+    #     parent: {service: app-server, operation: handle-request}
+    #     child: {service: app-server, operation: write-file}
+    dependencies: []

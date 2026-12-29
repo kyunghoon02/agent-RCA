@@ -442,7 +442,8 @@ CI는 임시 PostgreSQL 17.6에서 repository 통합 테스트와 Viewer 검색�
 다른 서비스의 오류율·latency Alert를 연결하려면
 [Service Adapter Onboarding](config/examples/README.md)을 따른다. 어댑터 YAML 하나로 metric,
 호출 경로와 Alert를 지정하며, Report는 사용자 영향과 연관된 hop을 보여주되 이를 확정 원인으로
-표시하지 않는다.
+표시하지 않는다. 대상이 Kubernetes에 없으면 [Standalone Runtime](platform/standalone/README.md)의
+Docker Compose 구성으로 실행한다.
 
 GCP foundation 생성은 [GCP Infrastructure](infra/terraform/README.md), kubeadm/Cilium과
 세 failure domain 배포·검증은
@@ -467,7 +468,7 @@ evaluation/          preregistration, scenario와 Ground Truth isolation policy
 frontend/viewer/     read-only Incident/RCA Viewer
 infra/terraform/     GCP VPC, IAM과 Compute Engine provisioning
 knowledge/           versioned operational reference와 retrieval index
-platform/            Kubernetes manifest와 Kustomize base
+platform/            Kubernetes manifest와 Kustomize base, standalone Compose
 src/                 Incident, Evidence, StateGraph와 Agent RCA core
 tests/               deterministic fixture와 contract test
 tools/               validation, smoke와 evaluation tool
@@ -485,6 +486,7 @@ truth이고, 하위 README는 해당 컴포넌트의 설치·실행 명령만 �
 - [Evidence Contract](contracts/schemas/evidence-item.schema.json)
 - [KRCA-style API Drilldown](contracts/krca-drilldown.md)
 - [Service Adapter Onboarding](config/examples/README.md)
+- [Standalone Runtime](platform/standalone/README.md)
 - [Temporal StateGraph Model](contracts/graph/stategraph-model.yaml)
 - [Viewer Contract](contracts/viewer.md)
 - [Agent RCA Runtime Scope](config/project-scope.yaml)

@@ -185,13 +185,21 @@ root cause가 아니며 fault-RCA 정확도는 별도 controlled-fault 평가가
 않고, 기존 `krca-api-edge-v1` Evidence의 `facts.sli_assessment`에 진입점과 child의 비교
 결과, 연관성, 사용한 policy를 함께 저장한다. 추가 PromQL은 없으며 edge/query budget도 같다.
 
+`dependencies`가 비어 있으면 edge가 없으므로 진입점 비교만 담은 `sli-entrypoint-v1` Evidence
+하나를 남긴다. `SLIEntrypointEvidenceProjector`가 이를 logical Service에 연결하고, KRCA
+drilldown 없이 원래 source Service를 조사 범위로 쓴다. `hops`는 빈 배열이다. 이 Evidence가 없거나
+Incident·profile과 맞지 않거나 조사 구간을 벗어나면 edge Evidence와 같이 fail-closed한다. 1.0.0
+profile은 여전히 edge가 하나 이상 필요하다.
+
 1. **구간 고정.** 조회 구간은 `startsAt - onset_lead - baseline`에서 시작하고
    `window_seconds`와 Incident 종료 시각 중 빠른 쪽에서 끝난다. worker가 늦게 처리해도
    기준 구간이 사라지지 않는다. `onset_lead` 구간은 이미 장애일 수 있어 기준값에서 제외한다.
 2. **악화 판정.** 기준값은 기준 구간의 median이다. 실패율은 절대 최소값과 증가폭을 모두,
    latency는 증가폭(ms)과 증가율을 모두 넘는 표본이 `minimum_incident_samples`개 이상
    연속해야 `DEGRADED`다. 표본이 빠진 자리는 연속 구간을 끊고, 시차도 실제 시각으로 맞춘다. 장애값은 그 표본만의 median이라 회복 후 표본이 섞이지 않는다.
-   시계열 누락, 기준 표본 부족, 낮은 coverage나 traffic은 `INSUFFICIENT_DATA`다.
+   시계열 누락, 기준 표본 부족, 낮은 coverage나 traffic은 `INSUFFICIENT_DATA`다. 수집한 뒤에
+   Incident 종료가 확인됐고 악화 표본이 종료 이후까지 이어지면, 진입점과 child 모두 그 비교를
+   쓰지 않는다(`BREACH_AFTER_INCIDENT_END`). 저장된 요약값으로는 종료 뒤의 표본을 뺄 수 없다.
 3. **연관성.** 진입점과 child가 각각 `DEGRADED`이고, 위의 최대 시차 Pearson correlation과
    p-value 기준을 넘고, child의 시작이 진입점보다 허용 오차 이상 늦지 않아야 한다. child는
    실패율과 latency를 모두 평가하므로 하위 latency가 상위 오류로 나타난 경우도 다룬다.

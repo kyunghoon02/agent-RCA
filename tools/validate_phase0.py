@@ -1127,15 +1127,13 @@ def validate_krca_runtime_config() -> None:
         "online-boutique-krca.yaml",
     )
 
-    example = load_yaml_documents(
-        ROOT / "config" / "examples" / "bookstore-adapter.yaml"
-    )[0]
-    validate_instance(
-        schemas["krca-runtime-config.schema.json"],
-        example,
-        registry,
-        "bookstore-adapter.yaml",
-    )
+    for name in ("bookstore-adapter.yaml", "standalone-adapter.yaml"):
+        validate_instance(
+            schemas["krca-runtime-config.schema.json"],
+            load_yaml_documents(ROOT / "config" / "examples" / name)[0],
+            registry,
+            name,
+        )
 
     labels = runtime["prometheus"]["labels"]
     if labels != {

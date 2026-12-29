@@ -29,6 +29,8 @@ from .repository import context_evidence_ids
 
 
 SLI_ASSESSMENT_VERSION = "sli-edge-v1"
+# Evidence of a profile without call edges: the entrypoint comparison alone.
+SLI_ENTRYPOINT_FEATURE_SET = "sli-entrypoint-v1"
 SLI_KINDS: Tuple[str, ...] = ("failure_rate", "latency")
 SLI_UNITS: Mapping[str, str] = {"failure_rate": "ratio", "latency": "milliseconds"}
 # Hops that regressed together with the entrypoint, in the order they are reported.
@@ -266,6 +268,7 @@ def assess_sli(
     )
     if not items:
         return None
+    items = [_within_incident(item, incident) for item in items]
     first = items[0]["facts"]["sli_assessment"]
     source_entity = incident["source_entity"]
     for item in items:
@@ -285,12 +288,14 @@ def assess_sli(
         ):
             raise ContractViolation("SLI Evidence disagrees about the affected entrypoint")
 
+    # Entrypoint-only Evidence has no child API and therefore no hop to rank.
+    edges = [item for item in items if "child" in item["facts"]]
     policy = SLIAssessmentPolicy(**first["policy"])
     source = APIRef(first["source"]["service"], first["source"]["operation"])
     impact = copy.deepcopy(dict(first["source"]["comparison"]))
     degraded = impact["status"] == "DEGRADED"
     # NOT_DEGRADED or insufficient sources never rank a hop, whatever children show.
-    candidates = _associated_candidates(source, items, policy) if degraded else ()
+    candidates = _associated_candidates(source, edges, policy) if degraded else ()
     # Only hops that precede another candidate on its selected path forward the
     # regression. Other edges between candidates, such as cycles, give no order.
     propagating = {api for candidate in candidates for api in candidate.path[1:-1]}
@@ -305,18 +310,18 @@ def assess_sli(
         hops.append(
             _hop(
                 candidate.api,
-                items,
+                edges,
                 status="PROPAGATING" if candidate.api in propagating else "ASSOCIATED",
                 path=candidate.path,
                 evidence_ids=candidate.evidence_ids,
             )
         )
-    for item in items:
+    for item in edges:
         api = _api(item["facts"]["child"])
         if api in seen:
             continue
         seen.add(api)
-        hops.append(_hop(api, items, status=None))
+        hops.append(_hop(api, edges, status=None))
 
     leaders = [item for item in ordered if item.api not in propagating]
     tied = {
@@ -349,6 +354,55 @@ def assess_sli(
         "policy": asdict(policy),
         "causality_verified": False,
     }
+
+
+def _within_incident(
+    item: Mapping[str, Any], incident: Mapping[str, Any]
+) -> Mapping[str, Any]:
+    """Withdraw every comparison whose breaches run past the Incident end.
+
+    The end can arrive after collection. Only the summary of a series is stored,
+    so breaches of a later event cannot be separated from those of this Incident.
+    """
+
+    window = incident["window"]
+    end = window["recovery_end"] or window["incident_end"]
+    if end is None:
+        return item
+    limit = parse_time(end, "Incident window end")
+
+    def withdraw(comparison: Dict[str, Any]) -> bool:
+        if (
+            comparison["status"] != "DEGRADED"
+            or parse_time(comparison["last_breach_at"], "SLI last_breach_at") <= limit
+        ):
+            return False
+        # The stored Evidence keeps its values; a report must not show them.
+        comparison.update(
+            status="INSUFFICIENT_DATA",
+            incident_value=None,
+            incident_request_rate=None,
+            incident_samples=0,
+            onset_at=None,
+            last_breach_at=None,
+        )
+        comparison["reason_codes"].append("BREACH_AFTER_INCIDENT_END")
+        return True
+
+    item = copy.deepcopy(dict(item))
+    facts = item["facts"]["sli_assessment"]
+    source_withdrawn = withdraw(facts["source"]["comparison"])
+    for kind, comparison in facts["child"].items():
+        if withdraw(comparison) or source_withdrawn:
+            facts["associations"][kind].update(
+                status="NOT_EVALUATED",
+                correlation=None,
+                p_value=None,
+                lag_samples=None,
+                onset_offset_seconds=None,
+                reason_codes=["BREACH_AFTER_INCIDENT_END"],
+            )
+    return item
 
 
 def _api(value: Mapping[str, Any]) -> APIRef:

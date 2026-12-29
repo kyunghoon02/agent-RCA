@@ -14,6 +14,7 @@ from ..evidence import CollectionRequest, EvidenceDraft, ProviderBatch
 from ..krca import APIRef
 from ..sli import (
     SLI_ASSESSMENT_VERSION,
+    SLI_ENTRYPOINT_FEATURE_SET,
     SLI_KINDS,
     SLIAssessmentPolicy,
     SLIAssessmentRequest,
@@ -158,8 +159,10 @@ class PrometheusAPIFeatureProvider:
         max_queries: int = 400,
         sli: Optional[SLIAssessmentRequest] = None,
     ) -> None:
-        if not dependencies:
-            raise ValueError("at least one APIDependencySpec is required")
+        if not dependencies and sli is None:
+            raise ValueError(
+                "at least one APIDependencySpec is required without an SLI source"
+            )
         if max_edges <= 0 or max_queries <= 0:
             raise ValueError("KRCA provider limits must be positive")
         identities = [(item.parent, item.child) for item in dependencies]
@@ -170,7 +173,7 @@ class PrometheusAPIFeatureProvider:
             raise ValueError("API dependency edge_id values must be unique")
         if cluster_id is not None and not cluster_id.strip():
             raise ValueError("KRCA cluster_id must not be empty")
-        if sli is not None and sli.source not in {
+        if sli is not None and dependencies and sli.source not in {
             api for item in dependencies for api in (item.parent, item.child)
         }:
             raise ValueError("SLI source API is not in the dependency graph")
@@ -184,6 +187,12 @@ class PrometheusAPIFeatureProvider:
 
     def collect(self, request: CollectionRequest) -> ProviderBatch:
         allowed_services = set(request.scope.resource_names)
+        if (
+            not self._dependencies
+            and self._sli is not None
+            and self._sli.source.service in allowed_services
+        ):
+            return self._collect_entrypoint(self._sli, request)
         selected = tuple(
             edge
             for edge in self._dependencies
@@ -240,7 +249,60 @@ class PrometheusAPIFeatureProvider:
                 )
             drafts.append(draft)
             partial_reasons.extend(edge_partial)
+        return self._batch(drafts, partial_reasons, cache)
 
+    def _collect_entrypoint(
+        self, sli: SLIAssessmentRequest, request: CollectionRequest
+    ) -> ProviderBatch:
+        """Compare the entrypoint with its own baseline when no call is declared."""
+
+        if self._max_queries < 2:
+            raise PermanentProviderError(
+                "the entrypoint SLI and its traffic exceed the query budget"
+            )
+        deadline = time.monotonic() + request.timeout_seconds
+        cache: Dict[Tuple[str, APIRef], _SeriesObservation] = {}
+        assessment = self._sli_facts(sli, None, request, deadline, cache)
+        comparison = assessment["source"]["comparison"]
+        usable = comparison["status"] != "INSUFFICIENT_DATA"
+        draft = EvidenceDraft(
+            source="prometheus",
+            kind="metric-summary",
+            observed_at=request.window.end,
+            subject=self._service_subject(request, sli.source.service),
+            summary=f"The user-facing SLI was compared for {sli.source.key}.",
+            facts={
+                "metric": "sli_entrypoint",
+                "feature_set": SLI_ENTRYPOINT_FEATURE_SET,
+                "result_status": "HAS_DATA" if usable else "INSUFFICIENT_DATA",
+                "sli_assessment": assessment,
+            },
+            provider="prometheus-krca-api-feature-provider",
+            query=" ; ".join(item.expression for item in cache.values()),
+            locator=(
+                f"prometheus://sli/entrypoint/{request.scope.namespace}/"
+                f"{sli.source.service}"
+            ),
+            completeness=1.0 if usable else 0.0,
+            confidence=1.0,
+        )
+        reasons = (
+            []
+            if usable
+            else [
+                f"{sli.source.key}: {code.lower()}"
+                for code in comparison["reason_codes"]
+            ]
+        )
+        return self._batch([draft], reasons, cache)
+
+    @staticmethod
+    def _batch(
+        drafts: Sequence[EvidenceDraft],
+        reasons: Sequence[str],
+        cache: Mapping[Tuple[str, APIRef], _SeriesObservation],
+    ) -> ProviderBatch:
+        partial_reasons = list(reasons)
         for observation in cache.values():
             if observation.warnings:
                 partial_reasons.append(
@@ -260,7 +322,7 @@ class PrometheusAPIFeatureProvider:
     def _sli_facts(
         self,
         sli: SLIAssessmentRequest,
-        edge: APIDependencySpec,
+        edge: Optional[APIDependencySpec],
         request: CollectionRequest,
         deadline: float,
         cache: Dict[Tuple[str, APIRef], _SeriesObservation],
@@ -285,7 +347,7 @@ class PrometheusAPIFeatureProvider:
         source_series, source = compare(sli.source, sli.sli_kind)
         child = {}
         associations = {}
-        for kind in SLI_KINDS:
+        for kind in SLI_KINDS if edge is not None else ():
             child_series, child[kind] = compare(edge.child, kind)
             associations[kind] = _associate_with_entrypoint(
                 source_series.samples,
@@ -573,21 +635,11 @@ class PrometheusAPIFeatureProvider:
         observed_at: str,
         completeness: float,
     ) -> EvidenceDraft:
-        subject = {
-            "api_version": "v1",
-            "kind": "Service",
-            "namespace": request.scope.namespace,
-            "name": edge.parent.service,
-            "uid": None,
-            "exists": True,
-        }
-        if self._cluster_id is not None:
-            subject["cluster_id"] = self._cluster_id
         return EvidenceDraft(
             source="prometheus",
             kind="metric-summary",
             observed_at=observed_at,
-            subject=subject,
+            subject=self._service_subject(request, edge.parent.service),
             summary=(
                 f"KRCA API edge features were computed for "
                 f"{edge.parent.key} -> {edge.child.key}."
@@ -600,8 +652,9 @@ class PrometheusAPIFeatureProvider:
             confidence=1.0,
         )
 
-    def _no_dependency_draft(self, request: CollectionRequest) -> EvidenceDraft:
-        service = request.scope.resource_names[0]
+    def _service_subject(
+        self, request: CollectionRequest, service: str
+    ) -> Dict[str, Any]:
         subject = {
             "api_version": "v1",
             "kind": "Service",
@@ -612,11 +665,15 @@ class PrometheusAPIFeatureProvider:
         }
         if self._cluster_id is not None:
             subject["cluster_id"] = self._cluster_id
+        return subject
+
+    def _no_dependency_draft(self, request: CollectionRequest) -> EvidenceDraft:
+        service = request.scope.resource_names[0]
         return EvidenceDraft(
             source="prometheus",
             kind="metric-summary",
             observed_at=request.window.end,
-            subject=subject,
+            subject=self._service_subject(request, service),
             summary="No configured API dependency edge matched the bounded scope.",
             facts={
                 "metric": "krca_api_edge_features",
