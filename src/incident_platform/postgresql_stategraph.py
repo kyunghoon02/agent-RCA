@@ -31,6 +31,8 @@ from .stategraph import (
     _format_time,
     _group_graph_records,
     _parse_time,
+    _resolution_identity,
+    stable_graph_id,
 )
 
 
@@ -480,18 +482,11 @@ def _load_ingest_targets(
     _load_latest_snapshots(
         cursor, found, [item["entity_id"] for item in grouped["snapshot_interval"]]
     )
-    cursor.execute(
-        """
-        SELECT DISTINCT relation_key FROM stategraph_relations
-        WHERE relation_type = 'RESOLVES_TO' AND source_entity_id = ANY(%s::text[])
-        """,
-        (list(found.entities),),
-    )
     _load_latest_relations(
         cursor,
         found,
         [
-            *(row[0] for row in cursor.fetchall()),
+            *_resolution_keys([*found.entities.values(), *grouped["entity"]]),
             *(item["relation_key"] for item in grouped["relation_interval"]),
         ],
     )
@@ -501,6 +496,24 @@ def _load_ingest_targets(
             ([item["event_id"] for item in grouped["event_aggregate"]],),
         )
     )
+
+
+def _resolution_keys(entities: Iterable[Mapping[str, Any]]) -> List[str]:
+    """Return the key of every placeholder link the rules may write."""
+
+    by_coordinates: Dict[Any, Dict[str, set]] = {}
+    for item in entities:
+        columns = _entity_columns(item)
+        identity_type = columns.pop("identity_type")
+        if identity_type in {"kubernetes-placeholder", "kubernetes-resource"}:
+            group = by_coordinates.setdefault(tuple(columns.items()), {})
+            group.setdefault(str(identity_type), set()).add(item["entity_id"])
+    return [
+        stable_graph_id("relkey", _resolution_identity(placeholder, resource))
+        for group in by_coordinates.values()
+        for placeholder in group.get("kubernetes-placeholder", ())
+        for resource in group.get("kubernetes-resource", ())
+    ]
 
 
 def _load_neighborhood(cursor: Any, found: _Slice, scope: InvestigationScope) -> None:
@@ -698,16 +711,17 @@ def _store_intervals(
 
 def _entity_columns(entity: Mapping[str, Any]) -> Dict[str, Optional[str]]:
     identity = EntityIdentity.from_contract(entity["identity"])
-    keys, scope = identity.keys, entity["scope"]
-    return {
+    columns = {
         "entity_type": entity["entity_type"],
         "identity_type": identity.identity_type,
         "name": entity["name"],
-        **{
-            name: keys.get(name) or scope.get(name)
-            for name in ("cluster_id", "namespace", "api_version")
-        },
     }
+    for name in ("cluster_id", "namespace", "api_version"):
+        value = identity.keys.get(name) or entity["scope"].get(name)
+        # An external Entity may describe its scope with something else than text,
+        # which no lookup can ask for.
+        columns[name] = value if isinstance(value, str) else None
+    return columns
 
 
 def _time(value: str) -> datetime:

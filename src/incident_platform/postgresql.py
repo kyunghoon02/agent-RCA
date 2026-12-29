@@ -337,7 +337,9 @@ def apply_migrations(
     applied: List[str] = []
     with _connection(connection_factory) as connection:
         with connection.cursor() as cursor:
-            # Several processes start together; each must see what the others applied.
+            # Several processes start together; each must see what the others applied
+            # while it waited for the lock.
+            cursor.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
             cursor.execute("SELECT pg_advisory_xact_lock(%s)", (_MIGRATION_LOCK_KEY,))
             cursor.execute(
                 """
