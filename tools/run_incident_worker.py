@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Claim durable Incidents and collect bounded in-cluster Evidence."""
+"""Claim durable Incidents and collect bounded Evidence, in-cluster or standalone."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ import ssl
 import threading
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
+from functools import partial
 from pathlib import Path
 from typing import Any, Callable, Mapping, Optional, Protocol
 
@@ -66,6 +67,7 @@ from incident_platform.projectors import (
     NetworkPolicyPathEvidenceProjector,
     PrometheusMetricEvidenceProjector,
     PrometheusWorkloadMetricEvidenceProjector,
+    SLIEntrypointEvidenceProjector,
 )
 from incident_platform.providers.change import DeploymentHistoryProvider
 from incident_platform.providers.http import BoundedJSONTransport
@@ -96,6 +98,15 @@ from incident_platform.resolution import (
 
 
 UTC = timezone.utc
+# Collector statuses and Evidence are stored in this order.
+_COLLECTOR_ORDER = (
+    "kubernetes",
+    "prometheus",
+    "prometheus-workload",
+    "loki-kernel-oom",
+    "hubble",
+    "deployment",
+)
 
 
 def _required_environment(name: str) -> str:
@@ -110,6 +121,16 @@ def _required_secret_environment(name: str) -> str:
     if not value.strip():
         raise ValueError(f"{name} is required")
     return value
+
+
+def _boolean_environment(name: str, default: bool) -> bool:
+    value = os.environ.get(name)
+    if value is None:
+        return default
+    normalized = value.strip().lower()
+    if normalized not in {"true", "false"}:
+        raise ValueError(f"{name} must be true or false")
+    return normalized == "true"
 
 
 @dataclass(frozen=True)
@@ -143,6 +164,9 @@ class IncidentWorkerRuntimeConfig:
     postgres_password: str
     network_paths_config_path: str = ""
     idle_poll_interval_seconds: float = 30.0
+    # False runs without a cluster: Kubernetes, deployment, kernel OOM and Hubble
+    # collection all need its API, and the adapter's Services replace its inventory.
+    kubernetes_enabled: bool = True
 
     def __post_init__(self) -> None:
         validate_claim_request(
@@ -176,10 +200,18 @@ class IncidentWorkerRuntimeConfig:
             raise ValueError("PostgreSQL port is invalid")
         if not self.krca_config_path.strip():
             raise ValueError("KRCA config path is required")
+        if not self.kubernetes_enabled and self.network_paths_config_path.strip():
+            raise ValueError("network path collection requires Kubernetes collection")
 
     @classmethod
     def from_environment(cls) -> "IncidentWorkerRuntimeConfig":
+        # An explicit switch, so a cluster deployment that loses an endpoint
+        # setting still fails to start instead of silently collecting less.
+        kubernetes_enabled = _boolean_environment(
+            "INCIDENT_WORKER_KUBERNETES_ENABLED", True
+        )
         return cls(
+            kubernetes_enabled=kubernetes_enabled,
             worker_id=os.environ.get("INCIDENT_WORKER_ID", os.environ.get("HOSTNAME", "")),
             cluster_id=_required_environment("INCIDENT_WORKER_CLUSTER_ID"),
             target_namespace=_required_environment("INCIDENT_WORKER_TARGET_NAMESPACE"),
@@ -209,8 +241,12 @@ class IncidentWorkerRuntimeConfig:
                 "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt",
             ),
             prometheus_base_url=_required_environment("PROMETHEUS_BASE_URL"),
-            loki_base_url=_required_environment("LOKI_BASE_URL"),
-            hubble_server=_required_environment("HUBBLE_SERVER"),
+            loki_base_url=(
+                _required_environment("LOKI_BASE_URL") if kubernetes_enabled else ""
+            ),
+            hubble_server=(
+                _required_environment("HUBBLE_SERVER") if kubernetes_enabled else ""
+            ),
             krca_config_path=_required_environment("INCIDENT_WORKER_KRCA_CONFIG"),
             neo4j_uri=_required_environment("NEO4J_URI"),
             neo4j_username=_required_environment("NEO4J_USERNAME"),
@@ -560,11 +596,12 @@ class ProfileAwareIncidentCollectionService:
         )
 
 
-def build_collection_service(
+def _kubernetes_collector_specs(
     config: IncidentWorkerRuntimeConfig,
-    incident_repository: PostgreSQLIncidentRepository,
-    krca_config: KRCARuntimeConfig,
-) -> ProfileAwareIncidentCollectionService:
+    prometheus_client: PrometheusHTTPAPI,
+) -> dict[str, CollectorSpec]:
+    """Build every collector that reads the cluster or needs its Pod identities."""
+
     with open(config.kubernetes_token_file, encoding="utf-8") as token_file:
         bearer_token = token_file.read().strip()
     ssl_context = ssl.create_default_context(cafile=config.kubernetes_ca_file)
@@ -619,29 +656,6 @@ def build_collection_service(
         page_size=100,
         max_replica_sets=500,
     )
-    prometheus_client = PrometheusHTTPAPI(config.prometheus_base_url)
-    prometheus_provider = PrometheusMetricProvider(
-        prometheus_client,
-        _prometheus_query_specs(krca_config),
-        cluster_id=config.cluster_id,
-    )
-    workload_specs = _prometheus_workload_query_specs(krca_config)
-    workload_collectors = (
-        (
-            CollectorSpec(
-                "prometheus-workload",
-                PrometheusWorkloadMetricProvider(
-                    prometheus_client,
-                    workload_specs,
-                    cluster_id=config.cluster_id,
-                ),
-                timeout_seconds=config.provider_timeout_seconds,
-                max_attempts=2,
-            ),
-        )
-        if workload_specs
-        else ()
-    )
     loki_kernel_oom_provider = LokiKernelOOMProvider(
         LokiHTTPAPI(config.loki_base_url),
         kubernetes_client,
@@ -662,42 +676,71 @@ def build_collection_service(
             NetworkPolicyPathProvider(HubbleCLIClient(config.hubble_server), prometheus_client,
                 load_network_paths(config.network_paths_config_path), cluster_id=config.cluster_id),
         )
+    specs = (
+        CollectorSpec(
+            "kubernetes",
+            kubernetes_provider,
+            timeout_seconds=config.provider_timeout_seconds,
+            max_attempts=2,
+        ),
+        CollectorSpec(
+            "loki-kernel-oom",
+            loki_kernel_oom_provider,
+            timeout_seconds=config.provider_timeout_seconds,
+            max_attempts=2,
+        ),
+        CollectorSpec(
+            "hubble",
+            hubble_provider,
+            timeout_seconds=config.provider_timeout_seconds,
+            max_attempts=2,
+            lookback_seconds=900,
+        ),
+        CollectorSpec(
+            "deployment",
+            deployment_provider,
+            timeout_seconds=config.provider_timeout_seconds,
+            max_attempts=2,
+        ),
+    )
+    return {spec.name: spec for spec in specs}
+
+
+def build_collection_service(
+    config: IncidentWorkerRuntimeConfig,
+    incident_repository: PostgreSQLIncidentRepository,
+    krca_config: KRCARuntimeConfig,
+) -> ProfileAwareIncidentCollectionService:
+    prometheus_client = PrometheusHTTPAPI(config.prometheus_base_url)
+    specs = {
+        "prometheus": CollectorSpec(
+            "prometheus",
+            PrometheusMetricProvider(
+                prometheus_client,
+                _prometheus_query_specs(krca_config),
+                cluster_id=config.cluster_id,
+            ),
+            timeout_seconds=config.provider_timeout_seconds,
+            max_attempts=2,
+        )
+    }
+    workload_specs = _prometheus_workload_query_specs(krca_config)
+    if workload_specs:
+        specs["prometheus-workload"] = CollectorSpec(
+            "prometheus-workload",
+            PrometheusWorkloadMetricProvider(
+                prometheus_client,
+                workload_specs,
+                cluster_id=config.cluster_id,
+            ),
+            timeout_seconds=config.provider_timeout_seconds,
+            max_attempts=2,
+        )
+    if config.kubernetes_enabled:
+        specs.update(_kubernetes_collector_specs(config, prometheus_client))
     return ProfileAwareIncidentCollectionService(
         incident_repository,
-        (
-            CollectorSpec(
-                "kubernetes",
-                kubernetes_provider,
-                timeout_seconds=config.provider_timeout_seconds,
-                max_attempts=2,
-            ),
-            CollectorSpec(
-                "prometheus",
-                prometheus_provider,
-                timeout_seconds=config.provider_timeout_seconds,
-                max_attempts=2,
-            ),
-            *workload_collectors,
-            CollectorSpec(
-                "loki-kernel-oom",
-                loki_kernel_oom_provider,
-                timeout_seconds=config.provider_timeout_seconds,
-                max_attempts=2,
-            ),
-            CollectorSpec(
-                "hubble",
-                hubble_provider,
-                timeout_seconds=config.provider_timeout_seconds,
-                max_attempts=2,
-                lookback_seconds=900,
-            ),
-            CollectorSpec(
-                "deployment",
-                deployment_provider,
-                timeout_seconds=config.provider_timeout_seconds,
-                max_attempts=2,
-            ),
-        ),
+        tuple(specs[name] for name in _COLLECTOR_ORDER if name in specs),
         prometheus_client,
         krca_config,
     )
@@ -715,6 +758,7 @@ class IncidentWorker:
         krca_config: KRCARuntimeConfig | None = None,
         krca_localization_service: KRCAGuidedIncidentLocalizationService | None = None,
         *,
+        register_services: Callable[[str], None] | None = None,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
         self._config = config
@@ -733,6 +777,7 @@ class IncidentWorker:
             )
         self._krca_config = krca_config
         self._krca_localization = krca_localization_service
+        self._register_services = register_services
         self._clock = clock
 
     def process_one(self) -> Mapping[str, Any]:
@@ -885,6 +930,8 @@ class IncidentWorker:
                 ),
                 max_candidates=self._config.localization_max_candidates,
             )
+            if self._register_services is not None:
+                self._register_services(claim.incident_id)
             profile = (
                 _selected_krca_profile(incident, self._krca_config)
                 if self._krca_config is not None
@@ -1104,6 +1151,7 @@ def build_worker(config: IncidentWorkerRuntimeConfig) -> IncidentWorker:
             PrometheusMetricEvidenceProjector(),
             PrometheusWorkloadMetricEvidenceProjector(),
             KRCAPIEdgeEvidenceProjector(),
+            SLIEntrypointEvidenceProjector(),
         ),
     )
     localization_service = ResolvedIncidentLocalizationService(
@@ -1123,6 +1171,16 @@ def build_worker(config: IncidentWorkerRuntimeConfig) -> IncidentWorker:
         localization_service,
         krca_config,
         krca_localization_service,
+        register_services=(
+            None
+            if config.kubernetes_enabled
+            else partial(
+                incident_localization_service.register_declared_services,
+                cluster_id=krca_config.cluster_id,
+                namespace=krca_config.namespace,
+                service_names=krca_config.service_names,
+            )
+        ),
     )
 
 

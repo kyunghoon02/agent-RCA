@@ -10,6 +10,7 @@ from .errors import ContractViolation, InvalidTransition
 from .evidence import format_time, parse_time
 from .repository import IncidentRepository
 from .stategraph import (
+    EntityIdentity,
     GraphLocalizer,
     GraphProjection,
     InvestigationScope,
@@ -58,6 +59,36 @@ class IncidentLocalizationService:
         self._stategraph_repository = stategraph_repository
         self._projectors = tuple(projectors)
         self._localizer = GraphLocalizer(stategraph_repository)
+
+    def register_declared_services(
+        self,
+        incident_id: str,
+        *,
+        cluster_id: str,
+        namespace: str,
+        service_names: Sequence[str],
+    ) -> None:
+        """Create the logical Services that this Incident's Evidence describes.
+
+        For runtimes without the Kubernetes inventory reconciler, where nothing
+        else creates an Entity before resolution. Only declared names are
+        accepted, so an alert label alone never makes a Service resolvable.
+        """
+
+        declared = {
+            EntityIdentity.logical_service(
+                cluster_id=cluster_id, namespace=namespace, service_name=name
+            ).entity_id
+            for name in service_names
+        }
+        records, _ = self._project(self._incident_repository.list_evidence(incident_id))
+        services = tuple(
+            record
+            for record in records
+            if record["record_type"] == "entity" and record["entity_id"] in declared
+        )
+        if services:
+            self._stategraph_repository.ingest(services)
 
     def localize_incident(
         self,

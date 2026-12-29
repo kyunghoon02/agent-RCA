@@ -112,6 +112,11 @@ profile 전용 Service scope, 15분 lookback, edge/query/sample budget을 부여
 누락 시 기존 Service 수집만 수행하고, 알 수 없는 profile이나 Alert source와 alerting API가
 다르면 fail-closed한다.
 
+`INCIDENT_WORKER_KUBERNETES_ENABLED=false`인 worker는 `kubernetes`, `loki-kernel-oom`, `hubble`,
+`deployment` collector를 만들지 않는다. inventory reconciler도 없으므로, 해당 Incident의
+Prometheus Evidence가 기술하는 logical Service를 Entity resolution 직전에 Graph에 등록한다.
+어댑터의 `resource_names`에 있는 이름만 등록하며, Alert label만으로는 등록되지 않는다.
+
 `KRCAPIEdgeEvidenceProjector`는 trusted runtime `cluster_id`가 있는 feature Evidence만
 logical Service 간 `CALLS` relation으로 변환한다. 원본 sample, PromQL과 계산 feature를
 Graph attribute로 복사하지 않으며, 이 metric-derived relation은

@@ -185,6 +185,11 @@ root cause가 아니며 fault-RCA 정확도는 별도 controlled-fault 평가가
 않고, 기존 `krca-api-edge-v1` Evidence의 `facts.sli_assessment`에 진입점과 child의 비교
 결과, 연관성, 사용한 policy를 함께 저장한다. 추가 PromQL은 없으며 edge/query budget도 같다.
 
+`dependencies`가 비어 있으면 edge가 없으므로 진입점 비교만 담은 `sli-entrypoint-v1` Evidence
+하나를 남긴다. `SLIEntrypointEvidenceProjector`가 이를 logical Service에 연결하고, KRCA
+drilldown 없이 원래 source Service를 조사 범위로 쓴다. `hops`는 빈 배열이다. 1.0.0 profile은
+여전히 edge가 하나 이상 필요하다.
+
 1. **구간 고정.** 조회 구간은 `startsAt - onset_lead - baseline`에서 시작하고
    `window_seconds`와 Incident 종료 시각 중 빠른 쪽에서 끝난다. worker가 늦게 처리해도
    기준 구간이 사라지지 않는다. `onset_lead` 구간은 이미 장애일 수 있어 기준값에서 제외한다.
