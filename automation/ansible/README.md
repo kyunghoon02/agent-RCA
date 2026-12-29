@@ -102,19 +102,29 @@ The StateGraph now lives in the Incident Platform's PostgreSQL. Its records are
 not copied: reports, Evidence and frozen Contexts were already in PostgreSQL, and
 the reconciler rebuilds the inventory within five minutes.
 
-1. Deploy while no Incident is being processed. An Incident localized before the
+1. Build an image from this version with `make build-incident-platform-image` and
+   pin its tag and digest for `reconciler` and `worker` in
+   [versions.yaml](../../platform/versions.yaml) and `tools/validate_phase0.py`.
+   The deployment refuses the images that still need Neo4j.
+2. Deploy while no Incident is being processed. An Incident localized before the
    first reconciliation ends in `ENTITY_NOT_FOUND`. `make deploy-incident-platform`
-   runs one reconciliation as part of its verification.
-2. After that verification passes, remove what the deployment no longer manages.
-   This deletes the old graph and cannot be undone.
+   runs one reconciliation and requires a filled graph as part of its verification.
+3. After that verification passes, check that the current context is the RCA control
+   cluster and that `graph-rca` holds nothing except Neo4j. Then remove what the
+   deployment no longer manages. This deletes the old graph and cannot be undone.
 
    ```bash
+   kubectl config current-context
+   kubectl get all,pvc,configmap,secret --namespace graph-rca
    kubectl delete secret stategraph-runtime-auth --namespace incident-platform
    kubectl delete namespace graph-rca
    ```
 
    The Neo4j volume is kept by its `Retain` policy until its PersistentVolume and
    the directory behind it are deleted by hand.
+4. A fault target that once hosted a full copy may still run Neo4j as well.
+   `make deploy-three-domain` no longer stops it; repeat step 3 there. The runtime
+   Secret may not exist on that cluster.
 
 ## Three-domain deployment
 

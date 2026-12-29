@@ -71,6 +71,7 @@ COLLECTION_WORK_CHANNEL = "incident_collection_work_ready"
 LOCALIZATION_WORK_CHANNEL = "incident_localization_work_ready"
 ANALYSIS_WORK_CHANNEL = "incident_analysis_work_ready"
 _CHANNEL_NAME = re.compile(r"[a-z_][a-z0-9_]{0,62}")
+_MIGRATION_LOCK_KEY = 7_203_118_441
 DEFAULT_MIGRATIONS_DIR = Path(__file__).resolve().parents[2] / "db" / "migrations"
 
 
@@ -336,6 +337,8 @@ def apply_migrations(
     applied: List[str] = []
     with _connection(connection_factory) as connection:
         with connection.cursor() as cursor:
+            # Several processes start together; each must see what the others applied.
+            cursor.execute("SELECT pg_advisory_xact_lock(%s)", (_MIGRATION_LOCK_KEY,))
             cursor.execute(
                 """
                 CREATE TABLE IF NOT EXISTS schema_migrations (

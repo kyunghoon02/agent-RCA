@@ -129,15 +129,11 @@ class PostgreSQLStateGraphRepository:
             )
             managed = list(stored.entities)
             _load_latest_snapshots(cursor, stored, managed)
-            stored.add_relations(
-                _documents(
-                    cursor,
-                    """
-                    SELECT document FROM stategraph_relations
-                    WHERE source_entity_id = ANY(%s::text[]) AND valid_to IS NULL
-                    """,
-                    (managed,),
-                )
+            _load_relations(
+                cursor,
+                stored,
+                "source_entity_id = ANY(%s::text[]) AND valid_to IS NULL",
+                (managed,),
             )
             _load_ingest_targets(cursor, stored, plan.grouped)
             graph = stored.repository()
@@ -231,6 +227,8 @@ class PostgreSQLStateGraphRepository:
     def _writing(self) -> Iterator[Any]:
         with _connection(self._connection_factory) as connection:
             with connection.cursor() as cursor:
+                # After waiting for the lock, a statement must see what was committed.
+                cursor.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
                 cursor.execute("SELECT pg_advisory_xact_lock(%s)", (_WRITE_LOCK_KEY,))
                 yield cursor
 
@@ -255,8 +253,8 @@ _PRUNE_STATEMENTS = (
     )
     """,
     """
-    DELETE FROM stategraph_snapshots WHERE snapshot_id IN (
-        SELECT item.snapshot_id FROM stategraph_snapshots AS item
+    DELETE FROM stategraph_snapshots WHERE interval_id IN (
+        SELECT item.interval_id FROM stategraph_snapshots AS item
         WHERE item.valid_to < %(cutoff)s
           AND NOT EXISTS (
             SELECT 1 FROM stategraph_history_pins AS pin
@@ -269,8 +267,8 @@ _PRUNE_STATEMENTS = (
     )
     """,
     """
-    DELETE FROM stategraph_relations WHERE relation_id IN (
-        SELECT item.relation_id FROM stategraph_relations AS item
+    DELETE FROM stategraph_relations WHERE interval_id IN (
+        SELECT item.interval_id FROM stategraph_relations AS item
         WHERE item.valid_to < %(cutoff)s
           AND NOT EXISTS (
             SELECT 1 FROM stategraph_history_pins AS pin
@@ -320,35 +318,20 @@ _PRUNE_STATEMENTS = (
 
 
 class _Slice:
-    """The stored records one operation needs, by ID."""
+    """The stored records one operation needs.
+
+    Intervals are held by the key that orders them, so a restored history has the
+    order in which it was recorded.
+    """
 
     def __init__(self) -> None:
         self.entities: Dict[str, Dict[str, Any]] = {}
-        self.snapshots: Dict[str, Dict[str, Any]] = {}
-        self.relations: Dict[str, Dict[str, Any]] = {}
+        self.snapshots: Dict[int, Dict[str, Any]] = {}
+        self.relations: Dict[int, Dict[str, Any]] = {}
         self.events: Dict[str, Dict[str, Any]] = {}
-
-    @classmethod
-    def of(cls, graph: InMemoryStateGraphRepository) -> "_Slice":
-        found = cls()
-        found.add_entities(graph.list_entities())
-        for entity_id in found.entities:
-            found.add_snapshots(graph.list_snapshots(entity_id))
-        found.add_relations(graph.list_relations())
-        found.add_events(graph.list_events())
-        return found
 
     def add_entities(self, items: Iterable[Dict[str, Any]]) -> None:
         self.entities.update((item["entity_id"], item) for item in items)
-
-    def add_snapshots(self, items: Iterable[Dict[str, Any]]) -> None:
-        self.snapshots.update((item["snapshot_id"], item) for item in items)
-
-    def add_relations(self, items: Iterable[Dict[str, Any]]) -> None:
-        self.relations.update((item["relation_id"], item) for item in items)
-
-    def add_events(self, items: Iterable[Dict[str, Any]]) -> None:
-        self.events.update((item["event_id"], item) for item in items)
 
     def in_domain(self, entity_id: str, scope: InvestigationScope) -> bool:
         entity = self.entities.get(entity_id)
@@ -359,8 +342,8 @@ class _Slice:
     def repository(self) -> InMemoryStateGraphRepository:
         return InMemoryStateGraphRepository.from_stored(
             entities=self.entities.values(),
-            snapshots=self.snapshots.values(),
-            relations=self.relations.values(),
+            snapshots=(self.snapshots[key] for key in sorted(self.snapshots)),
+            relations=(self.relations[key] for key in sorted(self.relations)),
             events=self.events.values(),
         )
 
@@ -391,34 +374,64 @@ def _load_entities(cursor: Any, found: _Slice, entity_ids: Iterable[str]) -> Non
 def _load_latest_snapshots(
     cursor: Any, found: _Slice, entity_ids: Sequence[str]
 ) -> None:
-    found.add_snapshots(
-        _documents(
-            cursor,
-            """
-            SELECT DISTINCT ON (entity_id) document FROM stategraph_snapshots
-            WHERE entity_id = ANY(%s::text[])
-            ORDER BY entity_id, valid_from DESC, valid_to DESC NULLS FIRST, snapshot_id DESC
-            """,
-            (list(entity_ids),),
-        )
+    cursor.execute(
+        """
+        SELECT latest.interval_id, latest.document
+        FROM unnest(%s::text[]) AS wanted (entity_id)
+        CROSS JOIN LATERAL (
+            SELECT interval_id, document FROM stategraph_snapshots AS item
+            WHERE item.entity_id = wanted.entity_id
+            ORDER BY item.interval_id DESC LIMIT 1
+        ) AS latest
+        """,
+        (list(entity_ids),),
     )
+    found.snapshots.update(cursor.fetchall())
 
 
 def _load_window_snapshots(
     cursor: Any, found: _Slice, entity_ids: Sequence[str], window: EvidenceWindow
 ) -> None:
     start, end = _bounds(window)
-    found.add_snapshots(
-        _documents(
-            cursor,
-            """
-            SELECT document FROM stategraph_snapshots
-            WHERE entity_id = ANY(%s::text[]) AND valid_from <= %s
-              AND (valid_to IS NULL OR valid_to >= %s)
-            """,
-            (list(entity_ids), end, start),
-        )
+    cursor.execute(
+        """
+        SELECT interval_id, document FROM stategraph_snapshots
+        WHERE entity_id = ANY(%s::text[]) AND valid_from <= %s
+          AND (valid_to IS NULL OR valid_to >= %s)
+        """,
+        (list(entity_ids), end, start),
     )
+    found.snapshots.update(cursor.fetchall())
+
+
+def _load_relations(
+    cursor: Any, found: _Slice, condition: str, parameters: Any
+) -> List[Dict[str, Any]]:
+    cursor.execute(
+        f"SELECT interval_id, document FROM stategraph_relations WHERE {condition}",
+        parameters,
+    )
+    rows = cursor.fetchall()
+    found.relations.update(rows)
+    return [document for _, document in rows]
+
+
+def _load_latest_relations(
+    cursor: Any, found: _Slice, relation_keys: Iterable[str]
+) -> None:
+    cursor.execute(
+        """
+        SELECT latest.interval_id, latest.document
+        FROM unnest(%s::text[]) AS wanted (relation_key)
+        CROSS JOIN LATERAL (
+            SELECT interval_id, document FROM stategraph_relations AS item
+            WHERE item.relation_key = wanted.relation_key
+            ORDER BY item.interval_id DESC LIMIT 1
+        ) AS latest
+        """,
+        (sorted(set(relation_keys)),),
+    )
+    found.relations.update(cursor.fetchall())
 
 
 def _load_ingest_targets(
@@ -467,25 +480,24 @@ def _load_ingest_targets(
     _load_latest_snapshots(
         cursor, found, [item["entity_id"] for item in grouped["snapshot_interval"]]
     )
-    found.add_relations(
-        _documents(
-            cursor,
-            """
-            SELECT DISTINCT ON (relation_key) document FROM stategraph_relations
-            WHERE relation_key = ANY(%s::text[])
-               OR (relation_type = 'RESOLVES_TO' AND source_entity_id = ANY(%s::text[]))
-            ORDER BY relation_key, valid_from DESC, valid_to DESC NULLS FIRST, relation_id DESC
-            """,
-            (
-                [item["relation_key"] for item in grouped["relation_interval"]],
-                list(found.entities),
-            ),
-        )
+    cursor.execute(
+        """
+        SELECT DISTINCT relation_key FROM stategraph_relations
+        WHERE relation_type = 'RESOLVES_TO' AND source_entity_id = ANY(%s::text[])
+        """,
+        (list(found.entities),),
     )
-    found.add_events(
-        _documents(
-            cursor,
-            "SELECT document FROM stategraph_events WHERE event_id = ANY(%s::text[])",
+    _load_latest_relations(
+        cursor,
+        found,
+        [
+            *(row[0] for row in cursor.fetchall()),
+            *(item["relation_key"] for item in grouped["relation_interval"]),
+        ],
+    )
+    found.events.update(
+        _events(
+            cursor, "event_id = ANY(%s::text[])",
             ([item["event_id"] for item in grouped["event_aggregate"]],),
         )
     )
@@ -501,16 +513,16 @@ def _load_neighborhood(cursor: Any, found: _Slice, scope: InvestigationScope) ->
     for _ in range(scope.max_depth):
         if not frontier or len(reached) >= scope.max_entities:
             break
-        relations = _documents(
+        relations = _load_relations(
             cursor,
+            found,
             """
-            SELECT document FROM stategraph_relations
-            WHERE (source_entity_id = ANY(%(frontier)s::text[])
-                   OR destination_entity_id = ANY(%(frontier)s::text[]))
-              AND (cardinality(%(types)s::text[]) = 0
-                   OR relation_type = ANY(%(types)s::text[]))
-              AND right(reference_key, length(%(suffix)s::text)) = %(suffix)s::text
-              AND valid_from <= %(end)s AND (valid_to IS NULL OR valid_to >= %(start)s)
+            (source_entity_id = ANY(%(frontier)s::text[])
+             OR destination_entity_id = ANY(%(frontier)s::text[]))
+            AND (cardinality(%(types)s::text[]) = 0
+                 OR relation_type = ANY(%(types)s::text[]))
+            AND right(reference_key, length(%(suffix)s::text)) = %(suffix)s::text
+            AND valid_from <= %(end)s AND (valid_to IS NULL OR valid_to >= %(start)s)
             """,
             {
                 "frontier": sorted(frontier),
@@ -520,7 +532,6 @@ def _load_neighborhood(cursor: Any, found: _Slice, scope: InvestigationScope) ->
                 "end": end,
             },
         )
-        found.add_relations(relations)
         neighbors = {
             item[side]
             for item in relations
@@ -532,40 +543,45 @@ def _load_neighborhood(cursor: Any, found: _Slice, scope: InvestigationScope) ->
 
     entity_ids = sorted(reached)
     _load_window_snapshots(cursor, found, entity_ids, scope.window)
-    found.add_events(
-        _documents(
+    found.events.update(
+        _events(
             cursor,
-            """
-            SELECT document FROM stategraph_events
-            WHERE entity_id = ANY(%s::text[]) AND first_seen_at <= %s
-              AND last_seen_at >= %s
-            """,
+            "entity_id = ANY(%s::text[]) AND first_seen_at <= %s AND last_seen_at >= %s",
             (entity_ids, end, start),
         )
     )
     # Recent changes count relations of every type between the reached Entities.
-    found.add_relations(
-        _documents(
-            cursor,
-            """
-            SELECT document FROM stategraph_relations
-            WHERE source_entity_id = ANY(%s::text[])
-              AND destination_entity_id = ANY(%s::text[])
-              AND valid_from BETWEEN %s AND %s
-            """,
-            (entity_ids, entity_ids, start, end),
-        )
+    _load_relations(
+        cursor,
+        found,
+        """
+        source_entity_id = ANY(%s::text[]) AND destination_entity_id = ANY(%s::text[])
+        AND valid_from BETWEEN %s AND %s
+        """,
+        (entity_ids, entity_ids, start, end),
     )
+
+
+def _events(
+    cursor: Any, condition: str, parameters: Any
+) -> List[Tuple[str, Dict[str, Any]]]:
+    cursor.execute(
+        f"SELECT event_id, document FROM stategraph_events WHERE {condition}",
+        parameters,
+    )
+    return cursor.fetchall()
 
 
 # --- Storing ------------------------------------------------------------------------
 
 
 def _store_changes(
-    cursor: Any, before: _Slice, graph: InMemoryStateGraphRepository
+    cursor: Any, stored: _Slice, graph: InMemoryStateGraphRepository
 ) -> None:
-    after = _Slice.of(graph)
-    for key, item in _changed(before.entities, after.entities):
+    entities = graph.list_entities()
+    for item in entities:
+        if stored.entities.get(item["entity_id"]) == item:
+            continue
         columns = _entity_columns(item)
         cursor.execute(
             """
@@ -577,7 +593,7 @@ def _store_changes(
                 last_seen_at = EXCLUDED.last_seen_at, document = EXCLUDED.document
             """,
             (
-                key,
+                item["entity_id"],
                 item["domain"],
                 columns["entity_type"],
                 columns["identity_type"],
@@ -585,44 +601,38 @@ def _store_changes(
                 columns["cluster_id"],
                 columns["namespace"],
                 columns["api_version"],
-                item["last_seen_at"],
+                _time(item["last_seen_at"]),
                 _json(item),
             ),
         )
-    for key, item in _changed(before.snapshots, after.snapshots):
-        cursor.execute(
-            """
-            INSERT INTO stategraph_snapshots (
-                snapshot_id, entity_id, valid_from, valid_to, document
-            ) VALUES (%s, %s, %s, %s, %s::jsonb)
-            ON CONFLICT (snapshot_id) DO UPDATE SET
-                valid_to = EXCLUDED.valid_to, document = EXCLUDED.document
-            """,
-            (key, item["entity_id"], item["valid_from"], item["valid_to"], _json(item)),
-        )
-    for key, item in _changed(before.relations, after.relations):
-        cursor.execute(
-            """
-            INSERT INTO stategraph_relations (
-                relation_id, relation_key, relation_type, reference_key,
-                source_entity_id, destination_entity_id, valid_from, valid_to, document
-            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb)
-            ON CONFLICT (relation_id) DO UPDATE SET
-                valid_to = EXCLUDED.valid_to, document = EXCLUDED.document
-            """,
-            (
-                key,
-                item["relation_key"],
-                item["relation_type"],
-                item["reference_key"],
-                item["source_entity_id"],
-                item["destination_entity_id"],
-                item["valid_from"],
-                item["valid_to"],
-                _json(item),
-            ),
-        )
-    for key, item in _changed(before.events, after.events):
+    snapshots = [
+        item
+        for entity in entities
+        for item in graph.list_snapshots(entity["entity_id"])
+    ]
+    _store_intervals(
+        cursor,
+        "stategraph_snapshots",
+        ("entity_id",),
+        stored.snapshots,
+        snapshots,
+    )
+    _store_intervals(
+        cursor,
+        "stategraph_relations",
+        (
+            "relation_key",
+            "relation_type",
+            "reference_key",
+            "source_entity_id",
+            "destination_entity_id",
+        ),
+        stored.relations,
+        graph.list_relations(),
+    )
+    for item in graph.list_events():
+        if stored.events.get(item["event_id"]) == item:
+            continue
         cursor.execute(
             """
             INSERT INTO stategraph_events (
@@ -633,19 +643,57 @@ def _store_changes(
                 last_seen_at = EXCLUDED.last_seen_at, document = EXCLUDED.document
             """,
             (
-                key,
+                item["event_id"],
                 item["entity_id"],
-                item["first_seen_at"],
-                item["last_seen_at"],
+                _time(item["first_seen_at"]),
+                _time(item["last_seen_at"]),
                 _json(item),
             ),
         )
 
 
-def _changed(
-    before: Mapping[str, Mapping[str, Any]], after: Mapping[str, Mapping[str, Any]]
-) -> Iterator[Tuple[str, Mapping[str, Any]]]:
-    return ((key, item) for key, item in after.items() if before.get(key) != item)
+def _store_intervals(
+    cursor: Any,
+    table: str,
+    columns: Tuple[str, ...],
+    stored: Mapping[int, Mapping[str, Any]],
+    current: Sequence[Mapping[str, Any]],
+) -> None:
+    """Match each history with its stored rows by position.
+
+    Ingest changes only the last interval of a history or appends to it, so the
+    stored rows are always the first ones and keep their order. ``columns[0]``
+    names the history an interval belongs to.
+    """
+
+    rows: Dict[str, List[int]] = {}
+    for interval_id in sorted(stored):
+        rows.setdefault(stored[interval_id][columns[0]], []).append(interval_id)
+    positions: Dict[str, int] = {}
+    for item in current:
+        history = item[columns[0]]
+        position = positions.get(history, 0)
+        positions[history] = position + 1
+        valid_to = None if item["valid_to"] is None else _time(item["valid_to"])
+        if position < len(rows.get(history, ())):
+            interval_id = rows[history][position]
+            if stored[interval_id] != item:
+                cursor.execute(
+                    f"UPDATE {table} SET valid_to = %s, document = %s::jsonb "
+                    "WHERE interval_id = %s",
+                    (valid_to, _json(item), interval_id),
+                )
+            continue
+        cursor.execute(
+            f"INSERT INTO {table} ({', '.join(columns)}, valid_from, valid_to, document) "
+            f"VALUES ({'%s, ' * len(columns)}%s, %s, %s::jsonb)",
+            (
+                *(item[column] for column in columns),
+                _time(item["valid_from"]),
+                valid_to,
+                _json(item),
+            ),
+        )
 
 
 def _entity_columns(entity: Mapping[str, Any]) -> Dict[str, Optional[str]]:
@@ -662,8 +710,11 @@ def _entity_columns(entity: Mapping[str, Any]) -> Dict[str, Optional[str]]:
     }
 
 
+def _time(value: str) -> datetime:
+    # PostgreSQL rounds digits below a microsecond and Python drops them, so a row
+    # is always selected by the time the rules compare.
+    return _parse_time(value, "timestamp")
+
+
 def _bounds(window: EvidenceWindow) -> Tuple[datetime, datetime]:
-    return (
-        _parse_time(window.start, "window.start"),
-        _parse_time(window.end, "window.end"),
-    )
+    return _time(window.start), _time(window.end)

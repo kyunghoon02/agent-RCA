@@ -18,6 +18,7 @@
     - "{{ stategraph_smoke_remote_directory }}"
     - "{{ stategraph_smoke_remote_directory }}/src"
     - "{{ stategraph_smoke_remote_directory }}/contracts"
+    - "{{ stategraph_smoke_remote_directory }}/db"
     - "{{ stategraph_smoke_remote_directory }}/tools"
 
 - name: Copy the StateGraph smoke Python source
@@ -32,6 +33,14 @@
   ansible.builtin.copy:
     src: "{{ playbook_dir }}/../../../contracts/"
     dest: "{{ stategraph_smoke_remote_directory }}/contracts/"
+    owner: root
+    group: root
+    mode: preserve
+
+- name: Copy the PostgreSQL migrations
+  ansible.builtin.copy:
+    src: "{{ playbook_dir }}/../../../db/"
+    dest: "{{ stategraph_smoke_remote_directory }}/db/"
     owner: root
     group: root
     mode: preserve

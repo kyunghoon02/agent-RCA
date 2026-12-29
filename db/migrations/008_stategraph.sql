@@ -1,5 +1,7 @@
 -- The temporal StateGraph. Columns beside `document` exist only to select rows;
--- the document is the validated graph record.
+-- the document is the validated graph record. Intervals have their own key, in the
+-- order they were recorded: a state that leaves and returns within one observation
+-- time has two intervals with the same record ID.
 CREATE TABLE stategraph_entities (
     entity_id TEXT PRIMARY KEY,
     domain TEXT NOT NULL,
@@ -17,18 +19,19 @@ CREATE INDEX stategraph_entities_lookup_idx
     ON stategraph_entities (cluster_id, namespace, name);
 
 CREATE TABLE stategraph_snapshots (
-    snapshot_id TEXT PRIMARY KEY,
+    interval_id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     entity_id TEXT NOT NULL REFERENCES stategraph_entities (entity_id),
     valid_from TIMESTAMPTZ NOT NULL,
     valid_to TIMESTAMPTZ,
     document JSONB NOT NULL
 );
 
-CREATE INDEX stategraph_snapshots_entity_time_idx
-    ON stategraph_snapshots (entity_id, valid_from DESC);
+CREATE INDEX stategraph_snapshots_entity_idx
+    ON stategraph_snapshots (entity_id, interval_id);
+CREATE INDEX stategraph_snapshots_closed_idx ON stategraph_snapshots (valid_to);
 
 CREATE TABLE stategraph_relations (
-    relation_id TEXT PRIMARY KEY,
+    interval_id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     relation_key TEXT NOT NULL,
     relation_type TEXT NOT NULL,
     reference_key TEXT NOT NULL,
@@ -39,8 +42,9 @@ CREATE TABLE stategraph_relations (
     document JSONB NOT NULL
 );
 
-CREATE INDEX stategraph_relations_key_time_idx
-    ON stategraph_relations (relation_key, valid_from DESC);
+CREATE INDEX stategraph_relations_key_idx
+    ON stategraph_relations (relation_key, interval_id);
+CREATE INDEX stategraph_relations_closed_idx ON stategraph_relations (valid_to);
 CREATE INDEX stategraph_relations_source_idx
     ON stategraph_relations (source_entity_id, valid_from);
 CREATE INDEX stategraph_relations_destination_idx
@@ -75,3 +79,7 @@ CREATE TABLE stategraph_history_pin_entities (
 
 CREATE INDEX stategraph_history_pin_entities_entity_idx
     ON stategraph_history_pin_entities (entity_id);
+
+-- The journal records which cycles were applied to a graph. This graph is empty, so
+-- a cycle applied to an earlier store must not count: its retry would be skipped.
+DELETE FROM stategraph_observation_cycles;
