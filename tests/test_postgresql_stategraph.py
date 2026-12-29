@@ -39,6 +39,7 @@ from incident_platform.stategraph import (
     StateGraphReconciliationRepository,
     StateGraphReconciliationScope,
     StateGraphRepository,
+    _resolution_identity,
     stable_graph_id,
     state_content_hash,
 )
@@ -485,6 +486,38 @@ class PostgreSQLStateGraphContractTests(PostgreSQLStateGraphTestCase):
             [self.scope_around(first["entity_id"], minutes=(0, 1))],
         )
 
+    def test_a_link_key_already_in_use_is_rejected(self):
+        pod, placeholder = (entity(kind, "cart", 0, 5, 1) for kind in ("resource", "placeholder"))
+        others = [entity("logical", name, 0, 5, 1) for name in ("cart", "payment")]
+        identity = _resolution_identity(placeholder["entity_id"], pod["entity_id"])
+        taken = {
+            **relation(*(item["entity_id"] for item in others), 1, 2),
+            "relation_key": stable_graph_id("relkey", identity),
+        }
+        reference = InMemoryStateGraphRepository()
+        for graph in (reference, self.repository):
+            graph.ingest((*others, taken))
+            graph.ingest((placeholder,))
+            with self.assertRaisesRegex(ContractViolation, "relation_key collision"):
+                graph.ingest((pod,))
+
+    def test_an_external_scope_need_not_be_text(self):
+        identity = EntityIdentity.external(domain="payments", external_key="gateway")
+        self.assert_like_the_reference(
+            [
+                (
+                    {
+                        **entity("logical", "gateway", 0, 5, 1),
+                        "entity_id": identity.entity_id,
+                        "identity": identity.to_contract(),
+                        "domain": "payments",
+                        "scope": {"namespace": {"region": "eu"}},
+                    },
+                )
+            ],
+            [self.scope_around(identity.entity_id)],
+        )
+
     def test_coordinates_must_agree_with_the_identity(self):
         pod = entity("placeholder", "cart", 0, 5, 1)
         for changed in (
@@ -636,21 +669,27 @@ class PostgreSQLStateGraphContractTests(PostgreSQLStateGraphTestCase):
 
 
 class MigrationTests(PostgreSQLStateGraphTestCase):
-    def schema(self):
+    def schema(self, isolation="read committed"):
         import psycopg
 
         name = f"stategraph_migration_{uuid.uuid4().hex}"
         self._admin.execute(f"CREATE SCHEMA {name}")
         self.addCleanup(self._admin.execute, f"DROP SCHEMA {name} CASCADE")
-        return lambda: psycopg.connect(
-            os.environ["POSTGRES_TEST_DSN"], options=f"-c search_path={name}"
+        options = (
+            f"-c search_path={name} "
+            f"-c default_transaction_isolation={isolation.replace(' ', chr(92) + ' ')}"
         )
+        return lambda: psycopg.connect(os.environ["POSTGRES_TEST_DSN"], options=options)
 
     def test_processes_that_start_together_apply_each_migration_once(self):
-        connect = self.schema()
-        with ThreadPoolExecutor(max_workers=6) as executor:
-            applied = list(executor.map(lambda _: apply_migrations(connect), range(6)))
-        self.assertEqual(sorted(map(bool, applied)), [False] * 5 + [True])
+        for isolation in ("read committed", "repeatable read", "serializable"):
+            with self.subTest(default=isolation):
+                connect = self.schema(isolation)
+                with ThreadPoolExecutor(max_workers=6) as executor:
+                    applied = list(
+                        executor.map(lambda _: apply_migrations(connect), range(6))
+                    )
+                self.assertEqual(sorted(map(bool, applied)), [False] * 5 + [True])
 
     def test_cycles_applied_to_an_earlier_store_are_forgotten(self):
         connect = self.schema()

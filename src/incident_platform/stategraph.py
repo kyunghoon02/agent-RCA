@@ -567,6 +567,18 @@ def _build_reconciliation_plan(
     )
 
 
+def _resolution_identity(placeholder_id: str, resource_id: str) -> Dict[str, str]:
+    """Identify the relation from a placeholder to the resource it turned out to be."""
+
+    return {
+        "source_entity_id": placeholder_id,
+        "relation_type": "RESOLVES_TO",
+        "destination_entity_id": resource_id,
+        "reference_key": placeholder_id,
+        "projector": "stategraph-identity-reconciler",
+    }
+
+
 @runtime_checkable
 class StateGraphRepository(Protocol):
     """Storage port required by projection and bounded Graph localization.
@@ -876,13 +888,9 @@ class InMemoryStateGraphRepository:
                     _parse_time(resource["first_seen_at"], "Entity.first_seen_at"),
                 )
             )
-            relation_identity = {
-                "source_entity_id": placeholder["entity_id"],
-                "relation_type": "RESOLVES_TO",
-                "destination_entity_id": resource["entity_id"],
-                "reference_key": placeholder["entity_id"],
-                "projector": "stategraph-identity-reconciler",
-            }
+            relation_identity = _resolution_identity(
+                placeholder["entity_id"], resource["entity_id"]
+            )
             relation_key = stable_graph_id("relkey", relation_identity)
             self.append_or_extend_relation(
                 {
