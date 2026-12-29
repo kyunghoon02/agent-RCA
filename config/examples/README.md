@@ -110,6 +110,39 @@ OOMKilled, image pull failure, missing ConfigMap 증명 조건을 만족할 때�
 `incident_platform_agent_model_enabled`를 `false`로 바꾼다. 배포가 worker에 이 값을 설정하고
 API key를 요구하지 않는다.
 
+## 상태 지표와 log
+
+두 항목은 선택이다. 적어 두면 장애 전 기준 구간과 비교해, 달라진 것만 Report의 `함께 바뀐 것`에
+악화 시작과의 시차와 함께 나온다. 악화보다 먼저 바뀐 것부터, 가까운 순서로 적는다. 진입점 서비스와,
+KRCA가 고른 하위 서비스(최대 3개)를 비교한다. 시점만 비교하므로 원인으로 확정하지 않는다.
+
+**`prometheus.signals`** (최대 10개)는 서비스마다 시계열 하나를 돌려주는 PromQL이다. instance가
+여럿이면 `max by (namespace, service)`처럼 합친다.
+
+| 항목 | 의미 |
+|---|---|
+| `direction` | 나빠지는 방향. `increase` 또는 `decrease` |
+| `minimum_change`, `minimum_change_ratio` | 기준값에서 이만큼 벗어나야 변화로 본다. 둘 중 큰 쪽을 쓴다 |
+| `minimum_samples` | 연속으로 벗어나야 하는 표본 수. 기본 4. 재시작처럼 한 번이면 충분한 것은 1 |
+
+**`logs`** 는 Loki에서 횟수만 센다. log 원문은 요청하지 않으므로 Evidence, Report와 모델에 들어가지
+않는다.
+
+- `labels`는 Loki stream label의 이름이다. `service` label 값은 어댑터의 서비스 이름과 같아야 한다.
+- `patterns`(1~10개)의 `match`에 맞는 줄 수를 센다. log에서 뽑아낸 문자열은 남기지 않으므로, 구분해서
+  보고 싶은 오류는 각각 등록한다. Evidence에는 `match` 대신 `pattern_id`가 남는다.
+- `match`는 Loki가 RE2로 판정한다. `\d \w \s \b`는 ASCII만 뜻하므로 한글이 섞인 log에는 글자를 그대로
+  적는다. 문자 클래스, 그룹, 수량자, 맨 앞의 `(?i)`는 쓸 수 있고, 전후방 탐색, 역참조, `\p{...}`는
+  어댑터를 읽을 때 거부한다. 반복 횟수는 `{0,99}`처럼 99까지다. 글자 그대로의 `{`는 `\{`로 적는다.
+  `.*`나 `\b`처럼 글자를 하나도 읽지 않고 맞을 수 있는 `match`도 거부한다.
+  구조만 보고 판단하므로, `^\b$|error`처럼 한쪽이 절대 맞을 수 없는 `match`도 함께 거부한다.
+- 장애 구간에 `minimum_matches`번 이상 나오고 분당 횟수가 기준의 `minimum_rate_ratio`배 이상이면
+  변화로 본다. Report의 장애 값은 늘어난 뒤부터 마지막으로 나온 때까지의 분당 횟수다.
+- worker에 `LOKI_BASE_URL`이 필요하다. 인증이 필요한 Loki는 지원하지 않는다.
+
+조회하지 못했거나 비교할 표본이 없는 항목은 정상으로 보지 않는다. 근본 원인이 확정됐는지와 관계없이
+`함께 바뀐 것`의 `비교하지 못했거나 자료가 부족한 항목`에 남긴다.
+
 ## 정책 조정
 
 `sli` 값은 초기 기본값이며 실제 장애로 보정되지 않았다. `onset_lead_seconds`는 Alert의

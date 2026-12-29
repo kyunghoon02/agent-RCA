@@ -12,7 +12,7 @@ from urllib.parse import urlencode, urlsplit, urlunsplit
 
 from ..errors import PermanentProviderError, RetryableProviderError
 from ..evidence import CollectionRequest, EvidenceDraft, ProviderBatch, parse_time
-from .http import BoundedJSONTransport
+from .http import BoundedJSONTransport, query_error_type
 from .kubernetes import (
     KubernetesInventoryClient,
     KubernetesResourceSpec,
@@ -120,35 +120,15 @@ class LokiHTTPAPI:
     ) -> LokiRangeResult:
         if limit <= 0:
             raise PermanentProviderError("Loki query limit must be positive")
-        parameters = urlencode(
-            {
-                "query": expression,
-                "start": str(_timestamp_ns(start, "Loki query start")),
-                "end": str(_timestamp_ns(end, "Loki query end")),
-                "limit": str(limit),
-                "direction": "forward",
-            }
-        )
-        payload = self._transport.get_json(
-            f"{self._base_url}/loki/api/v1/query_range?{parameters}",
+        result = self._range(
+            expression,
+            "streams",
+            start=start,
+            end=end,
             timeout_seconds=timeout_seconds,
-            headers=self._headers,
+            limit=str(limit),
+            direction="forward",
         )
-        if payload.get("status") != "success":
-            error_type = payload.get("errorType", "unknown")
-            if error_type in {"timeout", "canceled"}:
-                raise RetryableProviderError(f"Loki query failed: {error_type}")
-            raise PermanentProviderError(f"Loki query failed: {error_type}")
-        data = payload.get("data")
-        if not isinstance(data, Mapping) or data.get("resultType") != "streams":
-            raise PermanentProviderError(
-                "Loki range query did not return log streams"
-            )
-        result = data.get("result")
-        if not isinstance(result, list) or not all(
-            isinstance(stream, Mapping) for stream in result
-        ):
-            raise PermanentProviderError("Loki stream result is malformed")
 
         streams = []
         entry_count = 0
@@ -180,6 +160,70 @@ class LokiHTTPAPI:
                 "Loki returned more log entries than the requested limit"
             )
         return LokiRangeResult(tuple(streams))
+
+    def count_range(
+        self,
+        expression: str,
+        *,
+        start: str,
+        end: str,
+        step_seconds: int,
+        timeout_seconds: float,
+    ) -> Tuple[Mapping[str, Any], ...]:
+        """Evaluate a metric query over logs; the response holds numbers only."""
+
+        result = self._range(
+            expression,
+            "matrix",
+            start=start,
+            end=end,
+            timeout_seconds=timeout_seconds,
+            step=f"{step_seconds}s",
+        )
+        if not all(
+            isinstance(item.get("metric"), Mapping) and isinstance(item.get("values"), list)
+            for item in result
+        ):
+            raise PermanentProviderError("Loki metric series is malformed")
+        return tuple(result)
+
+    def _range(
+        self,
+        expression: str,
+        result_type: str,
+        *,
+        start: str,
+        end: str,
+        timeout_seconds: float,
+        **options: str,
+    ) -> Sequence[Mapping[str, Any]]:
+        parameters = urlencode(
+            {
+                "query": expression,
+                "start": str(_timestamp_ns(start, "Loki query start")),
+                "end": str(_timestamp_ns(end, "Loki query end")),
+                **options,
+            }
+        )
+        payload = self._transport.get_json(
+            f"{self._base_url}/loki/api/v1/query_range?{parameters}",
+            timeout_seconds=timeout_seconds,
+            headers=self._headers,
+        )
+        if payload.get("status") != "success":
+            error_type = query_error_type(payload)
+            if error_type in {"timeout", "canceled"}:
+                raise RetryableProviderError(f"Loki query failed: {error_type}")
+            raise PermanentProviderError(f"Loki query failed: {error_type}")
+        data = payload.get("data")
+        if not isinstance(data, Mapping) or data.get("resultType") != result_type:
+            raise PermanentProviderError(f"Loki range query did not return {result_type}")
+        result = data.get("result")
+        if not isinstance(result, list) or not all(
+            isinstance(item, Mapping) for item in result
+        ):
+            raise PermanentProviderError("Loki range result is malformed")
+        return result
 
 
 @dataclass(frozen=True)

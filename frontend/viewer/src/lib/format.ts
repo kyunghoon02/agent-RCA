@@ -56,6 +56,19 @@ export function formatRatio(value: number | null | undefined): string {
   return `${Math.round(clamped * 100)}%`;
 }
 
+/** Mirrors `format_change_value` in src/incident_platform/service_changes.py. */
+export function formatChangeValue(value: number, unit: string): string {
+  if (unit === "ratio") return `${(value * 100).toFixed(1)}%`;
+  if (unit === "bytes") return `${(value / (1024 * 1024)).toFixed(1)} MiB`;
+  const suffix: Record<string, string> = {
+    seconds: " s",
+    milliseconds: " ms",
+    per_second: "/s",
+    per_minute: "/min",
+  };
+  return `${Number(value.toPrecision(4))}${suffix[unit] ?? ""}`;
+}
+
 export function formatInteger(value: number | null | undefined): string {
   if (value === null || value === undefined || Number.isNaN(value)) return INVALID;
   return new Intl.NumberFormat("en-US").format(value);

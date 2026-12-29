@@ -196,6 +196,86 @@ describe("Symptom and fault localization", () => {
     expect(focused).toEqual(["ev-frontend-5xx-01"]);
   });
 
+  it("lists what changed around the regression and opens its Evidence", async () => {
+    const { detail, work } = await loadLocalized(ranked);
+    const change = {
+      service: "frontend",
+      source: "prometheus" as const,
+      change_id: "resident_memory",
+      unit: "bytes",
+      baseline_value: 4e8,
+      incident_value: 9e8,
+      onset_at: "2026-01-01T00:00:00Z",
+      onset_offset_seconds: -75,
+      reason_codes: [] as string[],
+      evidence_id: "ev-frontend-memory-01",
+    };
+    detail.reports[0].report.sli_assessment = {
+      evidence_ids: [change.evidence_id],
+      hops: [],
+      changes: [
+        change,
+        {
+          ...change,
+          source: "logs" as const,
+          change_id: "connection-refused",
+          unit: "per_minute",
+          baseline_value: 0,
+          incident_value: 60.04,
+          onset_offset_seconds: 0,
+          reason_codes: ["NO_BASELINE_LOG_LINES"],
+        },
+      ],
+    };
+    const focused: string[] = [];
+    render(
+      <ReportTab
+        incident={detail.incident}
+        reports={detail.reports}
+        agentRuns={detail.agent_runs}
+        work={work}
+        onFocusEvidence={(id) => focused.push(id)}
+      />,
+    );
+
+    const section = screen.getByText("함께 바뀐 것").closest("section");
+    expect(section).toHaveTextContent("resident_memory381.5 MiB → 858.3 MiB악화 75초 전부터");
+    expect(section).toHaveTextContent("connection-refused0/min → 60.04/min악화와 동시에");
+    expect(screen.getAllByText("기준 구간에 log 없음")).toHaveLength(1);
+    expect(section).toHaveTextContent("증명된 원인이 아닙니다");
+    section?.querySelector("button")?.click();
+    expect(focused).toEqual([change.evidence_id]);
+  });
+
+  it("shows comparisons that could not be made beside a proven root cause", async () => {
+    const { detail, work } = await loadLocalized(ranked);
+    const missing = "Usable data for frontend resident_memory: QUERY_FAILED";
+    const report = detail.reports[0].report;
+    report.root_cause = {
+      summary: "Proven elsewhere.",
+      entity: report.hypotheses[0].entity,
+      supporting_evidence_ids: [],
+      reference_document_ids: [],
+    };
+    report.sli_assessment = {
+      evidence_ids: [],
+      hops: [],
+      changes: [],
+      incomplete_changes: [missing],
+    };
+    renderReport(detail, work);
+    const section = screen.getByText("함께 바뀐 것").closest("section");
+    expect(section).toHaveTextContent("비교한 항목 중에는 바뀐 것이 없습니다.");
+    expect(section).toHaveTextContent(`비교하지 못했거나 자료가 부족한 항목${missing}`);
+  });
+
+  it("omits the section for Reports without changes", async () => {
+    const { detail, work } = await loadLocalized(ranked);
+    detail.reports[0].report.sli_assessment = { evidence_ids: [], hops: [] };
+    renderReport(detail, work);
+    expect(screen.queryByText("함께 바뀐 것")).not.toBeInTheDocument();
+  });
+
   it("says so when no downstream service stood out or no ranking exists", async () => {
     const calm = await loadLocalized({
       ...ranked,
