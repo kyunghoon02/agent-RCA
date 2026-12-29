@@ -1138,7 +1138,12 @@ def build_worker(config: IncidentWorkerRuntimeConfig) -> IncidentWorker:
         driver,
         database=config.neo4j_database,
     )
-    resolver = ServiceToEntityResolver(graph_repository)
+    resolver = ServiceToEntityResolver(
+        graph_repository,
+        declared_services=(
+            None if config.kubernetes_enabled else krca_config.service_names
+        ),
+    )
     incident_localization_service = IncidentLocalizationService(
         incident_repository,
         graph_repository,

@@ -187,8 +187,9 @@ root cause가 아니며 fault-RCA 정확도는 별도 controlled-fault 평가가
 
 `dependencies`가 비어 있으면 edge가 없으므로 진입점 비교만 담은 `sli-entrypoint-v1` Evidence
 하나를 남긴다. `SLIEntrypointEvidenceProjector`가 이를 logical Service에 연결하고, KRCA
-drilldown 없이 원래 source Service를 조사 범위로 쓴다. `hops`는 빈 배열이다. 1.0.0 profile은
-여전히 edge가 하나 이상 필요하다.
+drilldown 없이 원래 source Service를 조사 범위로 쓴다. `hops`는 빈 배열이다. 이 Evidence가 없거나
+Incident·profile과 맞지 않거나 조사 구간을 벗어나면 edge Evidence와 같이 fail-closed한다. 1.0.0
+profile은 여전히 edge가 하나 이상 필요하다.
 
 1. **구간 고정.** 조회 구간은 `startsAt - onset_lead - baseline`에서 시작하고
    `window_seconds`와 Incident 종료 시각 중 빠른 쪽에서 끝난다. worker가 늦게 처리해도

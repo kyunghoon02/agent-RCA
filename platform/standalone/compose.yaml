@@ -35,8 +35,10 @@ services:
       POSTGRES_USER: agent_rca
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
       POSTGRES_INITDB_ARGS: --data-checksums --auth-host=scram-sha-256
+      VIEWER_POSTGRES_PASSWORD: ${VIEWER_POSTGRES_PASSWORD:?set VIEWER_POSTGRES_PASSWORD in .env}
     volumes:
       - postgresql-data:/var/lib/postgresql/data
+      - ./initdb:/docker-entrypoint-initdb.d:ro
     healthcheck:
       test: ["CMD-SHELL", 'pg_isready --username="$$POSTGRES_USER" --dbname="$$POSTGRES_DB"']
       interval: 5s
@@ -74,6 +76,7 @@ services:
       - --timeout=30
       - --access-logfile=-
       - --error-logfile=-
+      - --no-control-socket
       - tools.run_incident_receiver:application
     environment:
       <<: *postgres
@@ -146,9 +149,13 @@ services:
       - --worker-class=gthread
       - --timeout=30
       - --error-logfile=-
+      - --no-control-socket
       - tools.run_incident_viewer:application
     environment:
       <<: *postgres
+      # A role that can only read, created by initdb/viewer-role.sql.
+      POSTGRES_USERNAME: agent_rca_viewer
+      POSTGRES_PASSWORD: ${VIEWER_POSTGRES_PASSWORD:?set VIEWER_POSTGRES_PASSWORD in .env}
       VIEWER_BEARER_TOKEN: ${VIEWER_BEARER_TOKEN:?set VIEWER_BEARER_TOKEN in .env}
     depends_on:
       incident-webhook:

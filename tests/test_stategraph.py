@@ -371,6 +371,14 @@ class StateGraphRepositoryTests(unittest.TestCase):
             "2026-08-12T01:04:00Z",
         )
 
+        closed = repository.list_relations()[0]
+        repository.append_or_extend_relation(closed)
+        self.assertEqual(repository.list_relations(), [closed])
+        with self.assertRaisesRegex(ContractViolation, "overlap"):
+            repository.append_or_extend_relation(
+                {**closed, "evidence_ids": ["ev-stategraph-relation-0004"]}
+            )
+
     def test_localization_retains_converging_non_tree_relation_evidence(self) -> None:
         repository = InMemoryStateGraphRepository()
         source_id = graph_entity_id("frontend")

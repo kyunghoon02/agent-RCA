@@ -1009,6 +1009,9 @@ class InMemoryStateGraphRepository:
                     raise ContractViolation(
                         "relation_key collision with different relation identity"
                     )
+                if latest == candidate:
+                    # A retry after an interrupted localization repeats the same record.
+                    return copy.deepcopy(latest)
                 latest_from = _parse_time(latest["valid_from"], "Relation.valid_from")
                 latest_to = (
                     _parse_time(latest["valid_to"], "Relation.valid_to")

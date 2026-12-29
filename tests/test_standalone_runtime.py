@@ -7,6 +7,7 @@ import re
 import tempfile
 import unittest
 from contextlib import ExitStack
+from datetime import timedelta
 from pathlib import Path
 from unittest.mock import patch
 
@@ -19,6 +20,8 @@ from incident_platform.incident_work import (
     InMemoryIncidentLocalizationWorkRepository,
     InMemoryIncidentWorkRepository,
 )
+from incident_platform.errors import PermanentProviderError
+from incident_platform.evidence import format_time
 from incident_platform.incidents import AlertmanagerIngestionService
 from incident_platform.krca_runtime import load_krca_runtime_config
 from incident_platform.providers.krca_metrics import PrometheusAPIFeatureProvider
@@ -28,6 +31,7 @@ from tests.test_krca_runtime import CONFIG as BOUTIQUE_CONFIG
 from tests.test_sli_rca_pipeline import (
     ADAPTER as BOOKSTORE,
     ERROR_ALERT,
+    FIRED_AT,
     NOW,
     FakePrometheus,
     alert_payload,
@@ -95,13 +99,16 @@ class StandaloneWorkerTests(unittest.TestCase):
 
     analyze = pipeline.SLIRCAPipelineTests.analyze
 
-    def run_incident(self, adapter_path, telemetry, payload):
+    def run_incident(
+        self, adapter_path, telemetry, payload, *, graph=None, now=NOW, collected=None
+    ):
         self.adapter = load_krca_runtime_config(adapter_path)
         self.incidents = InMemoryIncidentRepository()
-        graph = InMemoryStateGraphRepository()
+        self.graph = graph or InMemoryStateGraphRepository()
         collection = InMemoryIncidentWorkRepository(self.incidents)
         localization = InMemoryIncidentLocalizationWorkRepository(self.incidents)
-        prometheus = FakePrometheus(self.adapter, telemetry)
+        self.localization_work = localization
+        prometheus = self.prometheus = FakePrometheus(self.adapter, telemetry)
         driver = type("Driver", (), {"verify_connectivity": lambda self: None})()
 
         def forbidden(*_, **__):
@@ -115,7 +122,7 @@ class StandaloneWorkerTests(unittest.TestCase):
             "PostgreSQLIncidentLocalizationWorkRepository": lambda factory: localization,
             "create_neo4j_driver": lambda *args: driver,
             "apply_neo4j_schema": lambda *args, **kwargs: None,
-            "Neo4jStateGraphRepository": lambda *args, **kwargs: graph,
+            "Neo4jStateGraphRepository": lambda *args, **kwargs: self.graph,
             "PrometheusHTTPAPI": lambda url: prometheus,
             "KubernetesHTTPAPI": forbidden,
             "LokiHTTPAPI": forbidden,
@@ -134,8 +141,8 @@ class StandaloneWorkerTests(unittest.TestCase):
             worker = incident_runtime.build_worker(
                 incident_runtime.IncidentWorkerRuntimeConfig.from_environment()
             )
-        worker._clock = lambda: NOW
-        worker._collection._clock = lambda: NOW
+        worker._clock = lambda: now
+        worker._collection._clock = lambda: now
         self.incident_id = (
             AlertmanagerIngestionService(self.incidents)
             .ingest(payload, received_at=NOW)[0]
@@ -145,6 +152,8 @@ class StandaloneWorkerTests(unittest.TestCase):
         self.collected = worker.process_one()
         self.assertEqual(self.collected["status"], "PROCESSED", self.collected)
         localization.enqueue(self.incident_id, available_at=NOW)
+        if collected is not None:
+            collected(worker)
         return worker.process_one()
 
     def test_single_service_regression_is_reported_against_its_baseline(self):
@@ -204,6 +213,86 @@ class StandaloneWorkerTests(unittest.TestCase):
                 )
                 self.assertEqual(localized["status"], status, localized)
         self.assertEqual(localized["error_code"], "ENTITY_NOT_FOUND")
+
+
+    def test_a_removed_service_is_not_resolved_from_an_older_graph(self):
+        payload = single_payload(krca_profile="")
+        first = self.run_incident(
+            SINGLE, single_telemetry(step(100.0, 900.0)), payload
+        )
+        self.assertEqual(first["status"], "PROCESSED", first)
+        raw = yaml.safe_load(SINGLE.read_text(encoding="utf-8").replace("app-server", "renamed"))
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "adapter.yaml"
+            path.write_text(yaml.safe_dump(raw), encoding="utf-8")
+            second = self.run_incident(path, {}, payload, graph=self.graph)
+        self.assertEqual(second["error_code"], "ENTITY_NOT_FOUND")
+
+    def test_a_regression_after_the_incident_end_is_never_reported(self):
+        payload = single_payload()
+
+        def resolve(_):
+            payload["alerts"][0].update(
+                status="resolved", endsAt=format_time(FIRED_AT + timedelta(minutes=1))
+            )
+            AlertmanagerIngestionService(self.incidents).ingest(
+                payload, received_at=NOW + timedelta(minutes=10)
+            )
+
+        localized = self.run_incident(
+            SINGLE,
+            single_telemetry(
+                step(100.0, 900.0, onset=(FIRED_AT + timedelta(minutes=3)).timestamp())
+            ),
+            payload,
+            now=NOW + timedelta(minutes=10),
+            collected=resolve,
+        )
+        self.assertEqual(localized["status"], "FAILED", localized)
+        self.assertEqual(self.incidents.get(self.incident_id)["status"], "FAILED")
+
+    def test_a_failed_sli_query_is_not_reported_as_an_ordinary_result(self):
+        class FailingRate(FakePrometheus):
+            def query_range(self, expression, **window):
+                if "histogram_quantile" in expression and 'operation="' in expression:
+                    raise PermanentProviderError("rejected")
+                return super().query_range(expression, **window)
+
+        with patch(f"{__name__}.FakePrometheus", FailingRate):
+            localized = self.run_incident(
+                SINGLE, single_telemetry(step(100.0, 900.0)), single_payload()
+            )
+        self.assertEqual(self.collected["collector_statuses"]["prometheus-api"], "FAILED")
+        self.assertEqual(localized["status"], "FAILED", localized)
+
+    def test_an_interrupted_localization_can_be_retried(self):
+        raw = yaml.safe_load(SINGLE.read_text(encoding="utf-8"))
+        raw["profiles"][0]["dependencies"] = [
+            {
+                "edge_id": "request-write-file",
+                "parent": {"service": "app-server", "operation": "handle-request"},
+                "child": {"service": "app-server", "operation": "write-file"},
+            }
+        ]
+
+        def stored_before_the_worker_stopped(worker):
+            service = worker._krca_localization._localization_service
+            records, _ = service._project(self.incidents.list_evidence(self.incident_id))
+            self.assertIn("relation_interval", {item["record_type"] for item in records})
+            self.graph.ingest(records)
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "adapter.yaml"
+            path.write_text(yaml.safe_dump(raw), encoding="utf-8")
+            localized = self.run_incident(
+                path,
+                single_telemetry(step(100.0, 900.0)),
+                single_payload(),
+                collected=stored_before_the_worker_stopped,
+            )
+        self.assertEqual(localized["status"], "PROCESSED", localized)
+        assessment = self.analyze(localized)[1]["sli_assessment"]
+        self.assertEqual(assessment["hops"][0]["operation"], "write-file")
 
 
 class RuntimeSwitchTests(unittest.TestCase):
@@ -272,6 +361,13 @@ class ComposeTests(unittest.TestCase):
                 os.environ, service_environment(service), clear=True
             ):
                 config.from_environment()
+
+    def test_viewer_api_does_not_use_the_owner_of_the_database(self):
+        viewer = service_environment("viewer-api")
+        owner = compose()["services"]["postgresql"]["environment"]["POSTGRES_USER"]
+        self.assertNotEqual(viewer["POSTGRES_USERNAME"], owner)
+        role = (STANDALONE / "initdb/viewer-role.sql").read_text(encoding="utf-8")
+        self.assertIn(f"CREATE ROLE {viewer['POSTGRES_USERNAME']} LOGIN", role)
 
     def test_example_settings_name_the_example_adapter(self):
         settings = example_settings()

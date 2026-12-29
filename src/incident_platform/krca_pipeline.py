@@ -17,6 +17,7 @@ from .resolution import (
     InvestigationScopeFactory,
     ServiceToEntityResolver,
 )
+from .sli import SLI_ENTRYPOINT_FEATURE_SET
 from .stategraph import InvestigationScope
 
 
@@ -371,6 +372,11 @@ class KRCAGuidedIncidentLocalizationService:
             expected_edges,
             evidence,
         )
+        if not expected_edges:
+            # Without call edges the entrypoint comparison is the feature Evidence.
+            feature_window = self._validated_entrypoint_window(
+                request, alerting_api, evidence
+            )
         feature_run = self._drilldown.localize(
             request.incident_id,
             window=feature_window,
@@ -505,18 +511,53 @@ class KRCAGuidedIncidentLocalizationService:
                 "KRCA feature Evidence does not cover the selected profile"
             )
         if not expected_edges:
-            # A profile without call edges has nothing to drill into; the plan
-            # falls back to the Incident's own Service.
             return (), request.window
         if len(windows) != 1:
             raise ContractViolation("KRCA feature Evidence windows are inconsistent")
-        start, end = next(iter(windows))
-        if parse_time(start, "feature start") < parse_time(
+        window = EvidenceWindow(*next(iter(windows)))
+        self._require_window_in_scope(request, window)
+        return tuple(by_edge[key] for key in sorted(by_edge)), window
+
+    def _validated_entrypoint_window(
+        self,
+        request: EntityResolutionRequest,
+        alerting_api: APIRef,
+        evidence: Sequence[Mapping[str, Any]],
+    ) -> EvidenceWindow:
+        selected = [
+            item
+            for item in evidence
+            if item["facts"].get("feature_set") == SLI_ENTRYPOINT_FEATURE_SET
+        ]
+        if len(selected) != 1:
+            raise ContractViolation(
+                "a profile without call edges requires exactly one entrypoint SLI Evidence"
+            )
+        item = selected[0]
+        validate_contract("evidence-item.schema.json", item)
+        source = item["facts"]["sli_assessment"]["source"]
+        if (
+            item["incident_id"] != request.incident_id
+            or item["subject"].get("cluster_id") != request.cluster_id
+            or item["subject"].get("namespace") != request.namespace
+            or item["subject"].get("name") != request.service_name
+            or APIRef(source["service"], source["operation"]) != alerting_api
+        ):
+            raise ContractViolation(
+                "entrypoint SLI Evidence does not match the Incident and its profile"
+            )
+        window = EvidenceWindow(item["window"]["start"], item["window"]["end"])
+        # An Incident resolved after collection must not report what followed its end.
+        self._require_window_in_scope(request, window)
+        return window
+
+    @staticmethod
+    def _require_window_in_scope(
+        request: EntityResolutionRequest, window: EvidenceWindow
+    ) -> None:
+        if parse_time(window.start, "feature start") < parse_time(
             request.window.start, "scope start"
-        ) or parse_time(end, "feature end") > parse_time(
+        ) or parse_time(window.end, "feature end") > parse_time(
             request.window.end, "scope end"
         ):
             raise ContractViolation("KRCA feature window is outside the Incident scope")
-        return tuple(by_edge[key] for key in sorted(by_edge)), EvidenceWindow(
-            start, end
-        )
