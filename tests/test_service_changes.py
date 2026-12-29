@@ -201,7 +201,7 @@ class LogComparisonTests(unittest.TestCase):
         for match in (
             r"(?<=a)b", r"a(?=b)", r"a(?!b)", r"(\w+)\1", r"(?P<a>b)(?P=a)", "a++",
             "a{2}+", "(?>a)b", r"\p{L}+", r"end\Z", "[[:alpha:]]+", "a{,3}", "(?#note)a",
-            r"(?x)a b", r"\N{BULLET}", r"\u0041", "a{1001}",
+            r"(?x)a b", r"\N{BULLET}", r"\u0041", "a{0,501}",
         ):
             with self.subTest(match=match):
                 with self.assertRaisesRegex(ValueError, "RE2 and Python share"):
@@ -377,6 +377,7 @@ class Loki:
     def __init__(self, counts, *, services=("app-server",), error=None, failing=""):
         self.counts, self.services, self.error = counts, services, error
         self.failing = failing
+        self.lines = lambda _: 20
         self.queries = []
 
     def count_range(self, expression, *, start, end, step_seconds, **window):
@@ -403,7 +404,7 @@ class Loki:
                     if json.dumps(key) in expression
                 ]
             else:
-                found.append(({"service": service}, lambda _: 20))
+                found.append(({"service": service}, self.lines))
         return tuple(
             {"metric": labels, "values": sampled(value, **window)}
             for labels, value in found
@@ -578,6 +579,16 @@ class ServiceChangePipelineTests(standalone.StandaloneWorkerCase):
         stored = json.dumps(self.incidents.list_evidence(self.incident_id))
         self.assertIn("|~ <one-user>", stored)
         self.assertNotIn("user@example", stored)
+
+    def test_a_change_without_baseline_logs_says_so(self):
+        loki = Loki({"TimeoutError": step(0, 4)})
+        loki.lines = step(0, 20)
+        assessment = self.report({}, loki, logs=LOGS)["sli_assessment"]
+        self.assertEqual([item["change_id"] for item in assessment["changes"]], ["timeouts"])
+        self.assertIn(
+            "Usable data for app-server timeouts: NO_BASELINE_LOG_LINES",
+            assessment["missing_evidence"],
+        )
 
     def test_a_failed_collector_is_missing_evidence(self):
         report = self.report({}, Loki({}, error=RuntimeError("bug")), logs=LOGS)
