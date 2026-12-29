@@ -276,7 +276,7 @@ StateGraph record로 변환한다. Persistent graph는 Incident와 같은 Postgr
 | Deployment history | 연결됨 | retained ReplicaSet 기반 image/resource 변경과 변경 부재 |
 | Tempo | telemetry 검증 연결 | trace 저장과 service graph 생성, Incident trace Provider는 미연결 |
 | Cilium/Hubble | 정책 차단 Evidence 경로 runtime 검증; 신규 dependency 진단은 로컬 검증 | 기존 서비스 집계와 별도로 opt-in path Provider가 caller/destination/등록 port/TCP를 대조하고 Prometheus CLIENT RPC error와 연결함. retention UNKNOWN으로 신규 Report는 PARTIAL만 허용 |
-| Application log | 계획 | 일반 application/container log Incident Provider는 미연결 |
+| Application log | 서비스 어댑터에서 선택 | 선언한 pattern과 오류 이름의 횟수를 장애 전과 비교. log 원문은 수집하지 않음 |
 
 새 Provider도 동일한 `EvidenceDraft → EvidenceBuilder → EvidenceItem` 경계를 사용한다.
 새 오류 유형을 지원하려면 Provider뿐 아니라 schema, Projector, localization policy와
@@ -389,7 +389,7 @@ native 검증의 첫 OOM 실행에서는 기존 오류율 규칙의 `for: 2m`을
 - PostgreSQL과 local PV의 정기 backup/restore 운영 및 HA는 구현하지 않았다.
 - fault-target 원격 조회 credential은 제한된 RBAC의 장기 ServiceAccount token이며,
   production workload identity와 자동 rotation은 아직 구현되지 않았다.
-- 일반 application log와 trace를 Incident Evidence로 수집하는 Provider가 없다.
+- application log는 서비스 어댑터가 선언한 pattern과 오류 이름의 횟수만 비교한다. trace를 수집하는 Provider는 없다.
 - Hubble Relay의 bounded buffer가 Incident 전체 window를 보존했는지는 현재 입증할 수 없다.
   따라서 matching flow가 없으면 `PARTIAL`과 retention `UNKNOWN`으로 남긴다.
 - fault-target Hubble Relay는 public endpoint가 아닌 VPC 내부 제한 NodePort지만, Relay

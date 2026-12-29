@@ -66,12 +66,17 @@ def example_settings():
 def service_environment(name):
     """Resolve one service's environment as Compose does with a filled .env."""
 
-    settings = {key: value or "filled-with-a-long-value" for key, value in example_settings().items()}
+    settings = example_settings()
 
     def resolve(match):
-        return settings.get(match["name"]) or match["default"] or ""
+        value = settings.get(match["name"], "")
+        if not value and match["required"]:
+            return "filled-with-a-long-value"
+        return value or match["default"] or ""
 
-    pattern = re.compile(r"\$\{(?P<name>\w+)(?::-(?P<default>[^}]*)|:\?[^}]*)?\}")
+    pattern = re.compile(
+        r"\$\{(?P<name>\w+)(?::-(?P<default>[^}]*)|(?P<required>:\?)[^}]*)?\}"
+    )
     return {
         key: pattern.sub(resolve, str(value))
         for key, value in compose()["services"][name]["environment"].items()
@@ -99,7 +104,7 @@ def single_telemetry(latency):
     }
 
 
-class StandaloneWorkerTests(unittest.TestCase):
+class StandaloneWorkerCase(unittest.TestCase):
     """The real entrypoint with no cluster client, no reconciler and an empty graph."""
 
     analyze = pipeline.SLIRCAPipelineTests.analyze
@@ -113,6 +118,8 @@ class StandaloneWorkerTests(unittest.TestCase):
         graph=None,
         now=NOW,
         collected=None,
+        prometheus=None,
+        loki=None,
         **settings,
     ):
         self.adapter = load_krca_runtime_config(adapter_path)
@@ -121,7 +128,9 @@ class StandaloneWorkerTests(unittest.TestCase):
         collection = InMemoryIncidentWorkRepository(self.incidents)
         localization = InMemoryIncidentLocalizationWorkRepository(self.incidents)
         self.localization_work = localization
-        prometheus = self.prometheus = FakePrometheus(self.adapter, telemetry)
+        prometheus = self.prometheus = prometheus or FakePrometheus(
+            self.adapter, telemetry
+        )
 
         def forbidden(*_, **__):
             raise AssertionError("standalone runtime built a cluster client")
@@ -135,7 +144,7 @@ class StandaloneWorkerTests(unittest.TestCase):
             "PostgreSQLStateGraphRepository": lambda factory: self.graph,
             "PrometheusHTTPAPI": lambda url: prometheus,
             "KubernetesHTTPAPI": forbidden,
-            "LokiHTTPAPI": forbidden,
+            "LokiHTTPAPI": (lambda url: loki) if loki is not None else forbidden,
             "HubbleCLIClient": forbidden,
         }
         environment = {
@@ -167,6 +176,8 @@ class StandaloneWorkerTests(unittest.TestCase):
             collected(worker)
         return worker.process_one()
 
+
+class StandaloneWorkerTests(StandaloneWorkerCase):
     def test_single_service_regression_is_reported_against_its_baseline(self):
         localized = self.run_incident(
             SINGLE, single_telemetry(step(100.0, 900.0)), single_payload()
@@ -175,7 +186,11 @@ class StandaloneWorkerTests(unittest.TestCase):
         self.assertEqual(localized["status"], "PROCESSED", localized)
         self.assertEqual(
             self.collected["collector_statuses"],
-            {"prometheus": "SUCCEEDED", "prometheus-api": "SUCCEEDED"},
+            {
+                "prometheus": "SUCCEEDED",
+                "prometheus-api": "SUCCEEDED",
+                "prometheus-signals": "SUCCEEDED",
+            },
         )
         report = self.analyze(localized)[1]
         assessment = report["sli_assessment"]

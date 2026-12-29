@@ -4,6 +4,7 @@ from .deployment import DeploymentChangeEvidenceProjector
 from .hubble import HubbleNetworkFlowEvidenceProjector
 from .kubernetes import KubernetesEvidenceProjector
 from .krca import KRCAPIEdgeEvidenceProjector, SLIEntrypointEvidenceProjector
+from .service_changes import ServiceChangeEvidenceProjector
 from .loki import LokiKernelOOMEvidenceProjector
 from .network_policy import NetworkPolicyPathEvidenceProjector
 from .prometheus import (
@@ -21,4 +22,5 @@ __all__ = [
     "PrometheusMetricEvidenceProjector",
     "PrometheusWorkloadMetricEvidenceProjector",
     "SLIEntrypointEvidenceProjector",
+    "ServiceChangeEvidenceProjector",
 ]

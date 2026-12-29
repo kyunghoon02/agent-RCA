@@ -23,10 +23,36 @@ prometheus:
     latency_baseline: >-
       1000 * histogram_quantile(0.95, sum by (namespace, service, operation, le)
       (rate(app_operation_duration_seconds_bucket{{scope}}[10m] offset 1h))) >= 0
+  # Optional. Metrics that hint at why the service slowed down, up to ten. Each query
+  # returns one series per service and is compared with the same baseline as above.
+  # These two come with the official Prometheus client libraries.
+  signals:
+    - signal_id: resident_memory
+      query: max by (namespace, service) (process_resident_memory_bytes{{scope}})
+      unit: bytes
+      direction: increase
+      minimum_change: 104857600  # 100 MiB
+      minimum_change_ratio: 0.3
+    - signal_id: process_restarts
+      query: max by (namespace, service) (changes(process_start_time_seconds{{scope}}[2m]))
+      unit: count
+      direction: increase
+      minimum_change: 1
+      minimum_samples: 1
   step_seconds: 15
   max_samples_per_query: 4000
   minimum_aligned_samples: 8
   maximum_time_lag: 5
+
+# Optional; needs LOKI_BASE_URL. Matches are counted inside Loki and lines are never
+# read. Error names such as TimeoutError are counted without being declared.
+# logs:
+#   labels: {namespace: namespace, service: service}
+#   patterns:
+#     - pattern_id: connection-refused
+#       match: "(?i)connection refused"
+#   minimum_matches: 5      # Fewer matches than this are ignored.
+#   minimum_rate_ratio: 3   # How many times the baseline rate counts as a change.
 
 collection:
   window_seconds: 2400

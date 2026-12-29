@@ -546,6 +546,42 @@
         },
         "causality_verified": {
           "const": false
+        },
+        "changes": {
+          "description": "Runtime metrics and log counts that changed around the regression, closest before it first. Timing only, never a cause.",
+          "type": "array",
+          "maxItems": 20,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "service",
+              "source",
+              "change_id",
+              "unit",
+              "baseline_value",
+              "incident_value",
+              "onset_at",
+              "onset_offset_seconds",
+              "reason_codes",
+              "evidence_id"
+            ],
+            "properties": {
+              "service": {"type": "string", "minLength": 1},
+              "source": {"enum": ["prometheus", "logs"]},
+              "change_id": {"type": "string", "minLength": 1, "maxLength": 200},
+              "unit": {"type": "string", "minLength": 1},
+              "baseline_value": {"type": "number"},
+              "incident_value": {"type": "number"},
+              "onset_at": {"type": "string", "format": "date-time"},
+              "onset_offset_seconds": {"type": ["number", "null"]},
+              "reason_codes": {"type": "array", "items": {"type": "string"}},
+              "evidence_id": {
+                "type": "string",
+                "pattern": "^ev-[a-z0-9][a-z0-9-]{7,63}$"
+              }
+            }
+          }
         }
       }
     }

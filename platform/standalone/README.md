@@ -23,9 +23,8 @@ Prometheus와 Alertmanager는 이 구성에 들어 있지 않다. 대상 서비�
 | Pod, Event, 배포 이력, kernel OOM log, network flow | 수집 | 수집하지 않음 |
 | 확정 원인 | 등록된 네 종류 | 없음. 모두 Kubernetes나 Hubble 근거가 필요하다 |
 
-Report는 언제부터 얼마나 나빠졌는지와 함께 나빠진 구간을 보여준다. 왜 나빠졌는지는
-확정하지 않는다. 애플리케이션 log와 프로세스 상태는 아직 수집하지 않으며, `LOKI_BASE_URL`을
-넣어도 쓰지 않는다.
+Report는 언제부터 얼마나 나빠졌는지, 함께 나빠진 구간, 같은 시기에 바뀐 상태 지표와 log를
+보여준다. 왜 나빠졌는지는 확정하지 않는다.
 
 `cluster_id`와 `namespace`는 이름표일 뿐이다. 어댑터, 지표 label과 Alert label에서 같은 값을 쓰면 된다.
 
@@ -41,6 +40,9 @@ app_operation_duration_seconds_bucket{namespace="app",service="app-server",opera
 - 서비스가 하나면 `dependencies: []`로 둔다. 그 서비스를 자신의 평소 값과만 비교한다.
 - 한 프로세스 안의 작업도 호출 관계로 적을 수 있다. `handle-request`가 기다리는 `write-file` 같은 작업을
   적으면 함께 느려진 작업이 Report에 나온다.
+- 메모리, 재시작처럼 원인을 짐작하게 하는 지표는 `prometheus.signals`에, log는 `logs`에 적는다.
+  쓰는 방법은 [상태 지표와 log](../../config/examples/README.md#상태-지표와-log)에 있다. log를 쓰려면
+  `.env`에 `LOKI_BASE_URL`을 넣는다.
 - 기준 구간이 필요하므로 지표가 최소 25분은 쌓인 뒤에 비교할 수 있다. 서버를 막 켠 뒤의 Alert는
   `INSUFFICIENT_TELEMETRY`가 된다.
 - [standalone-alerts.yaml](../../config/examples/standalone-alerts.yaml)을 Prometheus의
