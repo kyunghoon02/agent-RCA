@@ -7,15 +7,25 @@ import math
 import re
 import time
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, List, Mapping, Optional, Protocol, Sequence, Tuple
+from datetime import datetime, timezone
+from typing import (
+    Any,
+    Callable,
+    Dict,
+    List,
+    Mapping,
+    Optional,
+    Protocol,
+    Sequence,
+    Tuple,
+    TypeVar,
+)
 
 from ..errors import PermanentProviderError, RetryableProviderError
-from ..evidence import CollectionRequest, EvidenceDraft, ProviderBatch
+from ..evidence import CollectionRequest, EvidenceDraft, ProviderBatch, format_time
 from ..service_changes import (
-    ERROR_NAME_PREFIX,
     LOG_FEATURE_SET,
     LOG_UNIT,
-    MAXIMUM_ERROR_NAMES,
     SIGNAL_FEATURE_SET,
     ComparisonWindow,
     LogPattern,
@@ -30,9 +40,8 @@ from .prometheus import PrometheusQuerySpec, PrometheusRangeClient, _parse_times
 
 
 _LABEL_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
-# Identifiers such as java.net.ConnectException or TimeoutError. Only this name is
-# taken from a line, so no message text, user name or address can come with it.
-_ERROR_NAME = r"(?P<error_name>[A-Za-z_][A-Za-z0-9_.$]{0,120}(?:Exception|Error))\b"
+_QUERY_ATTEMPTS = 2
+_Result = TypeVar("_Result")
 
 
 @dataclass(frozen=True)
@@ -51,7 +60,6 @@ class LogQuerySpec:
     service_label: str
     patterns: Tuple[LogPattern, ...]
     policy: LogPolicy
-    count_error_names: bool = True
     cluster_label: Optional[str] = None
     cluster_id: Optional[str] = None
 
@@ -70,8 +78,8 @@ class LogQuerySpec:
         pattern_ids = [item.pattern_id for item in self.patterns]
         if len(pattern_ids) != len(set(pattern_ids)):
             raise ValueError("log pattern_id values must be unique")
-        if not self.patterns and not self.count_error_names:
-            raise ValueError("log collection needs a pattern or error names to count")
+        if not self.patterns:
+            raise ValueError("log collection needs a pattern to count")
 
     def selector(self, namespace: str, services: Sequence[str]) -> str:
         names = "|".join(re.escape(name) for name in services)
@@ -111,11 +119,29 @@ def _comparison_window(
     )
 
 
-def _remaining(deadline: float) -> float:
-    remaining = deadline - time.monotonic()
-    if remaining <= 0:
-        raise RetryableProviderError("service change collection deadline exhausted")
-    return remaining
+class _QueryBudget:
+    """Retry each query on its own, inside a fair share of the collector's time.
+
+    A query that keeps failing becomes a permanent error of that query alone, so
+    it can neither discard finished comparisons nor use up the time of the rest.
+    """
+
+    def __init__(self, timeout_seconds: float, queries: int) -> None:
+        self._deadline = time.monotonic() + timeout_seconds
+        self._left = queries
+
+    def run(self, query: Callable[[float], _Result]) -> _Result:
+        left, self._left = self._left, self._left - 1
+        for attempt in range(1, _QUERY_ATTEMPTS + 1):
+            remaining = self._deadline - time.monotonic()
+            if remaining <= 0:
+                raise PermanentProviderError("no collection time was left")
+            try:
+                return query(remaining / (left * _QUERY_ATTEMPTS))
+            except RetryableProviderError as error:
+                if attempt == _QUERY_ATTEMPTS:
+                    raise PermanentProviderError(str(error)) from error
+        raise AssertionError("unreachable")
 
 
 def _samples(
@@ -243,7 +269,7 @@ class PrometheusSignalProvider(_ServiceChangeProvider):
         self._sli = sli
 
     def collect(self, request: CollectionRequest) -> ProviderBatch:
-        deadline = time.monotonic() + request.timeout_seconds
+        budget = _QueryBudget(request.timeout_seconds, len(self._signals))
         services = request.scope.resource_names
         changes: Dict[str, List[Dict[str, Any]]] = {name: [] for name in services}
         expressions = []
@@ -254,12 +280,14 @@ class PrometheusSignalProvider(_ServiceChangeProvider):
             expression = query.scoped_expression(request.scope.namespace, services)
             expressions.append(expression)
             try:
-                result = self._client.query_range(
-                    expression,
-                    start=request.window.start,
-                    end=request.window.end,
-                    step_seconds=query.step_seconds,
-                    timeout_seconds=_remaining(deadline),
+                result = budget.run(
+                    lambda timeout: self._client.query_range(
+                        expression,
+                        start=request.window.start,
+                        end=request.window.end,
+                        step_seconds=query.step_seconds,
+                        timeout_seconds=timeout,
+                    )
                 )
                 series = self._by_service(query, result.series, request, window)
             except PermanentProviderError as error:
@@ -328,99 +356,83 @@ class LogCountProvider(_ServiceChangeProvider):
         self._max_samples = max_samples
 
     def collect(self, request: CollectionRequest) -> ProviderBatch:
-        deadline = time.monotonic() + request.timeout_seconds
+        # The total comes first: without it an absent match could not be told from
+        # absent logs.
+        budget = _QueryBudget(request.timeout_seconds, 1 + len(self._spec.patterns))
         services = request.scope.resource_names
         window = _comparison_window(request, self._sli, self._step_seconds)
+        times = window.count_times()
+        if not times:
+            raise PermanentProviderError("the window is shorter than one step")
         selector = self._spec.selector(request.scope.namespace, services)
-        expressions: List[str] = []
+        # A pattern may quote sensitive text, so Evidence names it by its ID only.
+        recorded: List[str] = []
 
-        def counts(pipeline: str, *labels: str) -> Dict[Tuple[str, ...], Dict[float, float]]:
-            grouping = ", ".join((self._spec.service_label, *labels))
-            expression = (
-                f"sum by ({grouping}) (count_over_time({selector}{pipeline}"
-                f"[{self._step_seconds}s]))"
-            )
-            expressions.append(expression)
-            found: Dict[Tuple[str, ...], Dict[float, float]] = {}
-            for item in self._client.count_range(
-                expression,
-                start=request.window.start,
-                end=request.window.end,
-                step_seconds=self._step_seconds,
-                timeout_seconds=_remaining(deadline),
-            ):
-                metric = item["metric"]
-                key = tuple(
-                    metric.get(label) for label in (self._spec.service_label, *labels)
+        def counts(line_filter: str, name: str) -> Dict[str, Dict[float, float]]:
+            def expression(shown: str) -> str:
+                return (
+                    f"sum by ({self._spec.service_label}) (count_over_time("
+                    f"{selector}{shown}[{self._step_seconds}s]))"
                 )
-                if key[0] not in services or not all(
-                    isinstance(value, str) and value for value in key
-                ):
+
+            recorded.append(expression(name))
+            series = budget.run(
+                lambda timeout: self._client.count_range(
+                    expression(line_filter),
+                    start=_time_text(times[0]),
+                    end=_time_text(times[-1]),
+                    step_seconds=self._step_seconds,
+                    timeout_seconds=timeout,
+                )
+            )
+            found: Dict[str, Dict[float, float]] = {}
+            for item in series:
+                service = item["metric"].get(self._spec.service_label)
+                if service not in services or service in found:
                     raise PermanentProviderError("a series is outside the requested scope")
-                found[key] = _samples(item["values"], window, self._max_samples)
+                samples = _samples(item["values"], window, self._max_samples)
+                if not samples.keys() <= set(times):
+                    raise PermanentProviderError("a count is not on the requested steps")
+                found[service] = samples
             return found
 
-        # Without this count an absent match could not be told from absent logs.
-        lines = {key[0]: value for key, value in counts("").items()}
         changes: Dict[str, List[Dict[str, Any]]] = {name: [] for name in services}
         partial = []
-
-        def compare(service: str, change_id: str, found: Mapping[float, float]) -> Any:
-            return compare_log_counts(
-                change_id, found, lines.get(service, {}), window, self._spec.policy
-            )
-
+        lines: Optional[Dict[str, Dict[float, float]]] = None
+        try:
+            lines = counts("", "")
+        except PermanentProviderError as error:
+            partial.append(f"line count: {error}")
         for pattern in self._spec.patterns:
-            try:
-                matched = counts(
-                    f" |~ {json.dumps(pattern.match, ensure_ascii=False)}"
-                )
-            except PermanentProviderError as error:
-                partial.append(f"{pattern.pattern_id}: {error}")
-                for service in services:
-                    changes[service].append(
-                        unavailable(pattern.pattern_id, LOG_UNIT, "QUERY_FAILED")
+            matched = None
+            if lines is not None:
+                try:
+                    matched = counts(
+                        f" |~ {json.dumps(pattern.match, ensure_ascii=False)}",
+                        f" |~ <{pattern.pattern_id}>",
                     )
-                continue
+                except PermanentProviderError as error:
+                    partial.append(f"{pattern.pattern_id}: {error}")
             for service in services:
                 changes[service].append(
-                    compare(service, pattern.pattern_id, matched.get((service,), {}))
+                    unavailable(pattern.pattern_id, LOG_UNIT, "QUERY_FAILED")
+                    if lines is None or matched is None
+                    else compare_log_counts(
+                        pattern.pattern_id,
+                        matched.get(service, {}),
+                        lines.get(service, {}),
+                        window,
+                        self._spec.policy,
+                    )
                 )
-        if self._spec.count_error_names:
-            try:
-                named = counts(
-                    f" | regexp {json.dumps(_ERROR_NAME)} | error_name != \"\"",
-                    "error_name",
-                )
-            except PermanentProviderError as error:
-                partial.append(f"error names: {error}")
-                named = {}
-            for service in services:
-                changes[service].extend(
-                    self._changed_errors(service, named, compare)
-                )
-        return self._batch(
-            request,
-            changes,
-            expressions,
-            partial,
-            lambda service: {"line_count": int(sum(lines.get(service, {}).values()))},
-        )
 
-    @staticmethod
-    def _changed_errors(
-        service: str,
-        named: Mapping[Tuple[str, ...], Mapping[float, float]],
-        compare: Callable[[str, str, Mapping[float, float]], Dict[str, Any]],
-    ) -> List[Dict[str, Any]]:
-        """Keep only the error names that changed, most frequent first."""
+        def line_count(service: str) -> Dict[str, Any]:
+            if lines is None:
+                return {"line_count": None}
+            return {"line_count": int(sum(lines.get(service, {}).values()))}
 
-        changed = [
-            item
-            for (owner, name), found in named.items()
-            if owner == service
-            and (item := compare(service, f"{ERROR_NAME_PREFIX}{name}", found))["status"]
-            == "CHANGED"
-        ]
-        changed.sort(key=lambda item: (-item["matches"], item["change_id"]))
-        return changed[:MAXIMUM_ERROR_NAMES]
+        return self._batch(request, changes, recorded, partial, line_count)
+
+
+def _time_text(value: int) -> str:
+    return format_time(datetime.fromtimestamp(value, tz=timezone.utc))

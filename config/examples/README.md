@@ -129,11 +129,13 @@ KRCA가 고른 하위 서비스(최대 3개)를 비교한다. 시점만 비교�
 않는다.
 
 - `labels`는 Loki stream label의 이름이다. `service` label 값은 어댑터의 서비스 이름과 같아야 한다.
-- `patterns`(최대 10개)의 `match`는 RE2 정규식이다. 맞는 줄 수를 센다.
-- `TimeoutError`, `java.net.ConnectException`처럼 `Error`나 `Exception`으로 끝나는 이름은 적지 않아도
-  센다. 한 줄에서 첫 번째 이름만 쓰고, 많이 늘어난 5개까지 남긴다. 끄려면 `error_names: false`로 둔다.
+- `patterns`(1~10개)의 `match`에 맞는 줄 수를 센다. log에서 뽑아낸 문자열은 남기지 않으므로, 구분해서
+  보고 싶은 오류는 각각 등록한다. Evidence에는 `match` 대신 `pattern_id`가 남는다.
+- `match`에는 Python과 RE2에서 뜻이 같은 문법만 쓸 수 있다. 문자 클래스, `\d \w \s \b`, 그룹, 수량자,
+  맨 앞의 `(?i)`는 되고, 전후방 탐색, 역참조, `\p{...}`는 어댑터를 읽을 때 거부한다. 글자 그대로의
+  `{`는 `\{`로 적는다.
 - 장애 구간에 `minimum_matches`번 이상 나오고 분당 횟수가 기준의 `minimum_rate_ratio`배 이상이면
-  변화로 본다.
+  변화로 본다. Report의 장애 값은 늘어난 뒤부터 마지막으로 나온 때까지의 분당 횟수다.
 - worker에 `LOKI_BASE_URL`이 필요하다. 인증이 필요한 Loki는 지원하지 않는다.
 
 조회하지 못했거나 비교할 표본이 없는 항목은 정상으로 보지 않고 `부족한 근거`에 남긴다.

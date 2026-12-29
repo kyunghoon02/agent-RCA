@@ -12,7 +12,7 @@ from urllib.parse import urlencode, urlsplit, urlunsplit
 
 from ..errors import PermanentProviderError, RetryableProviderError
 from ..evidence import CollectionRequest, EvidenceDraft, ProviderBatch, parse_time
-from .http import BoundedJSONTransport
+from .http import BoundedJSONTransport, query_error_type
 from .kubernetes import (
     KubernetesInventoryClient,
     KubernetesResourceSpec,
@@ -211,7 +211,7 @@ class LokiHTTPAPI:
             headers=self._headers,
         )
         if payload.get("status") != "success":
-            error_type = payload.get("errorType", "unknown")
+            error_type = query_error_type(payload)
             if error_type in {"timeout", "canceled"}:
                 raise RetryableProviderError(f"Loki query failed: {error_type}")
             raise PermanentProviderError(f"Loki query failed: {error_type}")

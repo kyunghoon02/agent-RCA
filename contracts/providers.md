@@ -145,14 +145,17 @@ credential과 개인정보를 redaction한 `log-pattern` EvidenceItem을 반환�
 - 로그가 없다는 사실과 LogsProvider 실패를 구분한다.
 
 `LogCountProvider`는 1.1.0 어댑터의 `logs`가 있을 때 `logs` collector로 동작한다. 서비스의 전체 줄
-수, 등록된 정규식과 오류 이름별 일치 수를 `count_over_time` metric query로만 조회하므로 log 원문은
-응답에 들어오지 않는다. 오류 이름은 `Error`나 `Exception`으로 끝나는 식별자만 추출한다. 서비스마다
+수와 등록된 정규식별 일치 수를 `count_over_time` metric query로만 조회하므로 log 원문은 응답에 들어오지
+않는다. log에서 문자열을 추출하지 않으며, provenance에도 정규식 대신 `pattern_id`를 적는다. Loki는
+step의 배수 시각에서만 계산하므로 비교 구간에 완전히 들어가는 step만 쓴다. 서비스마다
 `service-logs-v1` Evidence 하나를 만든다. 전체 줄 수가 0이면 일치가 없는 것과 구분해
 `NO_LOG_LINES`로 남긴다. 어댑터의 `prometheus.signals`는 같은 방식으로 `prometheus-signals`
 collector가 `service-signals-v1` Evidence로 만든다. 둘 다 SLI와 같은 기준 구간을 쓰고
-([service_changes.py](../src/incident_platform/service_changes.py)), 한 조회의 실패는 나머지를 유지한
-`PARTIAL`이다. `ServiceChangeEvidenceProjector`는 달라진 항목이 있을 때만 시작 시각의
-`SERVICE_CHANGE` Event를 만들어 `recent_change_evidence_ids`에 들어가게 한다.
+([service_changes.py](../src/incident_platform/service_changes.py)), 조회마다 따로 재시도한다.
+끝내 실패한 조회는 `QUERY_FAILED`로 남기고 나머지를 유지한 `PARTIAL`이다. 두 Evidence는 시점만
+보여주므로 Evidence Gate가 가설과 원인의 supporting evidence로 받지 않는다
+(`GATE_CHANGE_EVIDENCE_AS_SUPPORT`). `ServiceChangeEvidenceProjector`는 달라진 항목이 있을 때만 시작
+시각의 `SERVICE_CHANGE` Event를 만들어 `recent_change_evidence_ids`에 들어가게 한다.
 
 특수 목적 `LokiKernelOOMProvider`는 Alloy가 read-only host journal에서 수집한
 `CONSTRAINT_MEMCG` kernel OOM만 Loki query API로 읽는다.

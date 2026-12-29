@@ -5,6 +5,7 @@ import {
   CheckCircle2,
   CircleSlash,
   FileText,
+  History,
   Info,
   Lightbulb,
   Lock,
@@ -20,7 +21,12 @@ import { Notice } from "@/components/notices";
 import { AgentRunStatusBadge, RcaOutcomeBadge } from "@/components/status";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
-import { formatMillis, formatRatio, formatTimestamp } from "@/lib/format";
+import {
+  formatChangeValue,
+  formatMillis,
+  formatRatio,
+  formatTimestamp,
+} from "@/lib/format";
 import type {
   AgentRunAudit,
   FaultLocalization,
@@ -29,6 +35,7 @@ import type {
   IncidentWorkState,
   RcaHypothesis,
   ReportBundle,
+  ServiceChange,
 } from "@/lib/types";
 import { deriveDiagnosis, outcomeFromReport } from "@/lib/diagnosis";
 import {
@@ -209,6 +216,11 @@ export function ReportTab({
               onFocusEvidence={onFocusEvidence}
             />
           )}
+
+          <ChangesSection
+            changes={report.sli_assessment?.changes ?? []}
+            onFocusEvidence={onFocusEvidence}
+          />
 
           <section>
             <h3 className="mb-1.5 text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
@@ -392,6 +404,64 @@ function SymptomSection({
       )}
     </section>
   );
+}
+
+/** Runtime metrics and log counts that moved with the regression, in Report order. */
+function ChangesSection({
+  changes,
+  onFocusEvidence,
+}: {
+  changes: ServiceChange[];
+  onFocusEvidence: (evidenceId: string) => void;
+}) {
+  if (changes.length === 0) return null;
+  return (
+    <section lang="ko" className="rounded border border-border px-3 py-2.5">
+      <h3 className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
+        <History className="size-3" aria-hidden="true" />
+        함께 바뀐 것
+      </h3>
+      <p className="mt-1.5 text-[11px] text-muted-foreground">
+        악화 직전에 바뀐 순서입니다. 시점만 비교한 것이며 증명된 원인이 아닙니다.
+      </p>
+      <ul className="mt-1.5 flex flex-col gap-1.5">
+        {changes.map((change) => (
+          <li
+            key={`${change.service}:${change.source}:${change.change_id}`}
+            className="rounded border border-border bg-surface-sunken px-2.5 py-2"
+          >
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+              <span className="break-all font-mono text-xs">
+                {change.service} · {change.change_id}
+              </span>
+              <span className="tabular text-xs">
+                {formatChangeValue(change.baseline_value, change.unit)} →{" "}
+                {formatChangeValue(change.incident_value, change.unit)}
+              </span>
+              <span
+                className="tabular text-[11px] text-muted-foreground"
+                title={formatTimestamp(change.onset_at)}
+              >
+                {changeTiming(change)}
+              </span>
+            </div>
+            <EvidenceIdList
+              label="근거"
+              ids={[change.evidence_id]}
+              onFocus={onFocusEvidence}
+              tone="neutral"
+            />
+          </li>
+        ))}
+      </ul>
+    </section>
+  );
+}
+
+function changeTiming({ onset_offset_seconds: offset, onset_at: onset }: ServiceChange): string {
+  if (offset === null) return `${formatTimestamp(onset)}부터`;
+  if (offset === 0) return "악화와 동시에";
+  return `악화 ${Math.abs(offset)}초 ${offset < 0 ? "전" : "뒤"}부터`;
 }
 
 function isTied(

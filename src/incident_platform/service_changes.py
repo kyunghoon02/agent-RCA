@@ -30,11 +30,28 @@ SIGNAL_UNITS: Tuple[str, ...] = (
     "per_second",
 )
 LOG_UNIT = "per_minute"
-# Prefix of an error name counted without being declared, such as error:TimeoutError.
-ERROR_NAME_PREFIX = "error:"
-MAXIMUM_ERROR_NAMES = 5
 MAXIMUM_REPORTED_CHANGES = 20
+# What a report calls the comparisons of a collector that returned none of them.
+_CHANGE_COLLECTORS = {
+    "prometheus-signals": "the declared runtime metrics",
+    "logs": "the declared log patterns",
+}
 _CHANGE_ID = re.compile(r"^[a-z][a-z0-9_-]{2,63}$")
+# Loki evaluates RE2, which this process cannot run. Only syntax that RE2 and Python
+# read the same way is accepted, so a pattern cannot pass here and fail there.
+_SHARED_REGEX = re.compile(
+    r"""(?:
+        \\[dDwWsSbBAnrtfv]                      # classes, boundaries, control characters
+      | \\x[0-9A-Fa-f]{2}
+      | \\[!-/:-@\[-`{-~]                     # an escaped punctuation character
+      | \[\^?\]?(?:\\[dDwWsSnrtfv]|\\x[0-9A-Fa-f]{2}|\\[!-/:-@\[-`{-~]
+            |\[(?!:)|[^\\\[\]])*\]               # a class without POSIX names
+      | \((?!\?) | \(\?: | \(\?[ims]+[:)] | \(\?P<[A-Za-z_][A-Za-z0-9_]*>
+      | [*+?](?!\+) | \{[0-9]{1,3}(?:,(?:[0-9]{1,3})?)?\}(?!\+)
+      | [^\\\[({*+?]
+    )+""",
+    re.VERBOSE | re.ASCII,
+)
 
 
 @dataclass(frozen=True)
@@ -80,6 +97,11 @@ class LogPattern:
     def __post_init__(self) -> None:
         if not _CHANGE_ID.fullmatch(self.pattern_id):
             raise ValueError("invalid log pattern_id")
+        if not _SHARED_REGEX.fullmatch(self.match):
+            raise ValueError(
+                f"log pattern {self.pattern_id} uses regex syntax outside the subset "
+                "that RE2 and Python share"
+            )
         try:
             matches_nothing = re.compile(self.match).search("") is not None
         except re.error as error:
@@ -112,6 +134,16 @@ class ComparisonWindow:
     step_seconds: int
     minimum_baseline_samples: int
 
+    def count_times(self) -> Tuple[int, ...]:
+        """Every time whose preceding step lies wholly inside the window.
+
+        Loki evaluates on multiples of the step, whatever start it is given.
+        """
+
+        step = self.step_seconds
+        first = (math.ceil(self.start / step) + 1) * step
+        return tuple(range(first, math.floor(self.end / step) * step + 1, step))
+
 
 def compare_signal(
     policy: SignalPolicy, samples: Mapping[float, float], window: ComparisonWindow
@@ -127,6 +159,13 @@ def compare_signal(
         result["reason_codes"].append("NO_USABLE_BASELINE")
     if not evaluated:
         result["reason_codes"].append("NO_INCIDENT_SAMPLES")
+    elif not _sustained(
+        [(time, True) for time, _ in evaluated],
+        policy.minimum_samples,
+        window.step_seconds,
+    ):
+        # Not even a constant breach could have been recognized.
+        result["reason_codes"].append("TOO_FEW_INCIDENT_SAMPLES")
     if result["reason_codes"]:
         return result
     normal = median(baseline)
@@ -158,30 +197,51 @@ def compare_log_counts(
     window: ComparisonWindow,
     policy: LogPolicy,
 ) -> Dict[str, Any]:
-    """Compare how often a pattern matched. Each count covers the step before it."""
+    """Compare how often a pattern matched. Each count covers the step before it.
+
+    A step that crosses the boundary belongs to neither side. ``incident_value`` is
+    the rate from the first raised step to the last match, so that nothing after
+    ``last_change_at`` can influence what is reported.
+    """
 
     result = _comparison(change_id, LOG_UNIT)
     result["matches"] = 0
-    if not sum(lines.values()):
-        # An absent series means zero matches only when the service logs at all.
+    step = window.step_seconds
+    times = window.count_times()
+    before = [time for time in times if time <= window.boundary]
+    after = [time for time in times if time - step >= window.boundary]
+    # An absent series means zero matches only while the service logs at all.
+    logged_before = any(lines.get(time, 0) for time in before)
+    if not any(lines.values()):
         result["reason_codes"].append("NO_LOG_LINES")
-        return result
-    baseline_minutes = (window.boundary - window.start) / 60
-    evaluated_minutes = (window.end - window.boundary) / 60
-    if baseline_minutes <= 0 or evaluated_minutes <= 0:
+    elif len(before) < window.minimum_baseline_samples:
         result["reason_codes"].append("NO_USABLE_BASELINE")
+    elif not any(lines.get(time, 0) for time in after):
+        result["reason_codes"].append("NO_INCIDENT_LOG_LINES")
+    if result["reason_codes"]:
         return result
-    baseline = (
-        sum(value for time, value in counts.items() if time <= window.boundary)
-        / baseline_minutes
-    )
-    evaluated = sorted(
-        (time, value) for time, value in counts.items() if time > window.boundary
-    )
-    matches = sum(value for _, value in evaluated)
-    rate = matches / evaluated_minutes
+    if not logged_before:
+        # The service may be silent while healthy, or its logs may only just arrive.
+        result["reason_codes"].append("NO_BASELINE_LOG_LINES")
+
+    def per_minute(selected: Sequence[int]) -> float:
+        return sum(counts.get(time, 0) for time in selected) * 60 / (len(selected) * step)
+
+    baseline = per_minute(before)
+    rate = per_minute(after)
     threshold = baseline * policy.minimum_rate_ratio
-    changed = matches >= policy.minimum_matches and rate >= threshold and rate > 0
+    matches = sum(counts.get(time, 0) for time in after)
+    changed = matches >= policy.minimum_matches and rate >= threshold
+    if changed:
+        # The busiest step is at least the mean, so one always reaches the threshold;
+        # taking the smaller value only guards against rounding.
+        peak = max(counts.get(time, 0) for time in after)
+        raised = min(threshold * step / 60, peak)
+        matched = [time for time in after if counts.get(time, 0) > 0]
+        first = next(time for time in matched if counts[time] >= raised)
+        result["onset_at"] = _text(first - step)
+        result["last_change_at"] = _text(matched[-1])
+        rate = per_minute(range(first, matched[-1] + 1, step))
     result.update(
         status="CHANGED" if changed else "UNCHANGED",
         baseline_value=round(baseline, 6),
@@ -189,14 +249,6 @@ def compare_log_counts(
         threshold=round(threshold, 6),
         matches=int(matches),
     )
-    if not any(value for time, value in lines.items() if time <= window.boundary):
-        # The service may be silent while healthy, or its logs may only just arrive.
-        result["reason_codes"].append("NO_BASELINE_LOG_LINES")
-    if changed:
-        per_step = threshold * window.step_seconds / 60
-        above = [time for time, value in evaluated if value > 0 and value >= per_step]
-        result["onset_at"] = _text(max(above[0] - window.step_seconds, window.boundary))
-        result["last_change_at"] = _text(above[-1])
     return result
 
 
@@ -246,16 +298,27 @@ def is_change_evidence(item: Mapping[str, Any]) -> bool:
     return isinstance(facts, Mapping) and facts.get("feature_set") in CHANGE_FEATURE_SETS
 
 
-def missing_changes(evidence: Sequence[Mapping[str, Any]]) -> List[str]:
+def missing_changes(
+    incident: Mapping[str, Any], evidence: Sequence[Mapping[str, Any]]
+) -> List[str]:
     """Name every comparison that could not be made."""
 
     return [
-        f"Usable data for {item['subject']['name']} {change['change_id']}: "
-        + ", ".join(change["reason_codes"])
-        for item in evidence
-        if is_change_evidence(item)
-        for change in item["facts"]["changes"]
-        if change["status"] == "INSUFFICIENT_DATA"
+        *(
+            f"Usable data for {item['subject']['name']} {change['change_id']}: "
+            + ", ".join(change["reason_codes"])
+            for item in evidence
+            if is_change_evidence(item)
+            for change in item["facts"]["changes"]
+            if change["status"] == "INSUFFICIENT_DATA"
+        ),
+        *(
+            f"A comparison of {_CHANGE_COLLECTORS[item['collector']]}: "
+            f"collector {item['collector']} {item['status']}"
+            for item in incident.get("collector_statuses", ())
+            if item["collector"] in _CHANGE_COLLECTORS
+            and item["status"] in {"FAILED", "TIMED_OUT"}
+        ),
     ]
 
 

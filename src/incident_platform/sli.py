@@ -343,7 +343,7 @@ def assess_sli(
     changes = reported_changes(
         incident, compared, regression_onset=impact["onset_at"]
     )
-    missing = [*_missing_evidence(outcome, impact, hops), *missing_changes(compared)]
+    missing = [*_missing_evidence(outcome, impact, hops), *missing_changes(incident, compared)]
     return {
         "outcome": outcome,
         "alert_name": first["alert_name"],

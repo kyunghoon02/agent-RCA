@@ -282,9 +282,8 @@ def _logs(raw: Mapping[str, Any], cluster_id: str) -> LogQuerySpec:
         return LogQuerySpec(
             namespace_label=str(labels["namespace"]),
             service_label=str(labels["service"]),
-            patterns=tuple(LogPattern(**item) for item in raw.get("patterns", ())),
+            patterns=tuple(LogPattern(**item) for item in raw["patterns"]),
             policy=LogPolicy(**limits),
-            count_error_names=bool(raw.get("error_names", True)),
             cluster_label=labels.get("cluster"),
             cluster_id=str(cluster_id) if labels.get("cluster") else None,
         )

@@ -13,7 +13,7 @@ from urllib.parse import urlencode, urlsplit, urlunsplit
 
 from ..errors import PermanentProviderError, RetryableProviderError
 from ..evidence import CollectionRequest, EvidenceDraft, ProviderBatch
-from .http import BoundedJSONTransport
+from .http import BoundedJSONTransport, query_error_type
 
 
 _LABEL_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -175,7 +175,7 @@ class PrometheusHTTPAPI:
             headers=self._headers,
         )
         if payload.get("status") != "success":
-            error_type = payload.get("errorType", "unknown")
+            error_type = query_error_type(payload)
             if error_type in {"timeout", "canceled"}:
                 raise RetryableProviderError(
                     f"Prometheus query failed: {error_type}"
