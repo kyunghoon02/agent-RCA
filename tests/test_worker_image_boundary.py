@@ -37,6 +37,21 @@ class WorkerImageBoundaryTests(unittest.TestCase):
                              "Require the collection CLI version pinned for the Relay")
         self.assertIn("hubble.worker_cli_version", str(version_check))
 
+    def test_deployments_refuse_images_that_need_neo4j(self):
+        old = yaml.safe_load((ROOT / "automation/ansible/group_vars/all.yml").read_text(encoding="utf-8"))["stategraph_neo4j_image_digests"]
+        self.assertEqual(len(old), 2)
+        stack = yaml.safe_load((ROOT / "automation/ansible/roles/incident_platform_stack/tasks/main.yml").read_text(encoding="utf-8"))
+        rollout = yaml.safe_load((ROOT / "automation/ansible/playbooks/deploy-incident-worker.yml").read_text(encoding="utf-8"))[0]["tasks"]
+        for tasks in (stack, rollout):
+            checks = tasks[0]["ansible.builtin.assert"]["that"]
+            for component in ("reconciler", "worker"):
+                self.assertIn(f"incident_platform.{component}.image_digest not in stategraph_neo4j_image_digests", checks)
+
+    def test_remote_smoke_receives_everything_it_reads(self):
+        tasks = yaml.safe_load((ROOT / "automation/ansible/roles/stategraph_smoke/tasks/main.yml").read_text(encoding="utf-8"))
+        copied = {task["ansible.builtin.copy"]["src"].rsplit("../", 1)[1] for task in tasks if "ansible.builtin.copy" in task}
+        self.assertLessEqual({"src/", "contracts/", "db/", "requirements.txt"}, copied)
+
     def test_runtime_verifiers_use_each_components_pin(self):
         tasks = yaml.safe_load((ROOT / "automation/ansible/roles/incident_platform_verify/tasks/main.yml").read_text())
         worker_check = next(task for task in tasks if task["name"] == "Require the digest-pinned read-only Incident worker")

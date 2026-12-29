@@ -2,23 +2,31 @@
 
 from __future__ import annotations
 
-import copy
 import os
 import random
+import shutil
+import tempfile
 import unittest
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import tests.test_stategraph_reconciliation as reconciliation
 import tools.smoke_live_stategraph as smoke
 from incident_platform.errors import ContractViolation
 from incident_platform.evidence import EvidenceWindow, format_time
-from incident_platform.postgresql import ReusableConnectionFactory, apply_migrations
+from incident_platform.postgresql import (
+    DEFAULT_MIGRATIONS_DIR,
+    ReusableConnectionFactory,
+    apply_migrations,
+)
 from incident_platform.postgresql_stategraph import (
     PostgreSQLStateGraphRepository,
     _Slice,
     _documents,
+    _events,
+    _load_relations,
 )
 from incident_platform.reconciliation import KubernetesStateGraphReconciler
 from incident_platform.providers.kubernetes import KubernetesInventoryProvider
@@ -142,24 +150,39 @@ class InspectableRepository(PostgreSQLStateGraphRepository):
     def dump(self):
         stored = _Slice()
         with self._reading() as cursor:
-            for name in ("entities", "snapshots", "relations", "events"):
-                getattr(stored, f"add_{name}")(
-                    _documents(cursor, f"SELECT document FROM stategraph_{name}", ())
-                )
-        return stored
+            stored.add_entities(
+                _documents(cursor, "SELECT document FROM stategraph_entities", ())
+            )
+            cursor.execute("SELECT interval_id, document FROM stategraph_snapshots")
+            stored.snapshots.update(cursor.fetchall())
+            _load_relations(cursor, stored, "TRUE", ())
+            stored.events.update(_events(cursor, "TRUE", ()))
+        return stored.repository()
 
     def get_entity(self, entity_id):
-        return self.dump().repository().get_entity(entity_id)
+        return self.dump().get_entity(entity_id)
 
     def list_snapshots(self, entity_id):
-        return self.dump().repository().list_snapshots(entity_id)
+        return self.dump().list_snapshots(entity_id)
 
     def list_relations(self):
-        return self.dump().repository().list_relations()
+        return self.dump().list_relations()
 
 
-def contents(stored):
-    return (stored.entities, stored.snapshots, stored.relations, stored.events)
+def contents(graph):
+    """Every record, with each history in its recorded order."""
+
+    entities = graph.list_entities()
+    return {
+        "entities": entities,
+        "snapshots": [
+            item
+            for entity in entities
+            for item in graph.list_snapshots(entity["entity_id"])
+        ],
+        "relations": graph.list_relations(),
+        "events": graph.list_events(),
+    }
 
 
 class Operations:
@@ -344,7 +367,7 @@ class PostgreSQLStateGraphContractTests(PostgreSQLStateGraphTestCase):
             traffic = Operations(seed)
             reference = InMemoryStateGraphRepository()
             for step in range(40):
-                before = copy.deepcopy(contents(_Slice.of(reference)))
+                before = contents(reference)
                 if traffic.random.random() < 0.25:
                     records = traffic.cycle()
                     observed_at = START + timedelta(minutes=traffic.minute)
@@ -366,16 +389,9 @@ class PostgreSQLStateGraphContractTests(PostgreSQLStateGraphTestCase):
                 if isinstance(expected, str):
                     rejected += 1
                     # A rejected batch leaves the database as it was.
-                    reference = InMemoryStateGraphRepository.from_stored(
-                        **{
-                            name: items.values()
-                            for name, items in zip(
-                                ("entities", "snapshots", "relations", "events"), before
-                            )
-                        }
-                    )
+                    reference = InMemoryStateGraphRepository.from_stored(**before)
                 self.assertEqual(
-                    contents(self.repository.dump()), contents(_Slice.of(reference)), context
+                    contents(self.repository.dump()), contents(reference), context
                 )
                 lookup = traffic.lookup()
                 self.assertEqual(
@@ -405,13 +421,87 @@ class PostgreSQLStateGraphContractTests(PostgreSQLStateGraphTestCase):
         ):
             self.assertIsInstance(self.repository, port)
 
+    def assert_like_the_reference(self, batches, scopes):
+        reference = InMemoryStateGraphRepository()
+        for batch in batches:
+            reference.ingest(batch)
+            self.repository.ingest(batch)
+        self.assertEqual(contents(self.repository.dump()), contents(reference))
+        for scope in scopes:
+            self.assertEqual(
+                self.repository.find_state_paths(scope), reference.find_state_paths(scope)
+            )
+
+    @staticmethod
+    def scope_around(*entity_ids, minutes=(0, 10)):
+        return InvestigationScope(
+            incident_id="inc-contract-1",
+            seed_entity_ids=entity_ids,
+            window=EvidenceWindow(at(minutes[0]), at(minutes[1])),
+        )
+
+    def test_a_state_that_returns_at_the_same_time_keeps_every_evidence(self):
+        service = entity("logical", "cart", 0, 5, 1)
+        key = service["entity_id"]
+        states = ("healthy", "degraded", "healthy")
+        self.assert_like_the_reference(
+            [
+                (service, snapshot(key, state, 5, number))
+                for number, state in enumerate(states, start=10)
+            ],
+            [self.scope_around(key)],
+        )
+        stored = self.repository.list_snapshots(key)
+        self.assertEqual([item["state"]["health"] for item in stored], list(states))
+        self.assertEqual(stored[0]["snapshot_id"], stored[2]["snapshot_id"])
+
+    def test_record_ids_shared_by_two_histories_stay_apart(self):
+        first, second = (entity("logical", name, 0, 5, 1) for name in ("cart", "payment"))
+        keys = (first["entity_id"], second["entity_id"])
+        shared = {
+            **snapshot(keys[1], "degraded", 3, 3),
+            "snapshot_id": snapshot(keys[0], "healthy", 2, 2)["snapshot_id"],
+        }
+        call = relation(keys[0], keys[1], 2, 4)
+        back = {**relation(keys[1], keys[0], 3, 5), "relation_id": call["relation_id"]}
+        self.assert_like_the_reference(
+            [
+                (first, second, snapshot(keys[0], "healthy", 2, 2), call),
+                (first, second, shared, back),
+            ],
+            [self.scope_around(key) for key in keys],
+        )
+
+    def test_times_finer_than_a_microsecond_select_like_the_rules(self):
+        first, second = (entity("logical", name, 0, 5, 1) for name in ("cart", "payment"))
+        fine = "2026-08-12T01:01:00.0000009Z"
+        call = {
+            **relation(first["entity_id"], second["entity_id"], 1, 2),
+            "observed_at": fine,
+            "valid_from": fine,
+        }
+        self.assert_like_the_reference(
+            [(first, second, call)],
+            [self.scope_around(first["entity_id"], minutes=(0, 1))],
+        )
+
+    def test_coordinates_must_agree_with_the_identity(self):
+        pod = entity("placeholder", "cart", 0, 5, 1)
+        for changed in (
+            {"entity_type": "Service"},
+            {"name": "payment"},
+            {"scope": {**pod["scope"], "cluster_id": "another"}},
+        ):
+            with self.assertRaisesRegex(ContractViolation, "coordinates"):
+                self.repository.ingest(({**pod, **changed},))
+
     def test_concurrent_writers_do_not_lose_evidence(self):
         def write(number):
             self.repository.ingest((entity("logical", "cart", 0, 1, number),))
 
         with ThreadPoolExecutor(max_workers=8) as executor:
             list(executor.map(write, range(24)))
-        (stored,) = self.repository.dump().entities.values()
+        (stored,) = self.repository.dump().list_entities()
         self.assertEqual(
             stored["evidence_ids"], [evidence_id(number) for number in range(24)]
         )
@@ -420,7 +510,7 @@ class PostgreSQLStateGraphContractTests(PostgreSQLStateGraphTestCase):
         smoke.synthetic_reconciliation_smoke(
             self.repository, self.connect, now=START
         )
-        self.assertEqual(contents(self.repository.dump()), ({}, {}, {}, {}))
+        self.assertFalse(any(contents(self.repository.dump()).values()))
 
     def test_the_live_smoke_reads_the_stored_graph(self):
         service = entity("logical", "cart", 0, 1, 1)
@@ -512,9 +602,11 @@ class PostgreSQLStateGraphContractTests(PostgreSQLStateGraphTestCase):
             (1, 1, 1, 1, 1),
         )
         # Open snapshots describe the present and keep their Entities.
-        remaining = self.repository.dump()
-        self.assertEqual(set(remaining.entities), {ids[0], ids[2]})
-        self.assertEqual(len(remaining.snapshots), 2)
+        remaining = contents(self.repository.dump())
+        self.assertEqual(
+            {item["entity_id"] for item in remaining["entities"]}, {ids[0], ids[2]}
+        )
+        self.assertEqual(len(remaining["snapshots"]), 2)
 
     def test_prune_is_bounded_by_its_batch_size(self):
         self.repository.ingest(
@@ -541,6 +633,46 @@ class PostgreSQLStateGraphContractTests(PostgreSQLStateGraphTestCase):
             result.event_aggregates,
             result.unreferenced_entities,
         )
+
+
+class MigrationTests(PostgreSQLStateGraphTestCase):
+    def schema(self):
+        import psycopg
+
+        name = f"stategraph_migration_{uuid.uuid4().hex}"
+        self._admin.execute(f"CREATE SCHEMA {name}")
+        self.addCleanup(self._admin.execute, f"DROP SCHEMA {name} CASCADE")
+        return lambda: psycopg.connect(
+            os.environ["POSTGRES_TEST_DSN"], options=f"-c search_path={name}"
+        )
+
+    def test_processes_that_start_together_apply_each_migration_once(self):
+        connect = self.schema()
+        with ThreadPoolExecutor(max_workers=6) as executor:
+            applied = list(executor.map(lambda _: apply_migrations(connect), range(6)))
+        self.assertEqual(sorted(map(bool, applied)), [False] * 5 + [True])
+
+    def test_cycles_applied_to_an_earlier_store_are_forgotten(self):
+        connect = self.schema()
+        with tempfile.TemporaryDirectory() as directory:
+            for path in DEFAULT_MIGRATIONS_DIR.glob("00[1-7]_*.sql"):
+                shutil.copy(path, directory)
+            apply_migrations(connect, Path(directory))
+        with connect() as connection:
+            connection.execute(
+                """
+                INSERT INTO stategraph_observation_cycles VALUES (
+                    'cycle', 'request', 'scope', 'cluster', 'namespace', 'APPLIED',
+                    now(), now(), now(), 1, '{}', '{}'
+                )
+                """
+            )
+        self.assertEqual(apply_migrations(connect), ["008_stategraph.sql"])
+        with connect() as connection:
+            (count,) = connection.execute(
+                "SELECT count(*) FROM stategraph_observation_cycles"
+            ).fetchone()
+        self.assertEqual(count, 0)
 
 
 class PostgreSQLReconcilerTests(PostgreSQLStateGraphTestCase):

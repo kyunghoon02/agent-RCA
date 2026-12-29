@@ -167,6 +167,10 @@ krca_coverage_duration_seconds: 900
 krca_coverage_requests_per_second: 6
 krca_coverage_settle_seconds: 45
 
+# Reconciler and worker images built while the StateGraph was stored in Neo4j.
+stategraph_neo4j_image_digests:
+  - sha256:e9e761576536d1c2737f769cc07eab7ffd9345e7d010781fbfb271e54e6b2899
+  - sha256:d8a53a7f90bf94d99dfeb6c808a87098ee85448a95863e5aa4ddd3038e157837
 stategraph_smoke_remote_directory: /opt/agent-rca/stategraph-smoke
 stategraph_smoke_seed_service: checkoutservice
 incident_platform_namespace: incident-platform

@@ -1,4 +1,13 @@
 ---
+- name: Require runtime images that keep the StateGraph in PostgreSQL
+  ansible.builtin.assert:
+    that:
+      - incident_platform.reconciler.image_digest not in stategraph_neo4j_image_digests
+      - incident_platform.worker.image_digest not in stategraph_neo4j_image_digests
+    fail_msg: >-
+      platform/versions.yaml still pins images that need Neo4j. Build and pin new
+      ones first; see "Upgrading a cluster that still runs Neo4j".
+
 - name: Require a reviewed Incident Platform domain mode
   ansible.builtin.assert:
     that:
@@ -44,23 +53,6 @@
     --overwrite
   register: incident_platform_namespace_labels
   changed_when: "'not labeled' not in incident_platform_namespace_labels.stdout"
-
-- name: Copy the Incident Platform read-only RBAC manifest
-  ansible.builtin.copy:
-    src: "{{ playbook_dir }}/../../../platform/rbac/incident-platform-readonly.yaml"
-    dest: "{{ incident_platform_readonly_manifest }}"
-    owner: root
-    group: root
-    mode: "0644"
-
-- name: Apply the Incident Platform read-only RBAC
-  ansible.builtin.command: >-
-    kubectl --kubeconfig /etc/kubernetes/admin.conf
-    apply --filename {{ incident_platform_readonly_manifest }}
-  register: incident_platform_rbac_apply
-  changed_when: >-
-    ' created' in incident_platform_rbac_apply.stdout
-    or ' configured' in incident_platform_rbac_apply.stdout
 
 - name: Require the bounded remote target credentials
   ansible.builtin.assert:

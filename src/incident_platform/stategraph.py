@@ -194,6 +194,20 @@ def validate_graph_record(record: Mapping[str, Any]) -> None:
             raise ContractViolation("Entity identity domain does not match Entity domain")
         if identity.entity_id != record["entity_id"]:
             raise ContractViolation("Entity entity_id does not match EntityIdentity")
+        scope = record["scope"]
+        described = {
+            "cluster_id": scope.get("cluster_id"),
+            "api_version": scope.get("api_version"),
+            "namespace": scope.get("namespace"),
+            "kind": record["entity_type"],
+            "name": record["name"],
+            "service_name": record["name"],
+        }
+        if any(
+            described.get(key, value) != value for key, value in identity.keys.items()
+        ):
+            # Lookups use the described coordinates and links use the identity's.
+            raise ContractViolation("Entity coordinates do not match EntityIdentity")
     _, redactions = redact(record)
     if redactions:
         raise ContractViolation(
@@ -629,33 +643,22 @@ class InMemoryStateGraphRepository:
     ) -> "InMemoryStateGraphRepository":
         """Restore records another adapter stored, without applying ingest rules.
 
-        ``snapshots`` and ``relations`` may omit older intervals: ingest looks only
-        at the latest one, and reads only at those inside their window.
+        Intervals must come in the order they were recorded. Older ones may be left
+        out: ingest looks only at the latest interval of an Entity or relation, and
+        reads only at those inside their window.
         """
 
         graph = cls()
         for entity in entities:
             graph._entities[entity["entity_id"]] = copy.deepcopy(dict(entity))
             graph._snapshots_by_entity[entity["entity_id"]] = []
-
-        def oldest_first(items: Iterable[Mapping[str, Any]], key: str) -> List[Any]:
-            # Two intervals can start together when the first one is empty; the one
-            # that ends later, or is still open, followed it.
-            return sorted(
-                copy.deepcopy([dict(item) for item in items]),
-                key=lambda item: (
-                    _parse_time(item["valid_from"], "valid_from"),
-                    item["valid_to"] is None,
-                    _parse_time(item["valid_to"] or item["valid_from"], "valid_to"),
-                    item[key],
-                ),
+        for snapshot in snapshots:
+            graph._snapshots_by_entity[snapshot["entity_id"]].append(
+                copy.deepcopy(dict(snapshot))
             )
-
-        for snapshot in oldest_first(snapshots, "snapshot_id"):
-            graph._snapshots_by_entity[snapshot["entity_id"]].append(snapshot)
-        for relation in oldest_first(relations, "relation_id"):
+        for relation in relations:
             graph._relations_by_key.setdefault(relation["relation_key"], []).append(
-                relation
+                copy.deepcopy(dict(relation))
             )
         for event in events:
             graph._events[event["event_id"]] = copy.deepcopy(dict(event))

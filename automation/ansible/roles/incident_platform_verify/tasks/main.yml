@@ -1,30 +1,4 @@
 ---
-- name: Verify the Incident Platform reader can list target Pods
-  ansible.builtin.command: >-
-    kubectl --kubeconfig /etc/kubernetes/admin.conf auth can-i list pods
-    --namespace {{ online_boutique_namespace }}
-    --as system:serviceaccount:{{ incident_platform_namespace }}:incident-platform-reader
-  register: incident_platform_reader_can_list_pods
-  changed_when: false
-  failed_when: incident_platform_reader_can_list_pods.stdout != 'yes'
-
-- name: Verify the Incident Platform reader can list cluster Nodes
-  ansible.builtin.command: >-
-    kubectl --kubeconfig /etc/kubernetes/admin.conf auth can-i list nodes
-    --as system:serviceaccount:{{ incident_platform_namespace }}:incident-platform-reader
-  register: incident_platform_reader_can_list_nodes
-  changed_when: false
-  failed_when: incident_platform_reader_can_list_nodes.stdout != 'yes'
-
-- name: Verify the Incident Platform reader cannot read Secrets
-  ansible.builtin.command: >-
-    kubectl --kubeconfig /etc/kubernetes/admin.conf auth can-i get secrets
-    --namespace {{ online_boutique_namespace }}
-    --as system:serviceaccount:{{ incident_platform_namespace }}:incident-platform-reader
-  register: incident_platform_reader_can_read_secrets
-  changed_when: false
-  failed_when: incident_platform_reader_can_read_secrets.stdout != 'no'
-
 - name: Wait for the PostgreSQL StatefulSet
   ansible.builtin.command: >-
     kubectl --kubeconfig /etc/kubernetes/admin.conf
@@ -1429,6 +1403,14 @@
   changed_when: false
   failed_when: incident_platform_reader_can_list_pods.stdout != 'yes'
 
+- name: Verify the reconciler can list cluster Nodes
+  ansible.builtin.command: >-
+    kubectl --kubeconfig /etc/kubernetes/admin.conf auth can-i list nodes
+    --as system:serviceaccount:{{ incident_platform_namespace }}:incident-platform-reader
+  register: incident_platform_reader_can_list_nodes
+  changed_when: false
+  failed_when: incident_platform_reader_can_list_nodes.stdout != 'yes'
+
 - name: Verify the reconciler cannot read Secrets
   ansible.builtin.command: >-
     kubectl --kubeconfig /etc/kubernetes/admin.conf auth can-i get secrets
@@ -1541,7 +1523,12 @@
           'migration_count', (SELECT count(*) FROM schema_migrations),
           'cycle_count', (SELECT count(*) FROM stategraph_observation_cycles),
           'evidence_count', (SELECT count(*) FROM stategraph_observation_evidence),
-          'latest_status', (SELECT status FROM stategraph_observation_cycles ORDER BY staged_at DESC LIMIT 1)
+          'latest_status', (SELECT status FROM stategraph_observation_cycles ORDER BY staged_at DESC LIMIT 1),
+          'graph_entity_count', (
+            SELECT count(*) FROM stategraph_entities
+            WHERE cluster_id = '{{ incident_platform_target_cluster_id }}'
+              AND namespace = '{{ online_boutique_namespace }}'
+          )
         )"
   register: incident_platform_postgresql_journal
   changed_when: false
@@ -1565,7 +1552,8 @@
       - incident_platform_postgresql_journal_result.cycle_count | int >= 1
       - incident_platform_postgresql_journal_result.evidence_count | int >= 10
       - incident_platform_postgresql_journal_result.latest_status == 'APPLIED'
-    fail_msg: PostgreSQL migrations or the durable observation journal are incomplete.
+      - incident_platform_postgresql_journal_result.graph_entity_count | int >= 10
+    fail_msg: PostgreSQL migrations, the observation journal or the StateGraph are incomplete.
 
 - name: Report the sanitized Incident Platform runtime result
   ansible.builtin.debug:

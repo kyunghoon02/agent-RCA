@@ -7,6 +7,15 @@
     - ../group_vars/all.yml
     - ../../../platform/versions.yaml
   tasks:
+    - name: Require runtime images that keep the StateGraph in PostgreSQL
+      ansible.builtin.assert:
+        that:
+          - incident_platform.reconciler.image_digest not in stategraph_neo4j_image_digests
+          - incident_platform.worker.image_digest not in stategraph_neo4j_image_digests
+        fail_msg: >-
+          platform/versions.yaml still pins images that need Neo4j. Build and pin new
+          ones first; see "Upgrading a cluster that still runs Neo4j".
+
     - name: Read the existing collection worker
       ansible.builtin.command: >-
         kubectl --kubeconfig /etc/kubernetes/admin.conf
