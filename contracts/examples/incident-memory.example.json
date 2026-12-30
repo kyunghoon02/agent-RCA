@@ -1,0 +1,29 @@
+{
+  "schema_version": "1.0.0",
+  "incident_id": "inc-bookstore-pool-0001",
+  "cluster_id": "single-host",
+  "namespace": "app",
+  "service": "app-server",
+  "occurred_at": "2026-11-03T02:10:00Z",
+  "reviewed_at": "2026-11-04T01:00:00Z",
+  "reviewed_by": "on-call-operator",
+  "review_status": "approved",
+  "title": "Request latency rose after the database pool was exhausted",
+  "symptoms": [
+    "p95 latency of handle-request rose from 100 ms to 900 ms",
+    "Requests waited for a database connection"
+  ],
+  "confirmed_cause": "A batch job held every database connection for the length of its transaction.",
+  "actions": [
+    {
+      "description": "Restarted app-server",
+      "result": "failed",
+      "detail": "Latency rose again after four minutes because the batch job was still running."
+    },
+    {
+      "description": "Stopped the batch job and gave it a separate pool",
+      "result": "succeeded"
+    }
+  ],
+  "outcome": "resolved"
+}

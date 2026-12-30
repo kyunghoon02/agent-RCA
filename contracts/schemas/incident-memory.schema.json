@@ -1,0 +1,237 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:agent-rca:schema:incident-memory",
+  "title": "Operator-reviewed Past Incident",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "incident_id",
+    "cluster_id",
+    "namespace",
+    "service",
+    "occurred_at",
+    "reviewed_at",
+    "outcome",
+    "reviewed_by",
+    "review_status",
+    "title",
+    "symptoms",
+    "confirmed_cause",
+    "actions"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "1.0.0"
+    },
+    "incident_id": {
+      "$ref": "#/$defs/incidentId"
+    },
+    "cluster_id": {
+      "$ref": "#/$defs/name"
+    },
+    "namespace": {
+      "$ref": "#/$defs/name"
+    },
+    "service": {
+      "$ref": "#/$defs/name"
+    },
+    "occurred_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "reviewed_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "outcome": {
+      "$ref": "#/$defs/outcome"
+    },
+    "reviewed_by": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 200,
+      "pattern": "\\S"
+    },
+    "review_status": {
+      "description": "Only approved cases are searched. Retraction is a separate operation.",
+      "enum": [
+        "draft",
+        "approved"
+      ]
+    },
+    "title": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 200,
+      "pattern": "\\S"
+    },
+    "symptoms": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 500,
+        "pattern": "\\S"
+      },
+      "minItems": 1,
+      "maxItems": 10
+    },
+    "confirmed_cause": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 2000,
+      "pattern": "\\S"
+    },
+    "actions": {
+      "description": "Everything that was tried, including what did not work.",
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 10,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "description",
+          "result"
+        ],
+        "properties": {
+          "description": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 500,
+            "pattern": "\\S"
+          },
+          "result": {
+            "enum": [
+              "succeeded",
+              "partial",
+              "failed"
+            ]
+          },
+          "detail": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 500,
+            "pattern": "\\S"
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "incidentId": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{2,127}$"
+    },
+    "name": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
+    },
+    "outcome": {
+      "enum": [
+        "resolved",
+        "mitigated",
+        "unresolved"
+      ]
+    },
+    "pastIncident": {
+      "description": "Scope and outcome carried by a reference to a past Incident.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "incident_id",
+        "cluster_id",
+        "namespace",
+        "service",
+        "occurred_at",
+        "reviewed_at",
+        "outcome"
+      ],
+      "properties": {
+        "incident_id": {
+          "$ref": "#/$defs/incidentId"
+        },
+        "cluster_id": {
+          "$ref": "#/$defs/name"
+        },
+        "namespace": {
+          "$ref": "#/$defs/name"
+        },
+        "service": {
+          "$ref": "#/$defs/name"
+        },
+        "occurred_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "reviewed_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "outcome": {
+          "$ref": "#/$defs/outcome"
+        }
+      }
+    },
+    "reportedPastIncidents": {
+      "description": "Reviewed past cases shown next to a Report. None of them is Evidence or supports its root cause.",
+      "type": "array",
+      "maxItems": 5,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "reference_document_id",
+          "title",
+          "is_evidence",
+          "incident_id",
+          "cluster_id",
+          "namespace",
+          "service",
+          "occurred_at",
+          "reviewed_at",
+          "outcome"
+        ],
+        "properties": {
+          "reference_document_id": {
+            "type": "string",
+            "pattern": "^ref-[a-z0-9][a-z0-9-]{7,63}$"
+          },
+          "title": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200,
+            "pattern": "\\S"
+          },
+          "is_evidence": {
+            "const": false
+          },
+          "incident_id": {
+            "$ref": "#/$defs/incidentId"
+          },
+          "cluster_id": {
+            "$ref": "#/$defs/name"
+          },
+          "namespace": {
+            "$ref": "#/$defs/name"
+          },
+          "service": {
+            "$ref": "#/$defs/name"
+          },
+          "occurred_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "reviewed_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "outcome": {
+            "$ref": "#/$defs/outcome"
+          }
+        }
+      }
+    }
+  }
+}

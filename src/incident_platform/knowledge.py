@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import logging
 import math
 import re
 from dataclasses import dataclass
@@ -29,9 +30,14 @@ ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_KNOWLEDGE_ROOT = ROOT / "knowledge"
 DEFAULT_INDEX_PATH = DEFAULT_KNOWLEDGE_ROOT / "index.yaml"
 
-DOCUMENT_TYPES = frozenset(
-    {"architecture", "service-catalog", "runbook", "slo", "tool-guide"}
+_LOGGER = logging.getLogger(__name__)
+
+PAST_INCIDENT_TYPE = "incident-memory"
+OPERATIONAL_DOCUMENT_TYPES = (
+    "architecture", "service-catalog", "runbook", "slo", "tool-guide"
 )
+DOCUMENT_TYPES = frozenset({*OPERATIONAL_DOCUMENT_TYPES, PAST_INCIDENT_TYPE})
+LEXICAL_METHOD = "entity-key+lexical"
 RETRIEVAL_METHODS = frozenset(
     {
         "entity-key+lexical",
@@ -81,6 +87,79 @@ class ReferenceDocumentRepository(Protocol):
     """Storage-neutral source of versioned Operational Knowledge documents."""
 
     def list_documents(self, *, limit: int) -> Tuple[ReferenceDocument, ...]:
+        ...
+
+
+@dataclass(frozen=True)
+class PastIncidentScope:
+    """Which reviewed Incidents may be shown next to one current Incident.
+
+    Same cluster, namespace and service only. The past Incident must have started
+    before the current one, and its review must predate the frozen Context.
+    """
+
+    incident_id: str
+    cluster_id: str
+    namespace: str
+    services: Tuple[str, ...]
+    triggered_at: datetime
+    frozen_at: datetime
+
+    @classmethod
+    def from_incident(
+        cls, incident: Mapping[str, Any], context: Mapping[str, Any]
+    ) -> Optional["PastIncidentScope"]:
+        """Return None, which finds nothing, when the environment is not known."""
+
+        entity = context["source_entity"]
+        keys = {
+            **entity.get("scope", {}),
+            **context["scope"].get("correlation_keys", {}),
+        }
+        services = {str(incident["alert"]["labels"].get("service", ""))}
+        # Localization may have moved the source to the Service that regressed.
+        if entity.get("entity_type") == "Service":
+            services.add(str(entity["name"]))
+        services.discard("")
+        if not (keys.get("cluster_id") and keys.get("namespace") and services):
+            return None
+        return cls(
+            incident_id=incident["incident_id"],
+            cluster_id=str(keys["cluster_id"]),
+            namespace=str(keys["namespace"]),
+            services=tuple(sorted(services)),
+            triggered_at=parse_time(incident["triggered_at"], "Incident.triggered_at"),
+            frozen_at=parse_time(context["frozen_at"], "Context.frozen_at"),
+        )
+
+    def admits(self, metadata: Mapping[str, Any]) -> bool:
+        past = metadata["past_incident"]
+        return (
+            past["incident_id"] != self.incident_id
+            and past["cluster_id"] == self.cluster_id
+            and past["namespace"] == self.namespace
+            and past["service"] in self.services
+            and parse_time(past["occurred_at"], "past Incident") < self.triggered_at
+            and parse_time(past["reviewed_at"], "past Incident") <= self.frozen_at
+        )
+
+
+class PastIncidentRepository(Protocol):
+    """Reviewed Incidents, narrowed to one scope before any limit applies."""
+
+    def semantic_neighbours(
+        self, query_text: str, *, scope: PastIncidentScope, limit: int
+    ) -> Tuple[str, ...]:
+        ...
+
+    def find_documents(
+        self,
+        scope: PastIncidentScope,
+        *,
+        query_terms: Sequence[str],
+        include_ids: Sequence[str],
+        limit: int,
+    ) -> Tuple[ReferenceDocument, ...]:
         ...
 
 
@@ -136,6 +215,10 @@ class KnowledgeRetrievalPolicy:
     max_index_documents: int = 500
     max_document_characters: int = 100_000
     max_excerpt_characters: int = 4_000
+    # Read from the scoped set by relevance, so older cases are never cut by age.
+    max_past_incident_candidates: int = 100
+    # Leaves room for runbooks among the returned references.
+    max_past_incidents: int = 3
 
     def __post_init__(self) -> None:
         if not 1 <= self.max_documents <= 5:
@@ -152,6 +235,10 @@ class KnowledgeRetrievalPolicy:
             raise ValueError("Knowledge source limit must cover the excerpt limit")
         if not 1 <= self.max_excerpt_characters <= self.max_characters:
             raise ValueError("Knowledge excerpt limit exceeds the request character cap")
+        if not 1 <= self.max_past_incident_candidates <= 500:
+            raise ValueError("past Incident candidates must be between 1 and 500")
+        if not 1 <= self.max_past_incidents <= 5:
+            raise ValueError("past Incidents must be between 1 and 5")
 
 
 @dataclass(frozen=True)
@@ -204,6 +291,8 @@ class GitReferenceDocumentRepository:
         for entry in entries:
             metadata = copy.deepcopy(dict(entry))
             validate_contract("reference-document.schema.json", metadata)
+            if metadata["source_kind"] != "git-path":
+                raise ContractViolation("Knowledge index accepts only Git documents")
             reference_id = metadata["reference_document_id"]
             if reference_id in seen_ids:
                 raise ContractViolation(
@@ -293,6 +382,9 @@ class BoundedKnowledgeRetriever:
         *,
         semantic_index: Optional[SemanticKnowledgeIndex] = None,
         retrieval_method: str = "entity-key+lexical",
+        past_incidents: Optional[PastIncidentRepository] = None,
+        lexical_fallback: bool = False,
+        timeout_seconds: float = 2.0,
         policy: Optional[KnowledgeRetrievalPolicy] = None,
         monotonic_clock: Callable[[], float] = monotonic,
         utc_now: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
@@ -304,9 +396,18 @@ class BoundedKnowledgeRetriever:
             raise ValueError("vector and hybrid retrieval require a semantic index")
         self._semantic_index = semantic_index
         self._retrieval_method = retrieval_method
+        self._past_incidents = past_incidents
+        # Evaluation keeps failing closed; a live worker opts in to degrade.
+        self._lexical_fallback = lexical_fallback
+        # What a caller without a budget of its own should allow for one run.
+        self.timeout_seconds = timeout_seconds
         self._policy = policy or KnowledgeRetrievalPolicy()
         self._monotonic = monotonic_clock
         self._utc_now = utc_now
+
+    @property
+    def searches_past_incidents(self) -> bool:
+        return self._past_incidents is not None
 
     def retrieve(
         self,
@@ -319,6 +420,7 @@ class BoundedKnowledgeRetriever:
         character_budget: int = 12_000,
         timeout_seconds: float = 2.0,
         requested_at: Optional[datetime] = None,
+        past_incident_scope: Optional[PastIncidentScope] = None,
     ) -> KnowledgeRetrievalRun:
         query = self._build_query(
             context,
@@ -359,6 +461,19 @@ class BoundedKnowledgeRetriever:
                 excluded_counts={},
             )
 
+        degraded: List[str] = []
+        if (
+            self._past_incidents is not None
+            and past_incident_scope is not None
+            and PAST_INCIDENT_TYPE in query["allowed_document_types"]
+        ):
+            documents = (
+                *documents,
+                *self._find_past_incidents(
+                    query, past_incident_scope, len(documents), degraded
+                ),
+            )
+
         eligible: List[Tuple[ReferenceDocument, Tuple[str, ...], int, int]] = []
         excluded: Dict[str, int] = {}
         stale_matches = 0
@@ -377,6 +492,12 @@ class BoundedKnowledgeRetriever:
             metadata = document.metadata
             if metadata["document_type"] not in query["allowed_document_types"]:
                 self._increment(excluded, "document_type")
+                continue
+            if metadata["document_type"] == PAST_INCIDENT_TYPE and (
+                past_incident_scope is None
+                or not past_incident_scope.admits(metadata)
+            ):
+                self._increment(excluded, "past_incident_scope")
                 continue
             matched_keys = tuple(
                 sorted(localized_keys & set(metadata["entity_keys"]))
@@ -408,7 +529,9 @@ class BoundedKnowledgeRetriever:
             eligible.append((document, matched_keys, lexical_score, entity_score))
 
         try:
-            candidates = self._rank_candidates(query, eligible, excluded)
+            candidates, retrieval_method = self._rank_with_fallback(
+                query, eligible, excluded, degraded
+            )
         except KnowledgeRepositoryError:
             return self._run(
                 query,
@@ -417,6 +540,7 @@ class BoundedKnowledgeRetriever:
                 reason_code="REPOSITORY_UNAVAILABLE",
                 scanned_documents=len(documents),
                 excluded_counts=excluded,
+                degraded=degraded,
             )
         if self._monotonic() > deadline:
             return self._run(
@@ -426,6 +550,7 @@ class BoundedKnowledgeRetriever:
                 reason_code="TIME_BUDGET_EXHAUSTED",
                 scanned_documents=len(documents),
                 excluded_counts=excluded,
+                degraded=degraded,
             )
 
         if not candidates:
@@ -438,13 +563,14 @@ class BoundedKnowledgeRetriever:
                 reason_code=reason,
                 scanned_documents=len(documents),
                 excluded_counts=excluded,
+                degraded=degraded,
             )
 
-        selected = candidates[: query["top_k"]]
+        selected = self._select(candidates, query["top_k"])
         references = self._build_references(
             query,
             selected,
-            retrieval_method=self._retrieval_method,
+            retrieval_method=retrieval_method,
         )
         return self._run(
             query,
@@ -453,7 +579,91 @@ class BoundedKnowledgeRetriever:
             reason_code="MATCHES_FOUND",
             scanned_documents=len(documents),
             excluded_counts=excluded,
+            degraded=degraded,
+            retrieval_method=retrieval_method,
         )
+
+    def _find_past_incidents(
+        self,
+        query: Mapping[str, Any],
+        scope: PastIncidentScope,
+        loaded: int,
+        degraded: List[str],
+    ) -> Tuple[ReferenceDocument, ...]:
+        """Read scoped cases; their absence never fails the retrieval itself."""
+
+        limit = min(
+            self._policy.max_past_incident_candidates,
+            self._policy.max_index_documents - loaded,
+        )
+        if limit < 1 or self._past_incidents is None:
+            return ()
+        neighbours: Tuple[str, ...] = ()
+        if self._retrieval_method != LEXICAL_METHOD:
+            try:
+                # Without this a case that shares no word would never be ranked.
+                neighbours = self._past_incidents.semantic_neighbours(
+                    " ".join(query["query_terms"]), scope=scope, limit=max(1, limit // 2)
+                )
+            except (KnowledgeRepositoryError, ContractViolation):
+                self._degrade(degraded, "SEMANTIC_INDEX_UNAVAILABLE")
+        try:
+            return self._past_incidents.find_documents(
+                scope,
+                query_terms=query["query_terms"],
+                include_ids=neighbours,
+                limit=limit,
+            )[:limit]
+        except (KnowledgeRepositoryError, ContractViolation):
+            self._degrade(degraded, "INCIDENT_MEMORY_UNAVAILABLE")
+            return ()
+
+    def _rank_with_fallback(
+        self,
+        query: Mapping[str, Any],
+        eligible: Sequence[Tuple[ReferenceDocument, Tuple[str, ...], int, int]],
+        excluded: Dict[str, int],
+        degraded: List[str],
+    ) -> Tuple[List[Tuple[float, ReferenceDocument, Tuple[str, ...]]], str]:
+        """Rank as configured, or lexically once when the vector side is down."""
+
+        try:
+            if "SEMANTIC_INDEX_UNAVAILABLE" in degraded:
+                # Do not spend the time budget on the same failure again.
+                raise KnowledgeRepositoryError("semantic Knowledge index is unavailable")
+            return (
+                self._rank_candidates(query, eligible, excluded),
+                self._retrieval_method,
+            )
+        except (KnowledgeRepositoryError, ContractViolation):
+            if not self._lexical_fallback or self._retrieval_method == LEXICAL_METHOD:
+                raise
+        self._degrade(degraded, "SEMANTIC_INDEX_UNAVAILABLE")
+        return (
+            self._rank_candidates(query, eligible, excluded, method=LEXICAL_METHOD),
+            LEXICAL_METHOD,
+        )
+
+    @staticmethod
+    def _degrade(degraded: List[str], reason: str) -> None:
+        if reason not in degraded:
+            degraded.append(reason)
+            _LOGGER.warning("Knowledge retrieval degraded: %s", reason)
+
+    def _select(
+        self,
+        candidates: Sequence[Tuple[float, ReferenceDocument, Tuple[str, ...]]],
+        top_k: int,
+    ) -> List[Tuple[float, ReferenceDocument, Tuple[str, ...]]]:
+        selected = []
+        past_incidents = 0
+        for candidate in candidates:
+            if candidate[1].metadata["document_type"] == PAST_INCIDENT_TYPE:
+                past_incidents += 1
+                if past_incidents > self._policy.max_past_incidents:
+                    continue
+            selected.append(candidate)
+        return selected[:top_k]
 
     def _build_query(
         self,
@@ -597,7 +807,10 @@ class BoundedKnowledgeRetriever:
         query: Mapping[str, Any],
         eligible: Sequence[Tuple[ReferenceDocument, Tuple[str, ...], int, int]],
         excluded: Dict[str, int],
+        *,
+        method: Optional[str] = None,
     ) -> List[Tuple[float, ReferenceDocument, Tuple[str, ...]]]:
+        method = method or self._retrieval_method
         lexical = [
             (lexical_score + entity_score, document, matched_keys)
             for document, matched_keys, lexical_score, entity_score in eligible
@@ -609,14 +822,14 @@ class BoundedKnowledgeRetriever:
                 item[1].metadata["reference_document_id"],
             )
         )
-        if self._retrieval_method == "entity-key+lexical":
+        if method == LEXICAL_METHOD:
             for _, _, lexical_score, _ in eligible:
                 if lexical_score == 0:
                     self._increment(excluded, "lexical")
             return lexical
 
         semantic = self._semantic_candidates(query, eligible)
-        if self._retrieval_method == "entity-key+vector":
+        if method == "entity-key+vector":
             return semantic
         return self._reciprocal_rank_fusion(lexical, semantic)
 
@@ -730,7 +943,7 @@ class BoundedKnowledgeRetriever:
                 ),
                 "request_id": query["request_id"],
                 "reference_document_id": metadata["reference_document_id"],
-                "source_class": "operational-knowledge",
+                "source_class": metadata["source_class"],
                 "document_type": metadata["document_type"],
                 "title": metadata["title"],
                 "source_path_or_uri": metadata["source_path_or_uri"],
@@ -741,6 +954,8 @@ class BoundedKnowledgeRetriever:
                 "rank": offset + 1,
                 "bounded_excerpt": excerpt,
             }
+            if "past_incident" in metadata:
+                reference["past_incident"] = copy.deepcopy(metadata["past_incident"])
             validate_contract("retrieved-reference.schema.json", reference)
             references.append(reference)
         return tuple(references)
@@ -771,7 +986,11 @@ class BoundedKnowledgeRetriever:
         reason_code: str,
         scanned_documents: int,
         excluded_counts: Mapping[str, int],
+        degraded: Sequence[str] = (),
+        retrieval_method: Optional[str] = None,
     ) -> KnowledgeRetrievalRun:
+        # The method that ranked the result, which a fallback makes lexical.
+        method = retrieval_method or query["retrieval_method"]
         completed_at = format_time(self._utc_now())
         retrieval_ids = [reference["retrieval_id"] for reference in references]
         audit = {
@@ -782,14 +1001,14 @@ class BoundedKnowledgeRetriever:
                     "request_id": query["request_id"],
                     "status": status,
                     "reason_code": reason_code,
-                    "retrieval_method": query["retrieval_method"],
+                    "retrieval_method": method,
                     "retrieval_ids": retrieval_ids,
                 },
             ),
             "request_id": query["request_id"],
             "incident_id": query["incident_id"],
             "context_id": query["context_id"],
-            "retrieval_method": query["retrieval_method"],
+            "retrieval_method": method,
             "status": status,
             "reason_code": reason_code,
             "requested_at": query["requested_at"],
@@ -807,6 +1026,8 @@ class BoundedKnowledgeRetriever:
                 "timeout_seconds": query["timeout_seconds"],
             },
         }
+        if degraded:
+            audit["degraded_reasons"] = list(degraded)
         validate_contract("knowledge-retrieval-audit.schema.json", audit)
         return KnowledgeRetrievalRun(
             query=copy.deepcopy(dict(query)),

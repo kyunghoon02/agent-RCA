@@ -115,6 +115,15 @@ services:
       AGENT_RCA_COMPACT_EVIDENCE_BATCH: ${AGENT_RCA_COMPACT_EVIDENCE_BATCH:-0}
       AGENT_RCA_LOG_TOKEN_USAGE: ${AGENT_RCA_LOG_TOKEN_USAGE:-0}
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      AGENT_RCA_INCIDENT_MEMORY_ENABLED: ${AGENT_RCA_INCIDENT_MEMORY_ENABLED:-false}
+      AGENT_RCA_KNOWLEDGE_RETRIEVAL: ${AGENT_RCA_KNOWLEDGE_RETRIEVAL:-lexical}
+      KNOWLEDGE_EMBEDDING_PROVIDER: ${KNOWLEDGE_EMBEDDING_PROVIDER:-ollama}
+      KNOWLEDGE_EMBEDDING_MODEL: ${KNOWLEDGE_EMBEDDING_MODEL:-}
+      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://host.docker.internal:11434}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+    # Reaches the Ollama server of this machine; used only for hybrid retrieval.
+    extra_hosts:
+      - host.docker.internal:host-gateway
     depends_on:
       incident-webhook:
         condition: service_healthy

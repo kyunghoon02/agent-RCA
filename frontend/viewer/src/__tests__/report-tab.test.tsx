@@ -71,6 +71,44 @@ it("shows stored SLI observations with their rank and Evidence outside the causa
   expect(sli.queryByText(/confidence/i)).toBeNull();
 });
 
+describe("Past Incidents", () => {
+  const heading = "Similar past Incidents (reference only)";
+  const past = {
+    reference_document_id: "ref-past-case-0001",
+    title: "Database pool was exhausted",
+    is_evidence: false as const,
+    incident_id: "inc-past-case-0001",
+    cluster_id: "single-host",
+    namespace: "app",
+    service: "app-server",
+    occurred_at: "2026-11-03T02:10:00Z",
+    reviewed_at: "2026-11-04T01:00:00Z",
+    outcome: "unresolved" as const,
+  };
+
+  it("lists a reviewed case as a reference without an Evidence or action control", async () => {
+    const { detail, work } = await load("inc-frontend-0003");
+    detail.reports[0].report.past_incidents = [past];
+    renderReport(detail, work);
+
+    const section = within(screen.getByRole("heading", { name: heading }).parentElement!);
+    expect(section.getByText(past.title)).toBeVisible();
+    expect(section.getByText(/Not Evidence for this Incident/)).toBeVisible();
+    expect(section.getByText(/Past outcome: unresolved/)).toBeVisible();
+    expect(section.queryByRole("button")).toBeNull();
+    // The case changes nothing about the conclusion.
+    expect(screen.getByText("No root cause was stated for this Incident.")).toBeVisible();
+    expect(screen.getAllByText(past.title)).toHaveLength(1);
+  });
+
+  it.each([undefined, []])("shows no section when the Report carries %j", async (value) => {
+    const { detail, work } = await load("inc-frontend-0003");
+    detail.reports[0].report.past_incidents = value;
+    renderReport(detail, work);
+    expect(screen.queryByText(heading)).toBeNull();
+  });
+});
+
 describe("Agent-disabled empty state", () => {
   it("derives the waiting state from an unclaimed analysis work item", async () => {
     const { detail, work } = await load("inc-cartservice-0002");
@@ -494,14 +532,18 @@ describe("Report unavailable states", () => {
     ).toBeInTheDocument();
   });
 
-  it("shows privacy-safe draft contract coordinates for a rejected run", async () => {
+  it.each([
+    "agent-rca-draft.schema.json",
+    "agent-rca-draft-v1.2.schema.json",
+    "agent-rca-draft-v1.3.schema.json",
+  ] as const)("shows privacy-safe draft contract coordinates of %s", async (schemaName) => {
     const { detail, work } = await load("inc-frontend-0003");
     const failedRun = {
       ...detail.agent_runs[0],
       status: "GATE_REJECTED" as const,
       reason_code: "GATE_DRAFT_CONTRACT_INVALID" as const,
       contract_failure: {
-        schema_name: "agent-rca-draft.schema.json" as const,
+        schema_name: schemaName,
         instance_pointer: "/hypotheses/0/confidence",
         schema_pointer: "/properties/hypotheses/items/properties/confidence/maximum",
         keyword: "maximum",
@@ -520,6 +562,7 @@ describe("Report unavailable states", () => {
     );
 
     expect(screen.getByText(/GATE_DRAFT_CONTRACT_INVALID/)).toBeInTheDocument();
+    expect(screen.getByText(new RegExp(schemaName))).toBeInTheDocument();
     expect(screen.getByText(/instance \/hypotheses\/0\/confidence/)).toBeInTheDocument();
     expect(screen.getByText(/keyword maximum/)).toBeInTheDocument();
     expect(

@@ -22,8 +22,10 @@ from incident_platform.agent_rca import (
     AgentRCAServiceRun,
     ClaudeMessagesRunner,
 )
+from incident_platform.embeddings import embedding_provider_from_environment
 from incident_platform.errors import ContractViolation
 from incident_platform.evidence import parse_time
+from incident_platform.incident_memory import PostgreSQLIncidentMemoryRepository
 from incident_platform.incident_work import (
     IncidentAnalysisWorkClaim,
     IncidentAnalysisWorkRepository,
@@ -47,10 +49,23 @@ from incident_platform.postgresql import (
     apply_migrations,
 )
 from incident_platform.sli_reporting import SLIAwareRCAService
+from incident_platform.vector_knowledge import (
+    PostgreSQLVectorKnowledgeIndex,
+    QueryEmbeddingCache,
+)
 
 
 UTC = timezone.utc
 ROOT = Path(__file__).resolve().parents[1]
+KNOWLEDGE_RETRIEVAL_METHODS = {
+    "lexical": "entity-key+lexical",
+    "hybrid": "entity-key+lexical+vector-rrf",
+}
+# A local model on a CPU needs longer than words do. The query embedding and the
+# few statements around it fit the budget, so a slow model still leaves words.
+HYBRID_RETRIEVAL_TIMEOUT_SECONDS = 5.0
+QUERY_EMBEDDING_TIMEOUT_SECONDS = 3.0
+RETRIEVAL_STATEMENT_TIMEOUT_MS = 500
 
 
 def _required_environment(name: str) -> str:
@@ -124,6 +139,8 @@ class AgentWorkerRuntimeConfig:
     idle_poll_interval_seconds: float = 30.0
     model_enabled: bool = True
     skip_related_sli_model: bool = False
+    incident_memory_enabled: bool = False
+    knowledge_retrieval: str = "lexical"
 
     def __post_init__(self) -> None:
         validate_claim_request(
@@ -169,6 +186,8 @@ class AgentWorkerRuntimeConfig:
             raise ValueError("Agent model name is required")
         if not 1 <= self.postgres_port <= 65535:
             raise ValueError("PostgreSQL port is invalid")
+        if self.knowledge_retrieval not in KNOWLEDGE_RETRIEVAL_METHODS:
+            raise ValueError("AGENT_RCA_KNOWLEDGE_RETRIEVAL must be lexical or hybrid")
         policy = self.policy()
         lease_budget_ms = max(0, (self.lease_seconds - 30) * 1000)
         if policy.max_wall_time_ms > lease_budget_ms:
@@ -253,12 +272,26 @@ class AgentWorkerRuntimeConfig:
             skip_related_sli_model=_boolean_environment(
                 "AGENT_RCA_SKIP_RELATED_SLI_MODEL"
             ),
+            incident_memory_enabled=_boolean_environment(
+                "AGENT_RCA_INCIDENT_MEMORY_ENABLED"
+            ),
+            knowledge_retrieval=os.environ.get(
+                "AGENT_RCA_KNOWLEDGE_RETRIEVAL", "lexical"
+            ),
         )
 
 
 def _postgres_connection_factory(
     config: AgentWorkerRuntimeConfig,
+    *,
+    statement_timeout_ms: int = 0,
 ) -> Callable[[], object]:
+    options = (
+        {"options": f"-c statement_timeout={statement_timeout_ms}"}
+        if statement_timeout_ms
+        else {}
+    )
+
     def connect() -> object:
         import psycopg
 
@@ -270,6 +303,7 @@ def _postgres_connection_factory(
             password=config.postgres_password,
             connect_timeout=5,
             application_name="agent-rca-worker",
+            **options,
         )
 
     return connect
@@ -732,6 +766,47 @@ def start_metrics_server(
     return server
 
 
+def build_retriever(config: AgentWorkerRuntimeConfig) -> BoundedKnowledgeRetriever:
+    """Search the Git corpus, and what an operator switched on beside it."""
+
+    repository = GitReferenceDocumentRepository(
+        Path(config.knowledge_root),
+        Path(config.knowledge_index_path),
+    )
+    hybrid = config.knowledge_retrieval == "hybrid"
+    if not hybrid and not config.incident_memory_enabled:
+        return BoundedKnowledgeRetriever(repository)
+    connection_factory = ReusableConnectionFactory(
+        _postgres_connection_factory(
+            config, statement_timeout_ms=RETRIEVAL_STATEMENT_TIMEOUT_MS
+        )
+    )
+    atexit.register(connection_factory.close)
+    index = (
+        PostgreSQLVectorKnowledgeIndex(
+            connection_factory,
+            embedding_provider_from_environment(
+                os.environ, query_timeout_seconds=QUERY_EMBEDDING_TIMEOUT_SECONDS
+            ),
+            query_cache=QueryEmbeddingCache(),
+        )
+        if hybrid
+        else None
+    )
+    return BoundedKnowledgeRetriever(
+        repository,
+        semantic_index=index,
+        retrieval_method=KNOWLEDGE_RETRIEVAL_METHODS[config.knowledge_retrieval],
+        past_incidents=(
+            PostgreSQLIncidentMemoryRepository(connection_factory, vector_index=index)
+            if config.incident_memory_enabled
+            else None
+        ),
+        lexical_fallback=True,
+        timeout_seconds=HYBRID_RETRIEVAL_TIMEOUT_SECONDS if hybrid else 2.0,
+    )
+
+
 def build_worker(
     config: AgentWorkerRuntimeConfig,
 ) -> tuple[AgentWorker, IncidentWorkQueueTelemetryRepository]:
@@ -744,13 +819,9 @@ def build_worker(
     atexit.register(connection_factory.close)
     incident_repository = PostgreSQLIncidentRepository(connection_factory)
     work_repository = PostgreSQLIncidentAnalysisWorkRepository(connection_factory)
-    knowledge_repository = GitReferenceDocumentRepository(
-        Path(config.knowledge_root),
-        Path(config.knowledge_index_path),
-    )
     service = SLIAwareRCAService(
         incident_repository,
-        BoundedKnowledgeRetriever(knowledge_repository),
+        build_retriever(config),
         ClaudeMessagesRunner(config.model_name) if config.model_enabled else None,
         policy=config.policy(),
         skip_related_sli_model=config.skip_related_sli_model,

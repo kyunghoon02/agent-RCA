@@ -46,9 +46,19 @@ from .fault_localization import (
     model_view as localization_model_view,
     propagation_localization,
 )
-from .knowledge import BoundedKnowledgeRetriever, KnowledgeRetrievalRun
+from .knowledge import (
+    OPERATIONAL_DOCUMENT_TYPES,
+    PAST_INCIDENT_TYPE,
+    BoundedKnowledgeRetriever,
+    KnowledgeRetrievalRun,
+    PastIncidentScope,
+)
 from .proof_binding import bound_root_proof
-from .reporting import render_markdown
+from .reporting import (
+    attach_past_incidents,
+    render_markdown,
+    reported_past_incidents,
+)
 from .repository import IncidentRepository, context_evidence_ids
 from .root_cause_taxonomy import ROOT_CAUSE_IDS, RootCauseId
 from .service_changes import is_change_evidence
@@ -1262,6 +1272,15 @@ def _agent_input(invocation: AgentInvocation) -> str:
             },
         },
     }
+    if any(
+        item["document_type"] == PAST_INCIDENT_TYPE for item in invocation.references
+    ):
+        package["hard_rules"]["incident_memory_policy"] = {
+            "past_cases_are_not_current_evidence": True,
+            "past_cause_must_be_proven_again_by_current_evidence": True,
+            "use_only_to_choose_what_to_inspect_or_verify": True,
+            "failed_past_actions_must_not_be_suggested_as_proven": True,
+        }
     return _model_json(package)
 
 
@@ -1637,7 +1656,9 @@ class AgentRCAService:
             symptom, fault_localization = self._localize(
                 incident, context, evidence
             )
-            knowledge = self._retrieve(context, candidate_evidence, now)
+            knowledge = self._retrieve(
+                context, candidate_evidence, now, incident=incident
+            )
             tool_runtime = AgentToolRuntime(
                 context_evidence_ids=frozenset(candidate_ids),
                 evidence_by_id=candidate_by_id,
@@ -1694,6 +1715,7 @@ class AgentRCAService:
                 completed_at,
                 symptom=symptom,
                 fault_localization=fault_localization,
+                past_incidents=reported_past_incidents(knowledge.references),
             )
             markdown = render_markdown(report)
             self._repository.store_agent_run(audit)
@@ -1745,8 +1767,21 @@ class AgentRCAService:
         context: Mapping[str, Any],
         evidence: Sequence[Mapping[str, Any]],
         requested_at: datetime,
+        *,
+        incident: Mapping[str, Any],
     ) -> KnowledgeRetrievalRun:
         terms = []
+        document_types = OPERATIONAL_DOCUMENT_TYPES
+        scope = None
+        if self._retriever.searches_past_incidents:
+            # What was alerted on describes a past case better than collector names.
+            alert = incident["alert"]
+            words = " ".join(
+                (alert["name"], alert.get("annotations", {}).get("summary", ""))
+            ).split()
+            terms.extend(word[:80] for word in words[:8])
+            document_types = (*document_types, PAST_INCIDENT_TYPE)
+            scope = PastIncidentScope.from_incident(incident, context)
         for item in evidence:
             terms.extend((item["kind"], item["source"], item["subject"]["name"]))
             terms.extend(str(item["summary"]).split()[:4])
@@ -1757,14 +1792,13 @@ class AgentRCAService:
                 "kreq",
                 {"context_id": context["context_id"], "terms": query_terms},
             ),
-            allowed_document_types=(
-                "architecture", "service-catalog", "runbook", "slo", "tool-guide"
-            ),
+            allowed_document_types=document_types,
             query_terms=query_terms,
             top_k=5,
             character_budget=12_000,
-            timeout_seconds=2.0,
+            timeout_seconds=self._retriever.timeout_seconds,
             requested_at=requested_at,
+            past_incident_scope=scope,
         )
 
     def _build_audit(
@@ -1831,6 +1865,10 @@ class AgentRCAService:
             "cited_evidence_ids": sorted(cited_evidence),
             "cited_reference_document_ids": sorted(cited_references),
         }
+        if "degraded_reasons" in knowledge.audit:
+            audit["knowledge_degraded_reasons"] = list(
+                knowledge.audit["degraded_reasons"]
+            )
         if contract_failure is not None:
             audit["contract_failure"] = copy.deepcopy(dict(contract_failure))
         validate_contract("agent-run-audit.schema.json", audit)
@@ -1912,6 +1950,7 @@ class AgentRCAService:
         *,
         symptom: Optional[Mapping[str, str]] = None,
         fault_localization: Optional[Mapping[str, Any]] = None,
+        past_incidents: Sequence[Mapping[str, Any]] = (),
     ) -> Dict[str, Any]:
         entities = {
             entity["entity_id"]: copy.deepcopy(dict(entity))
@@ -2037,6 +2076,7 @@ class AgentRCAService:
         attach_localization(
             report, symptom or {"sli": "unspecified"}, fault_localization
         )
+        attach_past_incidents(report, past_incidents)
         validate_contract("rca-report.schema.json", report)
         return report
 

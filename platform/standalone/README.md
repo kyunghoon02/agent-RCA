@@ -102,6 +102,25 @@ Neo4j를 쓰던 이전 구성에서 올릴 때는 `docker compose up --detach --
 
 `docker compose down`은 데이터를 남긴다. `--volumes`를 붙이면 Incident와 Report도 지워진다.
 
+## 과거 장애 검색
+
+`.env`에 `AGENT_RCA_INCIDENT_MEMORY_ENABLED=true`를 설정한다.
+기본 키워드 검색에는 Ollama와 pgvector가 필요 없다. 하이브리드 검색에는
+`AGENT_RCA_KNOWLEDGE_RETRIEVAL=hybrid`를 추가하고 아래 순서로 실행한다.
+기존 DB에서 이미지를 교체할 때는 먼저 백업한다.
+
+```bash
+ollama pull qwen3-embedding:0.6b
+docker compose -f compose.yaml -f compose.pgvector.yaml up -d --build --wait
+docker compose exec -T agent-worker python tools/manage_incident_memory.py record - < case.json
+docker compose exec -T agent-worker python tools/sync_knowledge_vectors.py --source all
+```
+
+`case.json`은 [사례 등록 안내](../../knowledge/README.md)에 따라 준비한다.
+컨테이너에서 호스트의 Ollama에 연결할 수 있어야 한다. 연결에 실패하면
+동기화 명령은 오류를 반환하고 워커는 키워드 검색을 사용한다. 이후에도
+서비스를 다시 만들 때는 두 Compose 파일을 함께 지정한다.
+
 ## 로컬 MCP 연결
 
 로컬에서 프로세스를 실행할 수 있는 MCP 클라이언트로 장애를 조회한다.

@@ -10,8 +10,9 @@ Agent runtime과 `knowledge/` corpus에서 접근할 수 없다.
 - `entity-key+vector`: semantic-only ablation
 - `entity-key+lexical+vector-rrf`: target Hybrid retrieval
 
-실행 전 승인된 PostgreSQL+pgvector instance와 `.env`의 `POSTGRES_DSN`,
-`OPENAI_API_KEY`를 준비한다.
+실행 전 PostgreSQL+pgvector와 `.env`의 `POSTGRES_DSN`을 준비한다.
+[로컬 모델 설정](../../knowledge/README.md#로컬-하이브리드-검색)에 따라 Ollama에서
+`qwen3-embedding:0.6b`를 내려받고 동기화와 평가에 같은 모델을 사용한다.
 
 ```bash
 make sync-knowledge-vectors

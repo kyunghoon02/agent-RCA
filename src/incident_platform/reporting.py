@@ -187,6 +187,7 @@ class FastPathReportBuilder:
         fault_localization: Optional[Mapping[str, Any]],
         sli_assessment: Optional[Mapping[str, Any]] = None,
         limitations: Sequence[str] = (),
+        past_incidents: Sequence[Mapping[str, Any]] = (),
     ) -> Tuple[Dict[str, Any], str]:
         """Report on an already frozen Context without changing or widening it."""
 
@@ -218,6 +219,7 @@ class FastPathReportBuilder:
                 context,
                 hops_first=decision.status != "AMBIGUOUS",
             )
+        attach_past_incidents(report, past_incidents)
         report["report_id"] = _stable_id(
             "rpt", {"base": report["report_id"], "generated_at": report["generated_at"]}
         )
@@ -659,6 +661,13 @@ _MARKDOWN_LABELS: Dict[str, Dict[str, str]] = {
         "localization_evidence": "Evidence",
         "no_candidate": "No downstream candidate was retained.",
         "hypotheses": "Hypotheses",
+        "past_incidents": "Similar past Incidents (reference only)",
+        "past_incidents_note": (
+            "Reviewed cases of the same service and environment. They are not "
+            "Evidence for this Incident, and their causes may not apply."
+        ),
+        "occurred_at": "occurred at",
+        "outcome": "outcome",
         "confidence": "Confidence encoding",
         "remediation": "Advisory remediation",
         "recovery": "Recovery verification",
@@ -721,6 +730,13 @@ _MARKDOWN_LABELS: Dict[str, Dict[str, str]] = {
         "localization_evidence": "근거 Evidence",
         "no_candidate": "순위에 오른 하위 서비스가 없습니다.",
         "hypotheses": "가설",
+        "past_incidents": "비슷한 과거 장애 (참고용)",
+        "past_incidents_note": (
+            "같은 서비스와 환경에서 검토가 끝난 사례입니다. 현재 장애의 Evidence가 "
+            "아니며 원인이 다를 수 있습니다."
+        ),
+        "occurred_at": "발생",
+        "outcome": "결과",
         "confidence": "신뢰도 값",
         "remediation": "조치 제안 (참고용)",
         "recovery": "복구 확인 조건",
@@ -753,6 +769,33 @@ def _change_line(change: Mapping[str, Any], text: Mapping[str, str]) -> str:
         f"{change['service']} {change['change_id']}: {values}, {timing} "
         f"[{change['evidence_id']}]"
     )
+
+
+def reported_past_incidents(
+    references: Sequence[Mapping[str, Any]],
+) -> Tuple[Dict[str, Any], ...]:
+    """Keep only identity, time and outcome of the past cases in a retrieval."""
+
+    return tuple(
+        {
+            "reference_document_id": item["reference_document_id"],
+            "title": item["title"],
+            "is_evidence": False,
+            **item["past_incident"],
+        }
+        for item in references
+        if "past_incident" in item
+    )
+
+
+def attach_past_incidents(
+    report: Dict[str, Any], past_incidents: Sequence[Mapping[str, Any]]
+) -> None:
+    """List past cases beside the analysis; no claim in the Report changes."""
+
+    # Contract 1.2 is frozen without this field.
+    if past_incidents and report["schema_version"] != "1.2.0":
+        report["past_incidents"] = [copy.deepcopy(dict(item)) for item in past_incidents]
 
 
 def render_markdown(report: Mapping[str, Any], *, language: str = "en") -> str:
@@ -960,6 +1003,27 @@ def render_markdown(report: Mapping[str, Any], *, language: str = "en") -> str:
             ]
         )
 
+    past_incidents = report.get("past_incidents")
+    if past_incidents:
+        lines.extend(
+            [
+                f"## {text['past_incidents']}",
+                "",
+                text["past_incidents_note"],
+                "",
+                *_markdown_list(
+                    [
+                        f"{item['title']} ({item['incident_id']}, {item['service']}, "
+                        f"{text['occurred_at']} {item['occurred_at']}, "
+                        f"{text['outcome']} {item['outcome']}) "
+                        f"[{item['reference_document_id']}]"
+                        for item in past_incidents
+                    ],
+                    empty=text["none"],
+                ),
+                "",
+            ]
+        )
     lines.extend([f"## {text['remediation']}", ""])
     remediation = report["remediation"]
     lines.extend(

@@ -22,9 +22,9 @@ from .contracts import validate_contract
 from .deterministic import DeterministicRCAEngine
 from .errors import ContractViolation, InvalidTransition
 from .fault_localization import association_localization, incident_symptom
-from .knowledge import BoundedKnowledgeRetriever
+from .knowledge import BoundedKnowledgeRetriever, KnowledgeRetrievalRun
 from .proof_binding import bind_decision
-from .reporting import FastPathReportBuilder
+from .reporting import FastPathReportBuilder, reported_past_incidents
 from .repository import IncidentRepository, context_evidence_ids
 from .service_changes import is_change_evidence
 from .sli import (
@@ -138,6 +138,7 @@ class _RunState:
     failed: bool = False
     draft_accepted: bool = False
     failure_audits: list = field(default_factory=list)
+    knowledge: Optional[KnowledgeRetrievalRun] = None
 
 
 class SLIAwareRCAService(AgentRCAService):
@@ -313,6 +314,39 @@ class SLIAwareRCAService(AgentRCAService):
             association_localization(assessment, context),
         )
 
+    def _retrieve(self, *arguments: Any, **options: Any) -> KnowledgeRetrievalRun:
+        self._state.knowledge = super()._retrieve(*arguments, **options)
+        return self._state.knowledge
+
+    def _past_incidents(
+        self,
+        incident: Mapping[str, Any],
+        context: Mapping[str, Any],
+        evidence: Sequence[Mapping[str, Any]],
+    ) -> Tuple[Mapping[str, Any], ...]:
+        """Past cases for a Report without a model; never a reason to fail it."""
+
+        if not self._retriever.searches_past_incidents:
+            return ()
+        try:
+            knowledge = self._state.knowledge
+            if knowledge is None:
+                selected = self._candidate_selector.select(
+                    context,
+                    evidence,
+                    max_candidates=self._policy.max_evidence_candidates,
+                )
+                by_id = {item["evidence_id"]: item for item in evidence}
+                knowledge = self._retrieve(
+                    context,
+                    tuple(by_id[item] for item in selected),
+                    datetime.now(timezone.utc),
+                    incident=incident,
+                )
+            return reported_past_incidents(knowledge.references)
+        except Exception:
+            return ()
+
     def _mark_failed_without_masking(self, incident_id: str) -> None:
         # FAILED is terminal, so ``run`` decides after trying the SLI report.
         self._state.failed = True
@@ -404,6 +438,7 @@ class SLIAwareRCAService(AgentRCAService):
             fault_localization=fault_localization,
             sli_assessment=assessment,
             limitations=(reason,),
+            past_incidents=self._past_incidents(incident, context, evidence),
         )
         self._repository.store_report(report, markdown)
         reported = self._repository.transition(

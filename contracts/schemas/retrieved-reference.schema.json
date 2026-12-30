@@ -20,7 +20,29 @@
     "rank",
     "bounded_excerpt"
   ],
+  "allOf": [
+    {
+      "if": {
+        "properties": {"document_type": {"const": "incident-memory"}}
+      },
+      "then": {
+        "required": ["past_incident"],
+        "properties": {
+          "source_class": {"const": "incident-memory"}
+        }
+      },
+      "else": {
+        "properties": {
+          "past_incident": false,
+          "source_class": {"const": "operational-knowledge"}
+        }
+      }
+    }
+  ],
   "properties": {
+    "past_incident": {
+      "$ref": "urn:agent-rca:schema:incident-memory#/$defs/pastIncident"
+    },
     "schema_version": {
       "const": "1.0.0"
     },
@@ -37,7 +59,10 @@
       "pattern": "^ref-[a-z0-9][a-z0-9-]{7,63}$"
     },
     "source_class": {
-      "const": "operational-knowledge"
+      "enum": [
+        "operational-knowledge",
+        "incident-memory"
+      ]
     },
     "document_type": {
       "enum": [
@@ -45,7 +70,8 @@
         "service-catalog",
         "runbook",
         "slo",
-        "tool-guide"
+        "tool-guide",
+        "incident-memory"
       ]
     },
     "title": {
