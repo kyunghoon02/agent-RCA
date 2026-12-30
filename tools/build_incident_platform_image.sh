@@ -23,6 +23,7 @@ runtime_fingerprint="$({
   shasum -a 256 "$repo_root/requirements.txt"
   shasum -a 256 "$repo_root/platform/incident-platform/Dockerfile"
   shasum -a 256 "$repo_root/config/online-boutique-krca.yaml"
+  shasum -a 256 "$repo_root/config/network-dependency-paths.json"
   find "$repo_root/src" "$repo_root/contracts" "$repo_root/db" \
     "$repo_root/knowledge" \
     -type f ! -name '*.pyc' -print0 \
@@ -33,6 +34,8 @@ runtime_fingerprint="$({
   shasum -a 256 "$repo_root/tools/run_incident_worker.py"
   shasum -a 256 "$repo_root/tools/run_agent_worker.py"
   shasum -a 256 "$repo_root/tools/run_incident_viewer.py"
+  shasum -a 256 "$repo_root/tools/run_discovery.py"
+  shasum -a 256 "$repo_root/tools/import_discovery.py"
   shasum -a 256 "$repo_root/tools/manage_incident_memory.py"
   shasum -a 256 "$repo_root/tools/manage_recovery_actions.py"
   shasum -a 256 "$repo_root/tools/sync_knowledge_vectors.py"
@@ -54,6 +57,8 @@ cp -R "$repo_root/knowledge" "$build_context/knowledge"
 mkdir -p "$build_context/config"
 cp "$repo_root/config/online-boutique-krca.yaml" \
   "$build_context/config/online-boutique-krca.yaml"
+cp "$repo_root/config/network-dependency-paths.json" \
+  "$build_context/config/network-dependency-paths.json"
 mkdir -p "$build_context/tools"
 cp "$repo_root/tools/run_stategraph_reconciler.py" \
   "$build_context/tools/run_stategraph_reconciler.py"
@@ -65,6 +70,10 @@ cp "$repo_root/tools/run_agent_worker.py" \
   "$build_context/tools/run_agent_worker.py"
 cp "$repo_root/tools/run_incident_viewer.py" \
   "$build_context/tools/run_incident_viewer.py"
+cp "$repo_root/tools/run_discovery.py" \
+  "$build_context/tools/run_discovery.py"
+cp "$repo_root/tools/import_discovery.py" \
+  "$build_context/tools/import_discovery.py"
 cp "$repo_root/tools/manage_incident_memory.py" \
   "$build_context/tools/manage_incident_memory.py"
 cp "$repo_root/tools/manage_recovery_actions.py" \

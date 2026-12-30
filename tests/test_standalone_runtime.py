@@ -449,11 +449,11 @@ class RuntimeSwitchTests(unittest.TestCase):
 
 
 class SingleServiceAdapterTests(unittest.TestCase):
-    def load(self, raw):
+    def load(self, raw, **options):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "adapter.yaml"
             path.write_text(yaml.safe_dump(raw), encoding="utf-8")
-            return load_krca_runtime_config(path)
+            return load_krca_runtime_config(path, **options)
 
     def test_example_declares_one_service_and_no_call(self):
         adapter = load_krca_runtime_config(SINGLE)
@@ -465,6 +465,9 @@ class SingleServiceAdapterTests(unittest.TestCase):
         raw["profiles"][0]["dependencies"] = []
         with self.assertRaisesRegex(ContractViolation, "dependencies"):
             self.load(raw)
+        self.assertEqual(
+            self.load(raw, allow_empty_propagation=True).profiles[0].dependencies, ()
+        )
 
     def test_provider_without_calls_needs_an_sli_source(self):
         adapter = load_krca_runtime_config(SINGLE)

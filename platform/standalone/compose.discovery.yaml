@@ -1,0 +1,77 @@
+# Add with: docker compose -f compose.yaml -f compose.discovery.yaml up -d --build
+x-discovery-scope: &discovery-scope
+  DISCOVERY_ENVIRONMENT: ${DISCOVERY_ENVIRONMENT:?set DISCOVERY_ENVIRONMENT in .env}
+  DISCOVERY_CLUSTER_ID: ${ADAPTER_CLUSTER_ID:?set ADAPTER_CLUSTER_ID in .env}
+  DISCOVERY_NAMESPACE: ${ADAPTER_NAMESPACE:?set ADAPTER_NAMESPACE in .env}
+
+x-discovery-auth: &discovery-auth
+  <<: *discovery-scope
+  DISCOVERY_TOKEN: ${DISCOVERY_TOKEN:?set DISCOVERY_TOKEN in .env (at least 32 characters)}
+
+x-discovery-hardening: &discovery-hardening
+  read_only: true
+  tmpfs:
+    - /tmp
+  cap_drop:
+    - ALL
+  security_opt:
+    - no-new-privileges:true
+  restart: unless-stopped
+
+services:
+  discovery:
+    <<: *discovery-hardening
+    image: agent-rca-discovery:local
+    build:
+      context: ../../discovery
+    environment:
+      <<: *discovery-auth
+      DISCOVERY_LISTEN: ":4318"
+      DISCOVERY_BACKEND_URL: http://discovery-api:8080
+      DISCOVERY_FLUSH_SECONDS: "30"
+    ports:
+      - "127.0.0.1:4318:4318"
+    depends_on:
+      discovery-api:
+        condition: service_started
+
+  discovery-api:
+    <<: *discovery-hardening
+    image: agent-rca-runtime:local
+    build:
+      context: ../..
+      dockerfile: platform/incident-platform/Dockerfile
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - |
+        if [ "$${#DISCOVERY_TOKEN}" -lt 32 ]; then
+          echo 'DISCOVERY_TOKEN must be at least 32 characters' >&2
+          exit 1
+        fi
+        exec gunicorn "$$@"
+      - discovery-api
+    command:
+      - --bind=0.0.0.0:8080
+      - --workers=1
+      - --threads=4
+      - --worker-class=gthread
+      - --timeout=30
+      - --error-logfile=-
+      - --no-control-socket
+      - tools.run_discovery:application
+    environment:
+      <<: *discovery-auth
+      POSTGRES_HOST: postgresql
+      POSTGRES_PORT: "5432"
+      POSTGRES_DATABASE: agent_rca
+      POSTGRES_USERNAME: agent_rca
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+    depends_on:
+      incident-webhook:
+        condition: service_healthy
+
+  incident-worker:
+    environment:
+      <<: *discovery-scope
+      INCIDENT_WORKER_DISCOVERY_ENABLED: "true"

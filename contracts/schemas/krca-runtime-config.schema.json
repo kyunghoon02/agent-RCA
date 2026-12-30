@@ -218,8 +218,7 @@
             "items": {
               "properties": {
                 "alert_bindings": false,
-                "resource_names": {"minItems": 2},
-                "dependencies": {"minItems": 1}
+                "resource_names": {"minItems": 1}
               }
             }
           }

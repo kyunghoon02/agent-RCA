@@ -28,6 +28,66 @@ Report는 언제부터 얼마나 나빠졌는지, 함께 나빠진 구간, 같�
 
 `cluster_id`와 `namespace`는 이름표일 뿐이다. 어댑터, 지표 label과 Alert label에서 같은 값을 쓰면 된다.
 
+## OpenTelemetry 호출 경로 수집
+
+기본 구성은 어댑터에 적은 호출 관계를 사용한다. 실제 요청 경로도 수집하려면
+`.env`의 `DISCOVERY_ENVIRONMENT`를 배포 환경별로 구분하고 `DISCOVERY_TOKEN`에
+32자 이상의 임의 영숫자 문자열을 넣는다. 기존 어댑터의 cluster와 namespace를 그대로 쓴다.
+
+```sh
+docker compose -f compose.yaml -f compose.discovery.yaml up -d --build
+```
+
+호스트에서 실행하는 앱이나 Collector가 OTLP/HTTP trace를
+`http://127.0.0.1:4318/v1/traces`로 보내도록 설정한다. 다른 컨테이너에서는
+같은 Compose 네트워크의 `http://discovery:4318/v1/traces`를 쓴다.
+전송할 때 `Authorization: Bearer <DISCOVERY_TOKEN>` 헤더가 필요하다.
+[Collector 설정 예시와 집계 제한](../../discovery/README.md)을 참고한다.
+수집기는 메모리에 데이터를 보관하므로 재시작하면 전송 전 관측과 중복 제거 이력이 사라진다.
+HTTP 서버에는 `service.name`, 요청 메서드와 `http.route`를 기록하고 서비스 사이에
+trace context를 전파한다. 모놀리스에서 내부 작업을 구분하려면 해당 구간의
+`INTERNAL` span에 `discovery.operation`을 지정한다.
+요청 URL이나 사용자 식별자를 작업 이름으로 쓰지 않는다.
+
+예를 들어 상품 조회가 결제 요청에서 실제로 호출됐는지는 trace로 확인한다.
+반대로 새 버전에 상품 조회 API가 존재하는지는 배포한 명세에서 확인할 수 있다.
+두 정보를 구분해야 샘플링에서 빠진 요청이나 드물게 쓰는 API를 삭제로 오인하지 않는다.
+
+저장소 루트에서 아래 명령으로 로컬 파일을 먼저 확인한다. 기본 동작은 전송 없이
+선언할 서비스와 작업 목록을 출력하는 것이다.
+
+```sh
+python tools/import_discovery.py openapi openapi.yaml --service catalog --version v2
+python tools/import_discovery.py routes routes.json --service catalog --version v2
+```
+
+`routes.json`은 `[{"method":"GET","path":"/products/{id}"}]` 형식이다.
+`protobuf`는 JSON FileDescriptorSet을 받는다. `compose`와 `kubernetes`는
+`--service` 없이 서비스 이름만 가져온다. 모든 활성 버전의 라우트를 합친 목록에만
+`routes --all-active-versions`를 사용한다. 롤링 배포 중 새 버전의 목록만으로는
+이전 버전에서 여전히 제공하는 API가 빠질 수 있다.
+
+전송할 때는 내부 API에 접근 가능한 환경에서 `DISCOVERY_BACKEND_URL`
+(`http://discovery-api:8080`), `DISCOVERY_TOKEN`, `DISCOVERY_ENVIRONMENT`,
+`DISCOVERY_CLUSTER_ID`, `DISCOVERY_NAMESPACE`를 설정한다. 마지막 두 값은 어댑터의
+cluster와 namespace다. 명령에 `--send --observed-at <RFC3339 시각>`을 추가한다.
+재시도할 때 파일 내용과 관측 시각을 유지해야 같은 배치 ID가 생성된다.
+
+아래 명령은 특정 시점의 API와 호출 관계를 보거나 두 시점의 차이를 확인한다.
+예시 시각은 실제 조사 구간에 맞게 바꾼다.
+
+```sh
+docker compose -f compose.yaml -f compose.discovery.yaml exec discovery-api \
+  python -m tools.run_discovery as-of 2026-12-30T16:34:00Z
+docker compose -f compose.yaml -f compose.discovery.yaml exec discovery-api \
+  python -m tools.run_discovery diff 2026-12-30T15:00:00Z 2026-12-30T16:34:00Z
+```
+
+마지막 관측 후 한 시간이 지나면 `STALE`로 표시한다. 모든 활성 버전의 전체 라우트
+목록에서 빠졌을 때만 `RETIRED`로 바꾼다. 장애 조사에서는 어댑터에 명시한 경로를
+유지하고, 같은 환경과 조사 시간대에 관측된 경로 중 조회 한도에 들어오는 후보를
+추가한다. 재시도할 때도 같은 후보를 사용한다. 호출 기록만으로 원인을 확정하지 않는다.
+
 ## 지표와 Alert 준비
 
 [standalone-adapter.yaml](../../config/examples/standalone-adapter.yaml)은 작업별 histogram 하나를
