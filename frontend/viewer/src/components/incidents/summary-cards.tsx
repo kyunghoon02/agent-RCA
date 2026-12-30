@@ -1,8 +1,7 @@
 "use client";
 
-import { Activity, CircleCheck, CircleX, ScanSearch } from "lucide-react";
+import { Activity, CircleCheck, CircleX, TriangleAlert } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
-import { Card } from "@/components/ui/card";
 import type { IncidentStatus, IncidentSummary } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
@@ -19,17 +18,17 @@ interface SummaryCard {
 const CARDS: SummaryCard[] = [
   {
     key: "active",
-    label: "Active Incidents",
+    label: "Analysis in progress",
     icon: Activity,
     statuses: IN_FLIGHT,
     accent: "text-status-running",
   },
   {
-    key: "analyzing",
-    label: "Analyzing",
-    icon: ScanSearch,
-    statuses: ["ANALYZING"],
-    accent: "text-status-running",
+    key: "partial",
+    label: "Incomplete",
+    icon: TriangleAlert,
+    statuses: ["PARTIAL"],
+    accent: "text-status-warning",
   },
   {
     key: "reported",
@@ -68,33 +67,38 @@ export function SummaryCards({
     statuses.every((status) => activeStatuses.includes(status));
 
   return (
-    <div className="grid grid-cols-2 gap-2 lg:grid-cols-4">
-      {CARDS.map((card) => {
-        const count = items.filter((item) => card.statuses.includes(item.status)).length;
-        const isActive = sameSelection(card.statuses);
-        const Icon = card.icon;
-        return (
-          <Card key={card.key} className={cn("p-0", isActive && "ring-1 ring-ring")}>
+    <section aria-label="Analysis counts on this page">
+      <p className="mb-1 text-xs font-medium text-muted-foreground">Analysis on this page</p>
+      <div className="grid grid-cols-2 gap-px overflow-hidden rounded-md border border-border bg-border sm:grid-cols-4">
+        {CARDS.map((card) => {
+          const count = items.filter((item) => card.statuses.includes(item.status)).length;
+          const isActive = sameSelection(card.statuses);
+          const Icon = card.icon;
+          return (
             <button
+              key={card.key}
               type="button"
               aria-pressed={isActive}
               onClick={() => onSelectStatuses(isActive ? [] : card.statuses)}
-              className="flex w-full items-center gap-3 rounded-lg px-3 py-2.5 text-left hover:bg-accent"
+              className={cn(
+                "flex min-h-9 items-center gap-1.5 bg-card px-2 py-1 text-left hover:bg-accent focus-visible:outline-offset-[-2px] sm:gap-2 sm:px-3",
+                isActive && "bg-accent text-primary underline underline-offset-2",
+              )}
             >
               <Icon className={cn("size-4 shrink-0", card.accent)} aria-hidden="true" />
               <span className="min-w-0">
-                <span className="block text-[11px] uppercase tracking-wide text-muted-foreground">
+                <span className="text-xs font-medium">
                   {card.label}
                 </span>
-                <span className="tabular text-lg font-semibold leading-tight">{count}</span>
-                <span className="ml-1.5 text-[11px] text-muted-foreground">
+                <span className="tabular ml-1.5 text-sm font-semibold">{count}</span>
+                <span className="sr-only">
                   of {items.length} loaded
                 </span>
               </span>
             </button>
-          </Card>
-        );
-      })}
-    </div>
+          );
+        })}
+      </div>
+    </section>
   );
 }

@@ -268,6 +268,53 @@ export interface ApiRef {
   operation: string;
 }
 
+export interface SliComparison {
+  kind: "failure_rate" | "latency";
+  unit: "ratio" | "milliseconds";
+  status: "DEGRADED" | "NOT_DEGRADED" | "INSUFFICIENT_DATA";
+  reason_codes: string[];
+  baseline_value: number | null;
+  incident_value: number | null;
+  threshold: number | null;
+  baseline_request_rate: number | null;
+  incident_request_rate: number | null;
+  baseline_samples: number;
+  incident_samples: number;
+  coverage: number;
+  onset_at: string | null;
+  last_breach_at: string | null;
+}
+
+export interface SliHop extends ApiRef {
+  status: "ASSOCIATED" | "PROPAGATING" | "NOT_ASSOCIATED" | "NOT_DEGRADED" | "INSUFFICIENT_DATA";
+  signal: SliComparison;
+  correlation: number | null;
+  p_value: number | null;
+  onset_offset_seconds: number | null;
+  reason_codes: string[];
+  path: ApiRef[];
+  evidence_ids: string[];
+}
+
+export interface SliAssessment {
+  outcome: "ASSOCIATED_HOP" | "TIED_HOPS" | "NO_ASSOCIATED_HOP" | "NO_SLI_REGRESSION" | "INSUFFICIENT_TELEMETRY";
+  alert_name: string;
+  sli_kind: SliComparison["kind"];
+  cluster_id: string;
+  namespace: string;
+  entrypoint: ApiRef;
+  impact: SliComparison;
+  leading_services: string[];
+  hops: SliHop[];
+  evidence_ids: string[];
+  missing_evidence: string[];
+  policy: Record<string, number>;
+  causality_verified: false;
+  /** Absent on Reports written before changes were collected. */
+  changes?: ServiceChange[];
+  incomplete_changes?: string[];
+}
+
 /** One ranked place to investigate. It is not a proven cause. */
 export interface FaultLocalizationCandidate {
   /** Candidates that could not be separated share a rank. */
@@ -339,14 +386,7 @@ export interface RcaReport {
   /** Present from RCA Report schema 1.3.0; null when no ranking was possible. */
   fault_localization?: FaultLocalization | null;
   /** Present only for service-adapter Incidents; never a verified cause. */
-  sli_assessment?: {
-    evidence_ids: string[];
-    hops: { evidence_ids: string[] }[];
-    /** Absent on Reports written before changes were collected. */
-    changes?: ServiceChange[];
-    /** Comparisons that could not be made, or lack part of their data. */
-    incomplete_changes?: string[];
-  };
+  sli_assessment?: SliAssessment;
 }
 
 /** A runtime metric or log count that changed around the regression; timing only. */

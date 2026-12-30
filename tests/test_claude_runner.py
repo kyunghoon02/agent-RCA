@@ -3,6 +3,8 @@ from __future__ import annotations
 import json
 import unittest
 from dataclasses import replace
+from email.utils import formatdate
+from unittest import mock
 
 import anthropic
 import httpx
@@ -81,7 +83,21 @@ class ScriptedClient:
 
     def create(self, **request):
         self.requests.append({**request, "messages": list(request["messages"])})
-        return self.responses.pop(0)
+        response = self.responses.pop(0)
+        if isinstance(response, Exception):
+            raise response
+        if callable(response):
+            return response()
+        return response
+
+
+def api_error(status, headers=None):
+    request = httpx.Request("POST", "https://api.anthropic.com/v1/messages")
+    return anthropic.APIStatusError(
+        "scripted",
+        response=httpx.Response(status, headers=headers, request=request),
+        body=None,
+    )
 
 
 class ScriptedClaudeRunner:
@@ -176,7 +192,7 @@ class ClaudeMessagesRunnerTests(unittest.TestCase):
         for request in (first, second, third):
             self.assertEqual(request["model"], MODEL)
             self.assertEqual(request["system"], _AGENT_INSTRUCTIONS)
-            self.assertEqual(request["max_tokens"], 4000)
+            self.assertEqual(request["max_tokens"], 8000)
             self.assertEqual(
                 request["tool_choice"],
                 {"type": "auto", "disable_parallel_tool_use": True},
@@ -270,7 +286,7 @@ class ClaudeMessagesRunnerTests(unittest.TestCase):
         self.assertEqual(self.last_audit()["reason_code"], "MODEL_BUDGET_EXCEEDED")
 
     def test_each_request_gets_only_the_time_that_is_left(self):
-        ticks = iter([0.0, 5.0, 61.0])
+        ticks = iter([0.0, 5.0, 121.0])
         runner = ScriptedClaudeRunner(
             investigate_then_answer, clock=lambda: next(ticks)
         )
@@ -278,8 +294,150 @@ class ClaudeMessagesRunnerTests(unittest.TestCase):
         with self.assertRaises(AgentModelBudgetExceeded):
             self.run_service(runner)
 
-        self.assertEqual(runner.client.timeouts, [55.0])
+        self.assertEqual(runner.client.timeouts, [115.0])
         self.assertEqual(len(runner.client.requests), 1)
+
+    def run_with_time(self, script):
+        """Run a script in which waiting is the only thing that takes time."""
+
+        now = [0.0]
+        waits = []
+
+        def wait(seconds):
+            waits.append(seconds)
+            now[0] += seconds
+
+        runner = ScriptedClaudeRunner(
+            lambda invocation: script(invocation, now), clock=lambda: now[0]
+        )
+        with mock.patch("incident_platform.agent_rca.sleep", wait):
+            try:
+                return runner, waits, self.run_service(runner)
+            except Exception as error:
+                return runner, waits, error
+
+    def test_retry_gets_only_the_time_that_is_left(self):
+        runner, waits, run = self.run_with_time(
+            lambda invocation, now: [
+                api_error(429, {"retry-after": "20"}),
+                *investigate_then_answer(invocation),
+            ]
+        )
+
+        self.assertEqual(run.incident["status"], "REPORTED")
+        self.assertEqual(waits, [20.0])
+        self.assertEqual(runner.client.timeouts[:2], [120.0, 100.0])
+
+    def test_request_is_retried_only_once_and_only_when_it_can_help(self):
+        for statuses, requests in (((500, 529), 2), ((400,), 1)):
+            with self.subTest(statuses=statuses):
+                runner, _, error = self.run_with_time(
+                    lambda invocation, now: [api_error(item) for item in statuses]
+                )
+
+                self.assertIsInstance(error, anthropic.APIStatusError)
+                self.assertEqual(error.status_code, statuses[-1])
+                self.assertEqual(len(runner.client.requests), requests)
+
+    def test_api_decides_whether_a_request_is_retried(self):
+        for status, instruction, retried in (
+            (429, "false", False),
+            (529, "false", False),
+            (400, "true", True),
+        ):
+            with self.subTest(status=status, instruction=instruction):
+                runner, waits, _ = self.run_with_time(
+                    lambda invocation, now: [
+                        api_error(
+                            status,
+                            {"x-should-retry": instruction, "retry-after": "2"},
+                        ),
+                        *investigate_then_answer(invocation),
+                    ]
+                )
+
+                self.assertEqual(waits, [2.0] if retried else [])
+                self.assertEqual(
+                    len(runner.client.requests), 4 if retried else 1
+                )
+
+    def test_requested_wait_is_kept_in_every_form(self):
+        wall_time = 1_800_000_000
+        date = formatdate(wall_time + 30, usegmt=True)
+        for headers, expected in (
+            ({"retry-after-ms": "2500", "retry-after": "9"}, 2.5),
+            ({"retry-after-ms": "soon", "retry-after": "9"}, 9.0),
+            ({"retry-after": date}, 30.0),
+            ({"retry-after": "90"}, 90.0),
+            # Nothing usable was asked for, so the default applies.
+            ({}, 1.0),
+            ({"retry-after": "soon"}, 1.0),
+            ({"retry-after": "nan"}, 1.0),
+            ({"retry-after": "0"}, 1.0),
+            ({"retry-after": formatdate(wall_time - 30, usegmt=True)}, 1.0),
+        ):
+            with self.subTest(headers=headers), mock.patch(
+                "incident_platform.agent_rca.time", lambda: wall_time
+            ):
+                runner, waits, run = self.run_with_time(
+                    lambda invocation, now: [
+                        api_error(429, headers),
+                        *investigate_then_answer(invocation),
+                    ]
+                )
+
+                self.assertEqual(waits, [expected])
+                self.assertEqual(runner.client.timeouts[1], 120.0 - expected)
+                self.assertEqual(run.incident["status"], "REPORTED")
+
+    def test_wait_that_does_not_fit_the_budget_sends_nothing_more(self):
+        wall_time = 1_800_000_000
+        for headers in (
+            {"retry-after": "120"},
+            {"retry-after": "inf"},
+            {"retry-after-ms": "120000"},
+            {"retry-after": formatdate(wall_time + 3600, usegmt=True)},
+        ):
+            with self.subTest(headers=headers), mock.patch(
+                "incident_platform.agent_rca.time", lambda: wall_time
+            ):
+                runner, waits, error = self.run_with_time(
+                    lambda invocation, now: [api_error(429, headers)]
+                )
+
+                self.assertIsInstance(error, AgentModelBudgetExceeded)
+                self.assertEqual(waits, [])
+                self.assertEqual(len(runner.client.requests), 1)
+
+    def test_wait_is_measured_against_the_time_already_spent(self):
+        def script(invocation, now):
+            def fail_late():
+                now[0] = 100.0
+                raise api_error(529, {"retry-after": "30"})
+
+            return [fail_late]
+
+        runner, waits, error = self.run_with_time(script)
+
+        self.assertIsInstance(error, AgentModelBudgetExceeded)
+        self.assertEqual(waits, [])
+        self.assertEqual(len(runner.client.requests), 1)
+
+    def test_timed_out_request_is_not_sent_again(self):
+        def script(invocation, now):
+            def time_out():
+                now[0] = 120.0
+                raise anthropic.APITimeoutError(
+                    httpx.Request("POST", "https://api.anthropic.com/v1/messages")
+                )
+
+            return [time_out]
+
+        runner, waits, error = self.run_with_time(script)
+
+        self.assertIsInstance(error, AgentModelBudgetExceeded)
+        self.assertEqual(len(runner.client.requests), 1)
+        self.assertEqual(waits, [])
 
     def test_real_sdk_client_sends_the_documented_request_shape(self):
         # The real client against an in-process transport: nothing is sent,

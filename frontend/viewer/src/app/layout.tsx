@@ -35,7 +35,7 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
                 <AppRail />
                 <div className="flex min-w-0 flex-1 flex-col">
                   <AppHeader />
-                  <main id="main" className="min-w-0 flex-1 px-4 py-3">
+                  <main id="main" className="min-w-0 flex-1 px-3 py-3 sm:px-5 sm:py-5 lg:px-7">
                     {children}
                   </main>
                 </div>

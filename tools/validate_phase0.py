@@ -1272,8 +1272,8 @@ def validate_incident_platform_manifest() -> None:
             "max_llm_calls": 6,
             "max_tool_calls": 12,
             "max_evidence_candidates": 8,
-            "max_output_tokens": 4000,
-            "max_wall_time_ms": 60000,
+            "max_output_tokens": 8000,
+            "max_wall_time_ms": 120000,
         },
     }
     if versions.get("incident_platform") != expected_runtime:
@@ -1678,8 +1678,10 @@ def validate_incident_platform_manifest() -> None:
         or agent_env.get("AGENT_RCA_MAX_TOOL_CALLS", {}).get("value") != "12"
         or agent_env.get("AGENT_RCA_MAX_EVIDENCE_CANDIDATES", {}).get("value")
         != "8"
+        or agent_env.get("AGENT_RCA_MAX_OUTPUT_TOKENS", {}).get("value")
+        != "8000"
         or agent_env.get("AGENT_RCA_MAX_WALL_TIME_MS", {}).get("value")
-        != "60000"
+        != "120000"
         or agent_env.get("ANTHROPIC_API_KEY", {})
         .get("valueFrom", {})
         .get("secretKeyRef")

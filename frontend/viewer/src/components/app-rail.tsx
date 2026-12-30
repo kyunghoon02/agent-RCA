@@ -37,7 +37,7 @@ export function AppRail() {
   return (
     <nav
       aria-label="Sections"
-      className="sticky top-0 z-50 flex h-dvh w-12 shrink-0 flex-col items-center gap-1 border-r border-chrome-border bg-chrome py-2 text-chrome-foreground"
+      className="sticky top-0 z-50 hidden h-dvh sm:flex w-12 shrink-0 flex-col items-center gap-1 border-r border-chrome-border bg-chrome py-2 text-chrome-foreground"
     >
       <Link
         href="/incidents"
@@ -61,10 +61,9 @@ export function AppRail() {
             aria-current={active ? "page" : undefined}
             className={cn(
               "relative flex size-8 items-center justify-center rounded hover:bg-chrome-active",
-              active && "bg-chrome-active text-foreground",
+              active && "bg-chrome-active text-white",
             )}
           >
-            {/* Active state is an edge marker plus contrast, not colour alone. */}
             {active && (
               <span
                 aria-hidden="true"

@@ -28,7 +28,7 @@ export function CursorPagination({
   disabled?: boolean;
 }) {
   return (
-    <div className="flex items-center justify-between gap-3 border-t border-border px-1 py-2">
+    <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border px-2.5 py-2">
       <p className="text-xs text-muted-foreground">
         Page <span className="tabular font-medium text-foreground">{page}</span> ·{" "}
         <span className="tabular">{loadedCount}</span> Incident

@@ -6,11 +6,13 @@ import copy
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from time import monotonic
+from email.utils import parsedate_to_datetime
+from time import monotonic, sleep, time
 from typing import (
     Annotated,
     Any,
@@ -197,9 +199,10 @@ class AgentRCAPolicy:
     max_llm_calls: int = 6
     max_tool_calls: int = 12
     max_evidence_candidates: int = 8
-    # Sized for a draft that writes its prose in English and in Korean.
-    max_output_tokens: int = 4000
-    max_wall_time_ms: int = 60_000
+    # Sized for thinking plus a draft that writes its prose in English and in
+    # Korean: at 4000 tokens some drafts were cut off before the answer ended.
+    max_output_tokens: int = 8000
+    max_wall_time_ms: int = 120_000
     minimum_conclusive_context_completeness: float = 0.7
     minimum_conclusive_evidence_channels: int = 2
 
@@ -839,6 +842,53 @@ DEFAULT_AGENT_MODEL = "claude-fable-5-2"
 # lowest effort keeps a run inside the per-Incident token and time budget.
 DEFAULT_AGENT_EFFORT = "low"
 AGENT_EFFORT_LEVELS = ("low", "medium", "high", "xhigh", "max")
+_DEFAULT_RETRY_WAIT_SECONDS = 1.0
+
+
+def _requested_wait_seconds(headers: Mapping[str, str]) -> Optional[float]:
+    """Read the wait the API asked for, in any form the header may take."""
+
+    for name, unit in (("retry-after-ms", 0.001), ("retry-after", 1.0)):
+        try:
+            seconds = float(headers.get(name, "")) * unit
+        except ValueError:
+            continue
+        if not math.isnan(seconds):
+            return seconds
+    try:
+        retry_at = parsedate_to_datetime(headers.get("retry-after", ""))
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if retry_at.tzinfo is None:
+        retry_at = retry_at.replace(tzinfo=timezone.utc)
+    return retry_at.timestamp() - time()
+
+
+def _retry_wait_seconds(error: anthropic.APIError) -> Optional[float]:
+    """Return how long to wait before retrying, or None when it must not happen.
+
+    The wait is never shortened: the caller gives up when it does not fit.
+    """
+
+    if isinstance(error, anthropic.APIConnectionError):
+        return _DEFAULT_RETRY_WAIT_SECONDS
+    if not isinstance(error, anthropic.APIStatusError):
+        return None
+    headers = error.response.headers
+    # The API's own instruction decides before the status code does.
+    instruction = headers.get("x-should-retry")
+    if instruction == "false":
+        return None
+    if (
+        instruction != "true"
+        and error.status_code not in (408, 409, 429)
+        and error.status_code < 500
+    ):
+        return None
+    requested = _requested_wait_seconds(headers)
+    if requested is None or requested <= 0:
+        return _DEFAULT_RETRY_WAIT_SECONDS
+    return requested
 
 
 class ClaudeMessagesRunner:
@@ -882,9 +932,9 @@ class ClaudeMessagesRunner:
 
     def run(self, invocation: AgentInvocation) -> AgentModelRun:
         policy = invocation.policy
-        # A failed request is retried once at most: the queue retries the whole
-        # analysis, and the lease has to outlive this run.
-        client = self._client or anthropic.Anthropic(max_retries=1)
+        # The SDK would give a retry the full timeout again, which could outlive
+        # the lease. _request retries instead, inside the same deadline.
+        client = self._client or anthropic.Anthropic(max_retries=0)
         deadline = self._clock() + policy.max_wall_time_ms / 1000
         messages: List[Dict[str, Any]] = [
             {"role": "user", "content": _agent_input(invocation)}
@@ -901,10 +951,9 @@ class ClaudeMessagesRunner:
             )
 
         for _ in range(policy.max_turns):
-            remaining = deadline - self._clock()
-            if remaining <= 0:
-                raise AgentModelBudgetExceeded("Agent wall-time budget was exhausted")
-            response = client.with_options(timeout=remaining).messages.create(
+            response = self._request(
+                client,
+                deadline,
                 model=self.model_name,
                 max_tokens=policy.max_output_tokens,
                 system=_AGENT_INSTRUCTIONS,
@@ -964,6 +1013,32 @@ class ClaudeMessagesRunner:
                 raise ValueError("Agent model answer is not a JSON object")
             return model_run(draft)
         raise AgentModelBudgetExceeded("Agent turn budget was exhausted")
+
+    def _request(self, client: Any, deadline: float, **request: Any) -> Any:
+        """Send one request, retried once at most, without passing the deadline.
+
+        One retry is enough: the queue retries the whole analysis.
+        """
+
+        retried = False
+        while True:
+            remaining = deadline - self._clock()
+            if remaining <= 0:
+                raise AgentModelBudgetExceeded("Agent wall-time budget was exhausted")
+            try:
+                return client.with_options(timeout=remaining).messages.create(
+                    **request
+                )
+            except anthropic.APIError as error:
+                wait = _retry_wait_seconds(error)
+                if retried or wait is None:
+                    raise
+                if wait >= deadline - self._clock():
+                    raise AgentModelBudgetExceeded(
+                        "Agent wall-time budget leaves no time to retry"
+                    ) from error
+            retried = True
+            sleep(wait)
 
 
 _AGENT_INSTRUCTIONS = """

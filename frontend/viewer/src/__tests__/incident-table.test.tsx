@@ -140,3 +140,22 @@ describe("identity safety in the rendered table", () => {
     expect(screen.queryByText(/repeated runs on this entity/)).not.toBeInTheDocument();
   });
 });
+
+it("sorts the page by severity without merging non-consecutive runs", () => {
+  const first = incident();
+  const warning = incident({ severity: "warning", alert_name: "WarningAlert" });
+  const second = incident();
+  render(
+    <IncidentTable
+      items={[first, warning, second]}
+      selectedId={null}
+      onSelect={() => {}}
+      order="severity"
+    />,
+  );
+
+  expect(screen.getAllByRole("link").map((link) => link.getAttribute("href"))).toEqual(
+    [first, second, warning].map((item) => `/incidents/${item.incident_id}`),
+  );
+  expect(screen.queryByText(/repeated runs on this entity/)).not.toBeInTheDocument();
+});

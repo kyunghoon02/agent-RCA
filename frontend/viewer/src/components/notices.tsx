@@ -51,10 +51,13 @@ export function DemoDataNotice() {
       icon={FlaskConical}
       title="Demo Data — no Viewer API is configured"
     >
-      Every Incident, Evidence item and Report below comes from a fixed local
-      fixture set. Nothing here reflects a running cluster. Set
-      <code className="mx-1 font-mono">NEXT_PUBLIC_VIEWER_API_BASE_URL</code>
-      to read a live Viewer API.
+      <details>
+        <summary className="cursor-pointer">Uses local examples. Setup</summary>
+        <p className="mt-1 max-w-prose">
+          Set <code className="break-all font-mono">NEXT_PUBLIC_VIEWER_API_BASE_URL</code>{" "}
+          to read incidents from a live Viewer API.
+        </p>
+      </details>
     </Notice>
   );
 }

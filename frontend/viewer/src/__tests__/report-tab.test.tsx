@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, within } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import { ReportTab } from "@/components/incident-detail/tabs/report-tab";
 import { WorkQueueCards } from "@/components/incident-detail/work-queue-cards";
@@ -29,6 +29,47 @@ function renderReport(
     />,
   );
 }
+
+it("shows stored SLI observations with their rank and Evidence outside the causal list", async () => {
+  const { detail, work } = await load("inc-frontend-0003");
+  const report = detail.reports[0].report;
+  const assessment = report.sli_assessment!;
+  const [cause, rejected] = report.hypotheses;
+  const [hop] = assessment.hops;
+  assessment.outcome = "ASSOCIATED_HOP";
+  assessment.leading_services = [hop.service];
+  assessment.hops = [{ ...hop, status: "ASSOCIATED" }];
+  const observation = {
+    ...cause,
+    cause_id: null,
+    confidence: 0,
+    summary: "Cart latency tracked the entrypoint.",
+    entity: {
+      kind: "Service",
+      api_version: "v1",
+      cluster_id: assessment.cluster_id,
+      namespace: assessment.namespace,
+      name: hop.service,
+      exists: true,
+      uid: null,
+    },
+    supporting_evidence_ids: hop.evidence_ids,
+    missing_evidence: assessment.missing_evidence,
+  };
+  report.hypotheses = [observation, rejected, { ...cause, rank: 3 }];
+
+  renderReport(detail, work);
+  const causal = within(screen.getByRole("heading", { name: "Ranked causal hypotheses (1)" }).parentElement!);
+  expect(causal.getByText(cause.summary)).toBeVisible();
+  expect(causal.getByText("#3")).toBeVisible();
+  expect(causal.queryByText(observation.summary)).toBeNull();
+  expect(screen.queryByText(rejected.summary)).toBeNull();
+  const sli = within(screen.getByText(observation.summary).parentElement!);
+  expect(sli.getByText("SLI observation")).toBeVisible();
+  expect(sli.getByText("#1")).toBeVisible();
+  expect(sli.getByRole("button", { name: hop.evidence_ids[0] })).toBeVisible();
+  expect(sli.queryByText(/confidence/i)).toBeNull();
+});
 
 describe("Agent-disabled empty state", () => {
   it("derives the waiting state from an unclaimed analysis work item", async () => {
@@ -163,17 +204,17 @@ describe("Symptom and fault localization", () => {
     expect(
       screen.getByText("No root cause was stated for this Incident."),
     ).toBeInTheDocument();
-    expect(screen.getByText("지연 시간")).toBeInTheDocument();
+    expect(screen.getByText("Latency")).toBeInTheDocument();
     expect(screen.getByText("checkoutservice")).toBeInTheDocument();
-    expect(screen.getByText(/점수 0\.93 · 오류율 0\.00 · 지연 0\.93/)).toBeInTheDocument();
+    expect(screen.getByText(/Score 0\.93 · error rate 0\.00 · latency 0\.93/)).toBeInTheDocument();
     expect(
       screen.getByText("frontend::POST /cart/checkout → checkoutservice::PlaceOrder"),
     ).toBeInTheDocument();
     expect(
-      screen.getByText(/순위에 오른 서비스는 조사할 위치이며 증명된 원인이 아닙니다/),
+      screen.getByText(/The rankings guide investigation/),
     ).toBeInTheDocument();
     expect(
-      screen.getByText("Frozen Context에 이 서비스의 Entity가 없습니다."),
+      screen.getByText("No Entity for this service in the Frozen Context."),
     ).toBeInTheDocument();
   });
 
@@ -190,7 +231,7 @@ describe("Symptom and fault localization", () => {
       />,
     );
 
-    const section = screen.getByText("어디를 볼 것인가").closest("section");
+    const section = screen.getByText("Investigation locations").closest("section");
     section?.querySelector("button")?.click();
 
     expect(focused).toEqual(["ev-frontend-5xx-01"]);
@@ -211,6 +252,7 @@ describe("Symptom and fault localization", () => {
       evidence_id: "ev-frontend-memory-01",
     };
     detail.reports[0].report.sli_assessment = {
+      ...detail.reports[0].report.sli_assessment!,
       evidence_ids: [change.evidence_id],
       hops: [],
       changes: [
@@ -238,11 +280,11 @@ describe("Symptom and fault localization", () => {
       />,
     );
 
-    const section = screen.getByText("함께 바뀐 것").closest("section");
-    expect(section).toHaveTextContent("resident_memory381.5 MiB → 858.3 MiB악화 75초 전부터");
-    expect(section).toHaveTextContent("connection-refused0/min → 60.04/min악화와 동시에");
-    expect(screen.getAllByText("기준 구간에 log 없음")).toHaveLength(1);
-    expect(section).toHaveTextContent("증명된 원인이 아닙니다");
+    const section = screen.getByText("Changes around the regression").closest("section");
+    expect(section).toHaveTextContent("resident_memory381.5 MiB → 858.3 MiB75s before SLI onset");
+    expect(section).toHaveTextContent("connection-refused0/min → 60.04/minAt SLI onset");
+    expect(screen.getAllByText("No logs in baseline window")).toHaveLength(1);
+    expect(section).toHaveTextContent("Causal confirmation requires direct Evidence");
     section?.querySelector("button")?.click();
     expect(focused).toEqual([change.evidence_id]);
   });
@@ -258,22 +300,22 @@ describe("Symptom and fault localization", () => {
       reference_document_ids: [],
     };
     report.sli_assessment = {
+      ...report.sli_assessment!,
       evidence_ids: [],
       hops: [],
       changes: [],
       incomplete_changes: [missing],
     };
     renderReport(detail, work);
-    const section = screen.getByText("함께 바뀐 것").closest("section");
-    expect(section).toHaveTextContent("비교한 항목 중에는 바뀐 것이 없습니다.");
-    expect(section).toHaveTextContent(`비교하지 못했거나 자료가 부족한 항목${missing}`);
+    const section = screen.getByText("Changes around the regression").closest("section");
+    expect(section).toHaveTextContent("No change was detected in the comparisons completed.");
+    expect(section).toHaveTextContent(`Incomplete comparisons${missing}`);
   });
 
   it("omits the section for Reports without changes", async () => {
     const { detail, work } = await loadLocalized(ranked);
-    detail.reports[0].report.sli_assessment = { evidence_ids: [], hops: [] };
     renderReport(detail, work);
-    expect(screen.queryByText("함께 바뀐 것")).not.toBeInTheDocument();
+    expect(screen.queryByText("Changes around the regression")).not.toBeInTheDocument();
   });
 
   it("says so when no downstream service stood out or no ranking exists", async () => {
@@ -284,13 +326,13 @@ describe("Symptom and fault localization", () => {
     });
     const { unmount } = renderReport(calm.detail, calm.work);
     expect(
-      screen.getByText(/알림이 발생한 서비스보다 아래를 가리키지 않습니다/),
+      screen.getByText(/No instrumented downstream call was ranked/),
     ).toBeInTheDocument();
     unmount();
 
     const none = await loadLocalized(null);
     renderReport(none.detail, none.work);
-    expect(screen.getByText(/순위를 낼 수 없습니다/)).toBeInTheDocument();
+    expect(screen.getByText(/No ranking is available/)).toBeInTheDocument();
   });
 
   describe("for a service-adapter Incident", () => {
@@ -314,14 +356,14 @@ describe("Symptom and fault localization", () => {
       renderReport(detail, work);
 
       expect(
-        screen.getByText(/장애 전보다 나빠졌고 알림이 발생한 API와 함께 움직인 서비스만/),
+        screen.getByText(/Ranked by how closely the service regression tracked the alerting API/),
       ).toBeInTheDocument();
       expect(
-        screen.getByText(/순위에 오른 서비스는 조사할 위치이며 증명된 원인이 아닙니다/),
+        screen.getByText(/The rankings guide investigation/),
       ).toBeInTheDocument();
-      expect(screen.getByText("상관계수 0.99")).toBeInTheDocument();
-      expect(screen.queryByText(/점수 /)).toBeNull();
-      expect(screen.queryByText(/동률/)).toBeNull();
+      expect(screen.getByText("Correlation 0.99")).toBeInTheDocument();
+      expect(screen.queryByText(/Score /)).toBeNull();
+      expect(screen.queryByText(/tied/)).toBeNull();
     });
 
     it("marks services that share a rank instead of implying an order", async () => {
@@ -335,13 +377,14 @@ describe("Symptom and fault localization", () => {
       });
       renderReport(detail, work);
 
-      expect(screen.getAllByText(/^#1 \(동률\)$/)).toHaveLength(2);
-      expect(screen.getByText("#3")).toBeInTheDocument();
+      const locations = within(screen.getByRole("heading", { name: "Investigation locations" }).parentElement!);
+      expect(locations.getAllByText(/^#1 \(tied\)$/)).toHaveLength(2);
+      expect(locations.getByText("#3")).toBeInTheDocument();
     });
 
     it.each([
-      ["NO_SLI_REGRESSION" as const, /장애 전보다 나빠진 구간을 확인하지 못했습니다/],
-      ["INSUFFICIENT_TELEMETRY" as const, /지표가 부족해 장애 전과 비교하지 못했습니다/],
+      ["NO_SLI_REGRESSION" as const, /did not show a sustained regression/],
+      ["INSUFFICIENT_TELEMETRY" as const, /had insufficient telemetry for a baseline comparison/],
     ])("says why nothing was ranked for %s", async (status, message) => {
       const { detail, work } = await loadLocalized({
         ...association,
@@ -356,8 +399,11 @@ describe("Symptom and fault localization", () => {
 
   it("adds nothing to a Report written before the localized contract", async () => {
     const { detail, work } = await load("inc-frontend-0003");
+    delete detail.reports[0].report.symptom;
+    delete detail.reports[0].report.fault_localization;
+    delete detail.reports[0].report.sli_assessment;
     renderReport(detail, work);
-    expect(screen.queryByText("어디를 볼 것인가")).toBeNull();
+    expect(screen.queryByText("Investigation locations")).toBeNull();
   });
 });
 

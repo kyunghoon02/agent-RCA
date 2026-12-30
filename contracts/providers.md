@@ -125,8 +125,8 @@ Prometheus Evidence가 기술하는 logical Service를 Entity resolution 직전�
 logical Service 간 `CALLS` relation으로 변환한다. 원본 sample, PromQL과 계산 feature를
 Graph attribute로 복사하지 않으며, 이 metric-derived relation은
 `recent_change_evidence_ids`에서 제외한다. 정확히 하나의 profile edge set이 모두 저장된
-경우에만 KRCA drilldown을 실행한다. 완전히 resolve된 Top-N은 multi-seed scope가 되고,
-Top-N이 없거나 budget이 소진되거나 Entity resolution이 불완전하면 exact source Service
+경우에만 KRCA drilldown을 실행한다. SLI 판정이 있으면 그 연관 서비스를 Top-N보다 먼저 고른다.
+완전히 resolve된 후보는 multi-seed scope가 되고, 후보가 없거나 budget이 소진되거나 Entity resolution이 불완전하면 exact source Service
 scope로 fallback한다. 선택한 profile, seed source와 fallback reason은 Frozen Context의
 correlation key로 고정한다. bounded BFS가 spanning tree를 만들더라도 선택된 subgraph에서
 실제로 관측한 수렴·교차 relation의 현재 Incident Evidence는 버리지 않고 Context 전체
@@ -154,6 +154,7 @@ step의 배수 시각에서만 계산하므로 비교 구간에 완전히 들어
 `NO_LOG_LINES`로 남긴다. 어댑터의 `prometheus.signals`는 같은 방식으로 `prometheus-signals`
 collector가 `service-signals-v1` Evidence로 만든다. 둘 다 SLI와 같은 기준 구간을 쓰고
 ([service_changes.py](../src/incident_platform/service_changes.py)), 조회마다 따로 재시도한다.
+상태 지표가 구간 끝 전에 끊기면 `UNCHANGED`가 아니라 `SERIES_LOST_BEFORE_END`다.
 끝내 실패한 조회는 `QUERY_FAILED`로 남기고 나머지를 유지한 `PARTIAL`이다. 두 Evidence는 시점만
 보여주므로 Evidence Gate가 가설과 원인의 supporting evidence로 받지 않는다
 (`GATE_CHANGE_EVIDENCE_AS_SUPPORT`). `ServiceChangeEvidenceProjector`는 달라진 항목이 있을 때만 시작
