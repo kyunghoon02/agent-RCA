@@ -1,0 +1,6 @@
+# Adds the pgvector extension for AGENT_RCA_KNOWLEDGE_RETRIEVAL=hybrid:
+# docker compose -f compose.yaml -f compose.pgvector.yaml up -d
+# The image is PostgreSQL 17 on the same Debian release, so the volume is kept.
+services:
+  postgresql:
+    image: docker.io/pgvector/pgvector:0.8.1-pg17-bookworm@sha256:3e8b3adfd27b5707128f60956f62a793c3c9326ea8cfaf0eab7adccb5d700b21

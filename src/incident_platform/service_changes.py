@@ -490,6 +490,7 @@ def reported_changes(
     evidence: Sequence[Mapping[str, Any]],
     *,
     regression_onset: Optional[str],
+    limit: Optional[int] = MAXIMUM_REPORTED_CHANGES,
 ) -> List[Dict[str, Any]]:
     """List the changes, those closest before the regression first.
 
@@ -499,7 +500,7 @@ def reported_changes(
 
     window = incident["window"]
     end = window["recovery_end"] or window["incident_end"]
-    limit = parse_time(end, "Incident window end") if end is not None else None
+    window_end = parse_time(end, "Incident window end") if end is not None else None
     onset = (
         parse_time(regression_onset, "SLI onset_at")
         if regression_onset is not None
@@ -511,8 +512,8 @@ def reported_changes(
             continue
         for change in item["facts"]["changes"]:
             if change["status"] != "CHANGED" or (
-                limit is not None
-                and parse_time(change["last_change_at"], "last_change_at") > limit
+                window_end is not None
+                and parse_time(change["last_change_at"], "last_change_at") > window_end
             ):
                 continue
             offset = (
@@ -542,4 +543,4 @@ def reported_changes(
             item["change_id"],
         )
     )
-    return changes[:MAXIMUM_REPORTED_CHANGES]
+    return changes[:limit]

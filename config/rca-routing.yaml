@@ -103,6 +103,8 @@ knowledge_retrieval:
     - secret-or-credential
   incident_memory:
     enabled: false
+    runtime_opt_in: AGENT_RCA_INCIDENT_MEMORY_ENABLED
+    source: operator-reviewed-past-incidents
     activation_requirement: verified-rca-corpus-and-evaluation-baseline
 
 agent_runtime:

@@ -89,6 +89,9 @@ services:
       INCIDENT_WORKER_TARGET_NAMESPACE: ${ADAPTER_NAMESPACE:?set ADAPTER_NAMESPACE in .env}
       PROMETHEUS_BASE_URL: ${PROMETHEUS_BASE_URL:?set PROMETHEUS_BASE_URL in .env}
       LOKI_BASE_URL: ${LOKI_BASE_URL:-}
+      INCIDENT_WORKER_RECOVERY_VERIFICATION_ENABLED: ${AGENT_RCA_RECOVERY_VERIFICATION_ENABLED:-false}
+      INCIDENT_WORKER_RECOVERY_STABLE_SECONDS: ${AGENT_RCA_RECOVERY_STABLE_SECONDS:-600}
+      INCIDENT_WORKER_RECOVERY_MAX_SECONDS: ${AGENT_RCA_RECOVERY_MAX_SECONDS:-3600}
     volumes:
       - type: bind
         source: ${ADAPTER_FILE:?set ADAPTER_FILE in .env}
@@ -111,7 +114,19 @@ services:
       # Only later Incidents are analysed. A new installation has no older ones.
       AGENT_WORKER_ACTIVATED_AT: "2026-01-01T00:00:00Z"
       AGENT_RCA_MODEL_ENABLED: ${AGENT_RCA_MODEL_ENABLED:-false}
+      AGENT_RCA_SKIP_RELATED_SLI_MODEL: ${AGENT_RCA_SKIP_RELATED_SLI_MODEL:-false}
+      AGENT_RCA_COMPACT_EVIDENCE_BATCH: ${AGENT_RCA_COMPACT_EVIDENCE_BATCH:-0}
+      AGENT_RCA_LOG_TOKEN_USAGE: ${AGENT_RCA_LOG_TOKEN_USAGE:-0}
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      AGENT_RCA_INCIDENT_MEMORY_ENABLED: ${AGENT_RCA_INCIDENT_MEMORY_ENABLED:-false}
+      AGENT_RCA_KNOWLEDGE_RETRIEVAL: ${AGENT_RCA_KNOWLEDGE_RETRIEVAL:-lexical}
+      KNOWLEDGE_EMBEDDING_PROVIDER: ${KNOWLEDGE_EMBEDDING_PROVIDER:-ollama}
+      KNOWLEDGE_EMBEDDING_MODEL: ${KNOWLEDGE_EMBEDDING_MODEL:-}
+      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://host.docker.internal:11434}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+    # Reaches the Ollama server of this machine; used only for hybrid retrieval.
+    extra_hosts:
+      - host.docker.internal:host-gateway
     depends_on:
       incident-webhook:
         condition: service_healthy
@@ -157,6 +172,22 @@ services:
     # The Viewer has no login of its own, so it is published to this machine only.
     ports:
       - "127.0.0.1:${VIEWER_PORT:-3100}:3100"
+    depends_on:
+      viewer-api:
+        condition: service_healthy
+
+  # A local stdio MCP server, started on demand by the MCP client:
+  # docker compose --profile mcp run --rm -T --no-deps mcp
+  mcp:
+    <<: *hardening
+    profiles: ["mcp"]
+    image: agent-rca-mcp:local
+    build:
+      context: ../../mcp
+    restart: "no"
+    environment:
+      VIEWER_API_ORIGIN: http://viewer-api:8080
+      VIEWER_BEARER_TOKEN: ${VIEWER_BEARER_TOKEN:?set VIEWER_BEARER_TOKEN in .env}
     depends_on:
       viewer-api:
         condition: service_healthy

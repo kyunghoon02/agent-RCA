@@ -1,6 +1,7 @@
 "use client";
 
 import * as React from "react";
+import dynamic from "next/dynamic";
 import Link from "next/link";
 import { ArrowLeft, Clock, Database, FileText, Layers, LayoutDashboard } from "lucide-react";
 import { EmptyState } from "@/components/empty-state";
@@ -29,11 +30,28 @@ import { deriveDiagnosis } from "@/lib/diagnosis";
 import { DiagnosisPanel } from "./diagnosis-panel";
 import { LifecycleStepper } from "./lifecycle-stepper";
 import { WorkQueueCards } from "./work-queue-cards";
-import { ContextTab } from "./tabs/context-tab";
-import { EvidenceTab } from "./tabs/evidence-tab";
-import { OverviewTab } from "./tabs/overview-tab";
-import { ReportTab } from "./tabs/report-tab";
-import { TimelineTab } from "./tabs/timeline-tab";
+import { OverviewTab as Overview } from "./tabs/overview-tab";
+
+const loading = () => <Skeleton className="h-32 w-full" role="status" aria-label="Loading tab" />;
+const ContextTab = React.memo(dynamic(() => import("./tabs/context-tab").then((mod) => mod.ContextTab), { loading }));
+const EvidenceTab = React.memo(dynamic(() => import("./tabs/evidence-tab").then((mod) => mod.EvidenceTab), { loading }));
+const ReportTab = React.memo(dynamic(() => import("./tabs/report-tab").then((mod) => mod.ReportTab), { loading }));
+const TimelineTab = React.memo(dynamic(() => import("./tabs/timeline-tab").then((mod) => mod.TimelineTab), { loading }));
+const OverviewTab = React.memo(Overview);
+const IncidentDiagnosis = React.memo(DiagnosisPanel);
+
+const COMPLETED_POLL_INTERVAL_MS = 15_000;
+
+// Compare the complete wire payload, including changes outside incident.updated_at.
+function samePayload<T>(previous: T, next: T): boolean {
+  return previous === next || JSON.stringify(previous) === JSON.stringify(next);
+}
+
+function hasPendingWork(work: IncidentWorkState | null): boolean {
+  return [work?.collection, work?.localization, work?.analysis].some(
+    (stage) => stage?.state === "READY" || stage?.state === "RUNNING",
+  );
+}
 
 /** RCA Report sits second: it is the primary Agent output, not an artifact. */
 const TABS = [
@@ -47,10 +65,13 @@ const TABS = [
 export function IncidentDetailView({ incidentId }: { incidentId: string }) {
   const adapter = React.useMemo(() => getViewerAdapter(), []);
   const [polling, setPolling] = React.useState(true);
-  const [intervalMs, setIntervalMs] = React.useState(DEFAULT_POLL_INTERVAL_MS);
+  const [selectedInterval, setSelectedInterval] = React.useState<number | null>(null);
+  const [slowPolling, setSlowPolling] = React.useState(false);
   const [language, setLanguage] = React.useState<ProseLanguage>("ko");
   const [tab, setTab] = React.useState<string>("overview");
   const [focusedEvidenceId, setFocusedEvidenceId] = React.useState<string | null>(null);
+  const intervalMs = selectedInterval ??
+    (slowPolling ? COMPLETED_POLL_INTERVAL_MS : DEFAULT_POLL_INTERVAL_MS);
 
   const detailFetcher = React.useCallback(
     (signal: AbortSignal) => adapter.getIncidentDetail(incidentId, signal),
@@ -65,13 +86,33 @@ export function IncidentDetailView({ incidentId }: { incidentId: string }) {
     fetcher: detailFetcher,
     fetchKey: `detail:${incidentId}`,
     intervalMs: polling ? intervalMs : 0,
+    isEqual: samePayload,
   });
 
   const work = usePollingResource<IncidentWorkState>({
     fetcher: workFetcher,
     fetchKey: `work:${incidentId}`,
     intervalMs: polling ? intervalMs : 0,
+    isEqual: samePayload,
   });
+
+  const status = detail.data?.incident.status;
+  const complete = status === "REPORTED" || status === "PARTIAL" || status === "FAILED";
+  React.useEffect(() => {
+    setSlowPolling(complete && work.data !== null && !hasPendingWork(work.data) &&
+      !detail.error && !work.error);
+  }, [complete, detail.error, work.data, work.error]);
+
+  const data = detail.data;
+  const workData = work.data;
+  const lifecycle = React.useMemo(() => data && deriveLifecycle(
+    data.incident.status,
+    reachedStatusesFromTimeline(data.timeline),
+  ), [data]);
+  const diagnosis = React.useMemo(
+    () => data && deriveDiagnosis(data.incident, workData, data.reports),
+    [data, workData],
+  );
 
   usePublishViewerStatus({
     mode: adapter.mode,
@@ -85,15 +126,18 @@ export function IncidentDetailView({ incidentId }: { incidentId: string }) {
     setFocusedEvidenceId(evidenceId);
     setTab("evidence");
   }, []);
+  const openReport = React.useCallback(() => setTab("report"), []);
 
+  const { refresh: refreshDetail } = detail;
+  const { refresh: refreshWork } = work;
   const refreshAll = React.useCallback(() => {
-    detail.refresh();
-    work.refresh();
-  }, [detail, work]);
+    refreshDetail();
+    refreshWork();
+  }, [refreshDetail, refreshWork]);
 
   if (detail.isLoading) return <DetailSkeleton />;
 
-  if (!detail.data) {
+  if (!data || !lifecycle || !diagnosis) {
     const notFound =
       detail.error instanceof ViewerApiError && detail.error.kind === "not-found";
     return (
@@ -120,14 +164,8 @@ export function IncidentDetailView({ incidentId }: { incidentId: string }) {
     );
   }
 
-  const data = detail.data;
   const incident = data.incident;
   const namespace = entityNamespace(incident.source_entity);
-  const lifecycle = deriveLifecycle(
-    incident.status,
-    reachedStatusesFromTimeline(data.timeline),
-  );
-  const diagnosis = deriveDiagnosis(incident, work.data, data.reports);
 
   // overflow-x-clip, not -hidden: `overflow-x: hidden` forces `overflow-y` to
   // `auto`, which turns this wrapper into a scroll container that swallows
@@ -153,13 +191,13 @@ export function IncidentDetailView({ incidentId }: { incidentId: string }) {
       {detail.isStale && detail.error && (
         <StaleDataNotice error={detail.error} lastUpdatedAt={detail.lastUpdatedAt} />
       )}
-      <DiagnosisPanel
+      <IncidentDiagnosis
         incident={incident}
         work={work.data}
         reports={data.reports}
         diagnosis={diagnosis}
         language={tab === "report" && data.reports[0] && hasKoreanProse(data.reports[0].report) ? language : "en"}
-        onOpenReport={tab !== "report" ? () => setTab("report") : undefined}
+        onOpenReport={tab !== "report" ? openReport : undefined}
         onFocusEvidence={focusEvidence}
       />
 
@@ -221,7 +259,9 @@ export function IncidentDetailView({ incidentId }: { incidentId: string }) {
           polling={polling}
           onPollingChange={setPolling}
           intervalMs={intervalMs}
-          onIntervalChange={setIntervalMs}
+          onIntervalChange={setSelectedInterval}
+          automatic={selectedInterval === null}
+          onAutomaticInterval={() => setSelectedInterval(null)}
           onRefresh={refreshAll}
           isFetching={detail.isFetching || work.isFetching}
         />

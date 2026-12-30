@@ -145,6 +145,20 @@ def validate_contracts() -> dict[str, Any]:
         "investigation-scope.example.json",
     )
 
+    validate_instance(
+        schemas["incident-memory.schema.json"],
+        load_json(EXAMPLE_DIR / "incident-memory.example.json"),
+        registry,
+        "incident-memory.example.json",
+    )
+    for name in ("recovery-action", "recovery-verification"):
+        validate_instance(
+            schemas[f"{name}.schema.json"],
+            load_json(EXAMPLE_DIR / f"{name}.example.json"),
+            registry,
+            f"{name}.example.json",
+        )
+
     if not isinstance(examples["graph_records"], list) or not examples["graph_records"]:
         raise ValidationFailure("graph-records.example.json must be a non-empty array")
     for index, record in enumerate(examples["graph_records"]):

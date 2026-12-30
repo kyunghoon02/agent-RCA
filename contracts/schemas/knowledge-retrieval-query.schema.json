@@ -56,7 +56,8 @@
           "service-catalog",
           "runbook",
           "slo",
-          "tool-guide"
+          "tool-guide",
+          "incident-memory"
         ]
       },
       "minItems": 1,

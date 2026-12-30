@@ -40,7 +40,8 @@
             "failure_rate": {"type": "string", "minLength": 10, "maxLength": 2000},
             "latency": {"type": "string", "minLength": 10, "maxLength": 2000},
             "qps": {"type": "string", "minLength": 10, "maxLength": 2000},
-            "latency_baseline": {"type": "string", "minLength": 10, "maxLength": 2000}
+            "latency_baseline": {"type": "string", "minLength": 10, "maxLength": 2000},
+            "recent_traffic": {"type": "string", "minLength": 10, "maxLength": 2000}
           }
         },
         "workload_queries": {
@@ -208,6 +209,7 @@
           "prometheus": {
             "properties": {
               "labels": {"properties": {"cluster": false}},
+              "queries": {"properties": {"recent_traffic": false}},
               "workload_queries": false,
               "signals": false
             }

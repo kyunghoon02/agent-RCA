@@ -1,0 +1,300 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:agent-rca:schema:recovery-verification",
+  "title": "SLI check of one period after a recovery action",
+  "description": "What the entrypoint's SLIs showed after the action. It does not state that the action caused it.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "action_id",
+    "incident_id",
+    "verdict",
+    "reason_codes",
+    "entrypoint",
+    "performed_at",
+    "next_action_at",
+    "baseline_period",
+    "observed_period",
+    "signals",
+    "policy",
+    "causality_verified"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "1.0.0"
+    },
+    "action_id": {
+      "type": "string",
+      "pattern": "^act-[a-f0-9]{24}$"
+    },
+    "incident_id": {
+      "type": "string",
+      "pattern": "^inc-[a-z0-9][a-z0-9-]{7,63}$"
+    },
+    "verdict": {
+      "enum": [
+        "RECOVERED",
+        "NOT_RECOVERED",
+        "INSUFFICIENT_DATA"
+      ]
+    },
+    "reason_codes": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "pattern": "^[A-Z][A-Z0-9_]{2,63}$"
+      }
+    },
+    "entrypoint": {
+      "oneOf": [
+        {
+          "type": "null"
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "cluster_id",
+            "namespace",
+            "service",
+            "operation"
+          ],
+          "properties": {
+            "cluster_id": {
+              "type": "string",
+              "minLength": 1
+            },
+            "namespace": {
+              "type": "string",
+              "minLength": 1
+            },
+            "service": {
+              "type": "string",
+              "minLength": 1
+            },
+            "operation": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        }
+      ]
+    },
+    "performed_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "next_action_at": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "format": "date-time",
+      "description": "Later telemetry belongs to the next action and is never read for this one."
+    },
+    "baseline_period": {
+      "oneOf": [
+        {
+          "type": "null"
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "start",
+            "end"
+          ],
+          "properties": {
+            "start": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "end": {
+              "type": "string",
+              "format": "date-time"
+            }
+          }
+        }
+      ]
+    },
+    "observed_period": {
+      "oneOf": [
+        {
+          "type": "null"
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "start",
+            "end"
+          ],
+          "properties": {
+            "start": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "end": {
+              "type": "string",
+              "format": "date-time"
+            }
+          }
+        }
+      ]
+    },
+    "signals": {
+      "type": "array",
+      "maxItems": 2,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "kind",
+          "unit",
+          "status",
+          "reason_codes",
+          "baseline_value",
+          "observed_value",
+          "threshold",
+          "baseline_request_rate",
+          "observed_request_rate",
+          "baseline_samples",
+          "observed_samples",
+          "breaching_samples",
+          "coverage",
+          "last_breach_at"
+        ],
+        "properties": {
+          "kind": {
+            "enum": [
+              "failure_rate",
+              "latency"
+            ]
+          },
+          "unit": {
+            "enum": [
+              "ratio",
+              "milliseconds"
+            ]
+          },
+          "status": {
+            "enum": [
+              "NORMAL",
+              "DEGRADED",
+              "UNSTABLE",
+              "INSUFFICIENT_DATA"
+            ]
+          },
+          "reason_codes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "baseline_value": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "observed_value": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "threshold": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "baseline_request_rate": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "observed_request_rate": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "baseline_samples": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "observed_samples": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "breaching_samples": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "coverage": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1
+          },
+          "last_breach_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          }
+        }
+      }
+    },
+    "policy": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "number"
+      }
+    },
+    "causality_verified": {
+      "const": false
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "verdict": {
+            "const": "RECOVERED"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "entrypoint": {
+            "type": "object"
+          },
+          "baseline_period": {
+            "type": "object"
+          },
+          "observed_period": {
+            "type": "object"
+          },
+          "signals": {
+            "minItems": 2,
+            "items": {
+              "properties": {
+                "status": {
+                  "const": "NORMAL"
+                },
+                "breaching_samples": {
+                  "const": 0
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  ]
+}

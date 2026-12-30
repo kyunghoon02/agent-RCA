@@ -33,6 +33,9 @@ runtime_fingerprint="$({
   shasum -a 256 "$repo_root/tools/run_incident_worker.py"
   shasum -a 256 "$repo_root/tools/run_agent_worker.py"
   shasum -a 256 "$repo_root/tools/run_incident_viewer.py"
+  shasum -a 256 "$repo_root/tools/manage_incident_memory.py"
+  shasum -a 256 "$repo_root/tools/manage_recovery_actions.py"
+  shasum -a 256 "$repo_root/tools/sync_knowledge_vectors.py"
 } | shasum -a 256 | cut -c1-12)"
 image_tag="${IMAGE_TAG:-runtime-${runtime_fingerprint}}"
 registry_prefix="${region}-docker.pkg.dev/${project_id}/${repository}"
@@ -62,6 +65,12 @@ cp "$repo_root/tools/run_agent_worker.py" \
   "$build_context/tools/run_agent_worker.py"
 cp "$repo_root/tools/run_incident_viewer.py" \
   "$build_context/tools/run_incident_viewer.py"
+cp "$repo_root/tools/manage_incident_memory.py" \
+  "$build_context/tools/manage_incident_memory.py"
+cp "$repo_root/tools/manage_recovery_actions.py" \
+  "$build_context/tools/manage_recovery_actions.py"
+cp "$repo_root/tools/sync_knowledge_vectors.py" \
+  "$build_context/tools/sync_knowledge_vectors.py"
 find "$build_context" -type d -name __pycache__ -prune -exec rm -rf {} +
 find "$build_context" -type f -name '*.pyc' -delete
 

@@ -1,6 +1,7 @@
 "use client";
 
 import {
+  Archive,
   Ban,
   CheckCircle2,
   CircleSlash,
@@ -15,12 +16,14 @@ import {
   XCircle,
 } from "lucide-react";
 import { useState } from "react";
+import dynamic from "next/dynamic";
 import { EmptyState } from "@/components/empty-state";
 import { EntityRefLabel } from "@/components/entity-ref";
 import { Notice } from "@/components/notices";
 import { AgentRunStatusBadge, RcaOutcomeBadge } from "@/components/status";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Skeleton } from "@/components/ui/skeleton";
 import {
   formatChangeValue,
   formatMillis,
@@ -33,6 +36,7 @@ import type {
   FaultLocalizationCandidate,
   Incident,
   IncidentWorkState,
+  PastIncidentReference,
   RcaHypothesis,
   ReportBundle,
   ServiceChange,
@@ -47,7 +51,11 @@ import {
 } from "@/lib/report-language";
 import { isWaitingForAgentRuntime } from "@/lib/work";
 import { cn } from "@/lib/utils";
-import { HypothesisChart } from "./hypothesis-chart";
+
+const HypothesisChart = dynamic(
+  () => import("./hypothesis-chart").then((mod) => mod.HypothesisChart),
+  { loading: () => <Skeleton className="h-48 w-full" role="status" aria-label="Loading hypothesis chart" /> },
+);
 
 const SLI_LABEL: Record<NonNullable<ReportBundle["report"]["symptom"]>["sli"], string> = {
   latency: "Latency",
@@ -318,6 +326,8 @@ export function ReportTab({
             </section>
           </div>
 
+          <PastIncidentsSection incidents={report.past_incidents ?? []} />
+
           {report.limitations.length > 0 && (
             <section className="rounded border border-border bg-surface-sunken px-3 py-2.5">
               <h3 className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wide text-muted-foreground">
@@ -438,6 +448,40 @@ function SymptomSection({
           )}
         </>
       )}
+    </section>
+  );
+}
+
+/**
+ * Reviewed past cases, kept after the analysis and without an Evidence link:
+ * they are context for a reader, not a cause or an action for this Incident.
+ */
+function PastIncidentsSection({ incidents }: { incidents: PastIncidentReference[] }) {
+  if (incidents.length === 0) return null;
+  return (
+    <section className="rounded border border-border px-3 py-2.5">
+      <h3 className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+        <Archive className="size-3" aria-hidden="true" />
+        Similar past Incidents (reference only)
+      </h3>
+      <p className="mt-1 text-xs text-muted-foreground">
+        Not Evidence for this Incident. The cause may differ, and what was done then is not a
+        recommendation now.
+      </p>
+      <ul className="mt-1.5 flex flex-col gap-1.5">
+        {incidents.map((incident) => (
+          <li
+            key={incident.reference_document_id}
+            className="rounded border border-border bg-surface-sunken px-2.5 py-2"
+          >
+            <p className="break-words text-sm">{incident.title}</p>
+            <p className="mt-1 break-words text-xs text-muted-foreground">
+              <span className="font-mono">{incident.incident_id}</span> · {incident.service} ·
+              Occurred {formatTimestamp(incident.occurred_at)} · Past outcome: {incident.outcome}
+            </p>
+          </li>
+        ))}
+      </ul>
     </section>
   );
 }

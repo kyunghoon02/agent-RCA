@@ -2,11 +2,14 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import io
 import json
 import logging
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 from incident_platform.agent_rca import (
     AgentInvestigationView,
@@ -21,6 +24,7 @@ from incident_platform.agent_rca import (
     AgentRCADraft,
     ClaudeMessagesRunner,
     _AGENT_TOOLS,
+    _compact_evidence_batch,
     _run_agent_tool,
     _agent_input,
 )
@@ -570,6 +574,88 @@ def service(repository, runner):
 
 
 class AgentRCAServiceTests(unittest.TestCase):
+    def test_optional_evidence_batch_round_trips_only_shared_scope(self) -> None:
+        payload = {
+            "incident_id": "inc-fixture",
+            "subject": {"name": "checkout", "namespace": "a-long-fixture-namespace"},
+            "window": {"start": "2026-08-22T01:45:00Z", "end": "2026-08-22T01:59:00Z"},
+            "source": "prometheus",
+            "facts": {"peak": 1},
+        }
+        results = [
+            {"status": "SUCCEEDED", "result": {**payload, "evidence_id": f"ev-fixture-{i}"}}
+            for i in range(3)
+        ]
+        original = json.dumps({"results": results}, separators=(",", ":"))
+        text = _compact_evidence_batch(results, original)
+        self.assertLess(len(text.encode("utf-8")), len(original.encode("utf-8")))
+        compact = json.loads(text)
+        self.assertEqual(
+            [
+                {**item, "result": {**compact["shared_evidence_fields"], **item["result"]}}
+                for item in compact["results"]
+            ],
+            results,
+        )
+        alternatives = (
+            results[:1],
+            [results[0], {"status": "DENIED", "result": {}}],
+            [results[0], {**results[1], "result": {**payload, "evidence_id": "ev-fixture-other", "window": {}}}],
+            [results[0], {**results[1], "result": {**payload, "evidence_id": "ev-fixture-other", "source": "logs"}}],
+        )
+        for alternative in alternatives:
+            original = json.dumps({"results": alternative}, separators=(",", ":"))
+            self.assertEqual(_compact_evidence_batch(alternative, original), original)
+
+    def test_sdk_runner_logs_only_token_categories_and_preserves_totals(self) -> None:
+        sdk_runner = ClaudeMessagesRunner("fake-agent-model", client=object())
+
+        class CaptureRunner(SuccessfulFakeRunner):
+            def run(self, invocation):
+                self.invocation = invocation
+                return super().run(invocation)
+
+        capture = CaptureRunner()
+        repository, incident_id, context_id = prepared_repository()
+        service(repository, capture).run(
+            incident_id, context_id=context_id, generated_at=NOW
+        )
+        response = SimpleNamespace(
+            usage=SimpleNamespace(
+                input_tokens=7,
+                cache_creation_input_tokens=13,
+                cache_read_input_tokens=23,
+                output_tokens=5,
+            ),
+            stop_reason="end_turn",
+            content=[SimpleNamespace(type="text", text='{"private": "response text"}')],
+        )
+        with patch.object(sdk_runner, "_request", return_value=response):
+            with self.assertLogs("incident_platform.agent_rca.token_usage", "INFO") as logs:
+                result = sdk_runner.run(capture.invocation)
+        self.assertEqual(
+            (result.input_tokens, result.output_tokens, result.total_tokens),
+            (43, 5, 48),
+        )
+        self.assertEqual(
+            [json.loads(record.getMessage()) for record in logs.records],
+            [{
+                "event": "agent_rca_token_usage",
+                "turn": 1,
+                "uncached_input_tokens": 7,
+                "cache_creation_input_tokens": 13,
+                "cache_read_input_tokens": 23,
+                "output_tokens": 5,
+            }],
+        )
+        with (
+            patch.dict("os.environ", {"AGENT_RCA_LOG_TOKEN_USAGE": "1"}),
+            patch.object(sdk_runner, "_request", return_value=response),
+            patch("sys.stderr", new_callable=io.StringIO) as stderr,
+        ):
+            sdk_runner.run(capture.invocation)
+        self.assertEqual(json.loads(stderr.getvalue()), json.loads(logs.records[0].getMessage()))
+
     def test_sdk_runner_disables_context_bearing_failure_logs(self) -> None:
         ClaudeMessagesRunner("fake-agent-model")
 
@@ -701,6 +787,43 @@ class AgentRCAServiceTests(unittest.TestCase):
             ('{"status":"UNKNOWN_TOOL"}', True),
         )
 
+    def test_evidence_batch_preserves_unicode_audit_and_budget(self) -> None:
+        evidence_id = "ev-candidate-0001"
+        summary = "체크아웃 컨테이너 종료"
+        runtime = AgentToolRuntime(
+            context_evidence_ids=frozenset({evidence_id}),
+            evidence_by_id={
+                evidence_id: {"evidence_id": evidence_id, "summary": summary},
+            },
+            reference_by_id={},
+            max_tool_calls=2,
+            evidence_id_by_candidate_ref={"E1": evidence_id},
+        )
+
+        response, is_error = _run_agent_tool(
+            runtime, "inspect_evidence", {"candidate_refs": ["E1", "E2", "E1"]}
+        )
+
+        self.assertFalse(is_error)
+        self.assertIn(summary, response)
+        success, denied, exhausted = json.loads(response)["results"]
+        self.assertEqual(success["status"], "SUCCEEDED")
+        self.assertEqual(success["result"]["evidence_id"], evidence_id)
+        self.assertEqual(success["result"]["summary"], summary)
+        self.assertEqual(denied, {"status": "DENIED", "result": {}})
+        self.assertEqual(exhausted, {"status": "BUDGET_EXHAUSTED"})
+        self.assertEqual(runtime.attempted_tool_calls, 3)
+        self.assertEqual(runtime.inspected_evidence_ids, {evidence_id})
+        self.assertEqual(
+            [event["requested_id"] for event in runtime.tool_events], ["E1", "E2"]
+        )
+        for result, event in zip((success, denied), runtime.tool_events, strict=True):
+            canonical = json.dumps(
+                result, sort_keys=True, separators=(",", ":"), ensure_ascii=True
+            )
+            digest = hashlib.sha256(canonical.encode("ascii")).hexdigest()
+            self.assertEqual(event["result_hash"], f"sha256:{digest}")
+
     def test_real_agent_boundary_persists_a_gated_report_and_audit(self) -> None:
         repository, incident_id, context_id = prepared_repository()
 
@@ -806,6 +929,34 @@ class AgentRCAServiceTests(unittest.TestCase):
         serialized = json.dumps(audit, sort_keys=True)
         self.assertNotIn("1.25", serialized)
         self.assertNotIn("greater than the maximum", serialized)
+
+    def test_an_invalid_draft_of_a_later_contract_keeps_its_audit(self) -> None:
+        class LaterContractRunner(InvalidConfidenceFakeRunner):
+            def run(self, invocation: AgentInvocation) -> AgentModelRun:
+                run = super().run(invocation)
+                run.draft["schema_version"] = version  # type: ignore[index]
+                return run
+
+        for version, schema_name in (
+            ("1.2.0", "agent-rca-draft-v1.2.schema.json"),
+            ("1.3.0", "agent-rca-draft-v1.3.schema.json"),
+        ):
+            with self.subTest(version=version):
+                repository, incident_id, context_id = prepared_repository()
+                with self.assertRaisesRegex(
+                    ContractViolation, "frozen output contract"
+                ):
+                    service(repository, LaterContractRunner()).run(
+                        incident_id, context_id=context_id, generated_at=NOW
+                    )
+                (audit,) = repository.query_agent_runs(incident_id, limit=2)
+                self.assertEqual(
+                    audit["reason_code"], "GATE_DRAFT_CONTRACT_INVALID"
+                )
+                self.assertEqual(
+                    audit["contract_failure"]["schema_name"], schema_name
+                )
+                self.assertNotIn("1.25", json.dumps(audit["contract_failure"]))
 
     def test_structurally_invalid_draft_still_persists_failure_audit(self) -> None:
         repository, incident_id, context_id = prepared_repository()

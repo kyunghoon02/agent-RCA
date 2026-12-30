@@ -479,6 +479,20 @@ class SingleServiceAdapterTests(unittest.TestCase):
 
 
 class ComposeTests(unittest.TestCase):
+    def test_agent_model_flags_are_off_by_default_and_independently_opt_in(self):
+        flags = ("AGENT_RCA_COMPACT_EVIDENCE_BATCH", "AGENT_RCA_LOG_TOKEN_USAGE")
+        settings = example_settings()
+        for flag in flags:
+            self.assertEqual(settings.pop(flag), "0")
+        for enabled in (None, *flags):
+            overrides = {enabled: "1"} if enabled else {}
+            with self.subTest(enabled=enabled), patch(
+                f"{__name__}.example_settings", return_value={**settings, **overrides}
+            ):
+                environment = service_environment("agent-worker")
+                for flag in flags:
+                    self.assertEqual(environment[flag], "1" if flag == enabled else "0")
+
     def test_every_process_starts_from_the_example_settings(self):
         for service, config in (
             ("incident-worker", incident_runtime.IncidentWorkerRuntimeConfig),

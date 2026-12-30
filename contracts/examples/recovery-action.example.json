@@ -1,0 +1,9 @@
+{
+  "schema_version": "1.0.0",
+  "action_id": "act-27ffcfdd7fc665f52c2660a0",
+  "incident_id": "inc-55970bb5fd4c4b50d0d19496",
+  "performed_at": "2026-12-01T09:20:00Z",
+  "description": "Rolled storefront back to the previous release",
+  "performed_by": "on-call-operator",
+  "detail": "Replaced one replica at a time"
+}

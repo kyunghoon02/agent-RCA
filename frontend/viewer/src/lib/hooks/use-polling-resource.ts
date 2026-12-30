@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { isAbortError } from "@/lib/adapter";
+import { isAbortError } from "@/lib/adapter/types";
 
 export interface PollingResource<T> {
   /** Last successful payload. Survives later failures. */
@@ -27,6 +27,8 @@ export interface PollingOptions<T> {
   intervalMs: number;
   /** When false, no request is issued and no timer runs. */
   enabled?: boolean;
+  /** Preserve the previous payload reference when a fresh response is equivalent. */
+  isEqual?: (previous: T, next: T) => boolean;
 }
 
 type Trigger = "key" | "poll" | "manual";
@@ -34,11 +36,10 @@ type Trigger = "key" | "poll" | "manual";
 /**
  * Polls one read-only resource.
  *
- * Three behaviours matter operationally and are enforced here rather than left
- * to callers:
- *
  * - Polls never overlap. A tick that lands while a request is in flight is
  *   dropped, so a slow API cannot pile up requests.
+ * - Hidden documents suspend the timer. Returning refreshes immediately when
+ *   automatic polling is enabled.
  * - Superseded requests are aborted, so a late response can never overwrite a
  *   newer one.
  * - A failure keeps the last good payload and reports it as stale. Operators
@@ -49,6 +50,7 @@ export function usePollingResource<T>({
   fetchKey,
   intervalMs,
   enabled = true,
+  isEqual,
 }: PollingOptions<T>): PollingResource<T> {
   const [data, setData] = useState<T | null>(null);
   const [error, setError] = useState<Error | null>(null);
@@ -58,6 +60,10 @@ export function usePollingResource<T>({
   const controllerRef = useRef<AbortController | null>(null);
   const fetcherRef = useRef(fetcher);
   fetcherRef.current = fetcher;
+  const intervalRef = useRef(intervalMs);
+  intervalRef.current = intervalMs;
+  const isEqualRef = useRef(isEqual);
+  isEqualRef.current = isEqual;
 
   const execute = useCallback(async (trigger: Trigger) => {
     if (controllerRef.current) {
@@ -74,7 +80,8 @@ export function usePollingResource<T>({
     try {
       const result = await fetcherRef.current(controller.signal);
       if (controller.signal.aborted) return;
-      setData(result);
+      const compare = isEqualRef.current;
+      setData((previous) => previous !== null && compare?.(previous, result) ? previous : result);
       setError(null);
       setLastUpdatedAt(Date.now());
     } catch (caught) {
@@ -91,25 +98,39 @@ export function usePollingResource<T>({
   }, []);
 
   useEffect(() => {
-    if (!enabled) return;
-    void execute("key");
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    if (enabled && (!document.hidden || intervalRef.current <= 0)) void execute("key");
+    return () => {
+      controllerRef.current?.abort();
+      controllerRef.current = null;
+      setIsFetching(false);
+    };
   }, [fetchKey, enabled, execute]);
 
   useEffect(() => {
     if (!enabled || intervalMs <= 0) return;
-    const timer = setInterval(() => void execute("poll"), intervalMs);
-    return () => clearInterval(timer);
+    let timer: ReturnType<typeof setInterval> | undefined;
+    const startTimer = () => {
+      timer = setInterval(() => {
+        if (!document.hidden) void execute("poll");
+      }, intervalMs);
+    };
+    const onVisibilityChange = () => {
+      clearInterval(timer);
+      if (document.hidden) return;
+      void execute("key");
+      startTimer();
+    };
+    if (!document.hidden) startTimer();
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
   }, [enabled, intervalMs, execute, fetchKey]);
 
-  useEffect(() => {
-    return () => {
-      controllerRef.current?.abort();
-      controllerRef.current = null;
-    };
-  }, []);
-
-  const refresh = useCallback(() => void execute("manual"), [execute]);
+  const refresh = useCallback(() => {
+    if (enabled) void execute("manual");
+  }, [enabled, execute]);
 
   return {
     data,

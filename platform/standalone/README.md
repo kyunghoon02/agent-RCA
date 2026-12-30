@@ -101,3 +101,132 @@ Neo4j를 쓰던 이전 구성에서 올릴 때는 `docker compose up --detach --
 지운다.
 
 `docker compose down`은 데이터를 남긴다. `--volumes`를 붙이면 Incident와 Report도 지워진다.
+
+## 복구 조치 후 SLI 확인
+
+오류율과 p95 지연을 정의한 v1.1 서비스 어댑터에서 사용한다. 기본값은 꺼짐이다.
+`.env`에 `AGENT_RCA_RECOVERY_VERIFICATION_ENABLED=true`를 설정하고
+`docker compose up -d --build incident-worker`로 반영한다. pgvector 구성에서는
+아래 과거 장애 검색 절에 나온 두 Compose 파일을 함께 지정한다.
+
+이미 수행한 조치만 기록한다. `INCIDENT_ID`는 기존 장애 ID, `ACTOR`는 수행자,
+`ACTED_AT`은 시간대를 포함한 실제 조치 시각(예: `2026-12-01T18:20:00+09:00`)이다.
+시각은 알림 시작 이후여야 한다. 명령은 서비스를 변경하지 않는다.
+
+```bash
+docker compose exec -T incident-worker python tools/manage_recovery_actions.py record "$INCIDENT_ID" \
+  --at "$ACTED_AT" --by "$ACTOR" --action "직전 버전으로 롤백"
+docker compose exec -T incident-worker python tools/manage_recovery_actions.py show "$INCIDENT_ID"
+```
+
+워커는 새 장애 처리를 우선하고, 여유가 생기면 알림에 연결된 진입 API를 조회한다.
+조치 직후에는 `onset_lead_seconds`와 쿼리의 가장 긴 범위 중 큰 값만큼 기다린다.
+Recording rule 내부의 범위도 `onset_lead_seconds`에 반영한다.
+예시 어댑터라면 5분을 제외한 뒤 10분을 관측하고 수집 지연 1분을 더 기다리므로
+첫 결과는 빨라도 조치 후 약 16분 뒤에 나온다.
+
+`show`의 `verification.checks`에 구간별 결과가 쌓인다. 최종 판정은
+`verification.state`가 `COMPLETED`일 때 `verification.verdict`에서 확인한다.
+
+| 판정 | 의미 |
+|---|---|
+| `RECOVERED` | 충분한 트래픽과 표본에서 오류율과 p95가 모두 기준 구간 대비 악화 임계값 미만이다. |
+| `NOT_RECOVERED` | 하나 이상의 지표에서 지속적인 악화가 관측 구간 끝까지 이어졌다. |
+| `INSUFFICIENT_DATA` | 트래픽 부족, 지표 누락, 불안정한 변화 등으로 판단할 수 없다. 구간별 사유 코드를 확인한다. |
+
+기본 검사 구간은 600초(`AGENT_RCA_RECOVERY_STABLE_SECONDS`), 대기 구간을 제외한
+관측 한도는 3600초(`AGENT_RCA_RECOVERY_MAX_SECONDS`)다. 다음 조치가 있으면 그 시각까지의
+완전한 구간만 사용한다. 복구 판정은 해당 구간에만 유효하며 SLO 충족이나 조치의
+인과관계를 보증하지 않는다. 복구 판정 이후의 재발은 이 검사에서 추적하지 않는다.
+
+두 SLI가 정상으로 보이면 구간 종료 시점에 요청이 계속 들어왔는지 한 번 더 확인한다.
+2분 평균 요청률은 요청이 끊긴 뒤에도 양수일 수 있기 때문이다. 기본 어댑터는
+원본 카운터의 최근 45초를 확인한다. 표본이 부족할 때는 최근 30초 안에 표본이 있는
+경우에만 60초 구간을 사용한다. 증가량이 0이면 `TRAFFIC_LOST_BEFORE_END`,
+최근 요청을 확인할 수 없으면 `RECENT_TRAFFIC_UNCONFIRMED`로 기록하며 두 경우 모두
+`INSUFFICIENT_DATA`로 판정한다.
+
+수집 간격이 30초를 넘거나 `qps`에 recording rule, offset, 하위 쿼리를 사용하면
+[어댑터 예시](../../config/examples/standalone-adapter.yaml)의 `prometheus.queries.recent_traffic`을
+직접 지정한다. 동일한 서비스와 API의 최근 요청 증가를 확인할 수 있는 짧은 구간을 쓴다.
+기존 2분 평균을 그대로 쓰면 중단을 놓칠 수 있다. 기본 설정도 수집 시각에 따라 짧은 중단을
+놓치거나 드문 요청을 관측하지 못할 수 있다. Docker가 있으면 저장소 루트에서
+`make test-recovery-prometheus`로 합성 데이터에 대한 판정을 재현할 수 있다.
+
+잘못 기록한 조치는 `show`에서 확인한 `ACTION_ID`로 철회한다. `export`는 철회하지 않은
+조치만 [과거 장애 사례](../../knowledge/README.md)의 `actions` 초안으로 출력한다.
+운영자가 검토 후 각 `result`를 `succeeded`, `partial`, `failed` 중 하나로 채워서 등록한다.
+
+```bash
+docker compose exec -T incident-worker python tools/manage_recovery_actions.py retract "$ACTION_ID" \
+  --by "$ACTOR" --reason "시각 입력 오류"
+docker compose exec -T incident-worker python tools/manage_recovery_actions.py export "$INCIDENT_ID"
+```
+
+## 과거 장애 검색
+
+`.env`에 `AGENT_RCA_INCIDENT_MEMORY_ENABLED=true`를 설정한다.
+기본 키워드 검색에는 Ollama와 pgvector가 필요 없다. 하이브리드 검색에는
+`AGENT_RCA_KNOWLEDGE_RETRIEVAL=hybrid`를 추가하고 아래 순서로 실행한다.
+기존 DB에서 이미지를 교체할 때는 먼저 백업한다.
+
+```bash
+ollama pull qwen3-embedding:0.6b
+docker compose -f compose.yaml -f compose.pgvector.yaml up -d --build --wait
+docker compose exec -T agent-worker python tools/manage_incident_memory.py record - < case.json
+docker compose exec -T agent-worker python tools/sync_knowledge_vectors.py --source all
+```
+
+`case.json`은 [사례 등록 안내](../../knowledge/README.md)에 따라 준비한다.
+컨테이너에서 호스트의 Ollama에 연결할 수 있어야 한다. 연결에 실패하면
+동기화 명령은 오류를 반환하고 워커는 키워드 검색을 사용한다. 이후에도
+서비스를 다시 만들 때는 두 Compose 파일을 함께 지정한다.
+
+## 로컬 MCP 연결
+
+로컬에서 프로세스를 실행할 수 있는 MCP 클라이언트로 장애를 조회한다.
+클라이언트가 Go 서버를 시작하고 표준 입출력(stdio)으로 통신한다.
+서버는 Compose 내부의 Viewer API만 호출하며 별도 포트를 열지 않는다.
+기존 Python 워커가 분석을 담당한다.
+
+앞에서 `.env`를 설정한 뒤 `platform/standalone`에서 실행한다.
+
+```bash
+docker compose up -d --wait viewer-api
+docker compose --profile mcp build mcp
+```
+
+이미 전체 서비스를 실행했다면 두 번째 명령만 필요하다. Viewer API만 시작하면 저장된
+기록을 읽을 수 있다. 새 알림을 분석하려면 위 실행 절차대로 워커도 실행한다.
+
+`mcpServers` 형식을 쓰는 클라이언트의 설정 예시다. 아래 경로를 이 저장소의
+`compose.yaml` 절대 경로로 바꾼다. Windows에서도 `C:/Github/agent-RCA/platform/standalone/compose.yaml`
+처럼 쓸 수 있다.
+
+```json
+{
+  "mcpServers": {
+    "agent-rca": {
+      "command": "docker",
+      "args": [
+        "compose", "-f", "/path/to/agent-RCA/platform/standalone/compose.yaml",
+        "--profile", "mcp", "run", "--rm", "-T", "--no-deps", "mcp"
+      ]
+    }
+  }
+}
+```
+
+클라이언트를 다시 연결하고 “최근 장애 목록을 보고 첫 번째 장애의 상세 정보와
+분석 진행 상태를 확인해 줘”라고 요청한다. `list_incidents`로 받은 ID를
+`get_incident`, `get_incident_work`에 사용한다. 아직 알림이 없으면 목록이 비어 있다.
+분석 재실행이나 서비스 변경 도구는 제공하지 않는다.
+
+Viewer 토큰은 Compose가 `.env`에서 읽으므로 클라이언트 설정에 복사하지 않는다.
+MCP는 공백 없는 ASCII 문자 16자 이상의 `VIEWER_BEARER_TOKEN`을 요구한다.
+연결한 클라이언트는 이 토큰으로 조회 가능한 장애 기록을 읽을 수 있다.
+외부 모델로 장애 정보가 전송될 수 있으므로 해당 데이터를 처리해도 되는 클라이언트에만 연결한다.
+
+상세 응답은 최대 8 MiB다. 클라이언트가 긴 결과를 생략하면 Viewer에서 해당 장애를 확인한다.
+Go 모듈을 변경했다면 저장소의 `mcp` 디렉터리에서 Go 1.27로 `go vet ./...`와
+`go test -race ./...`를 실행한 뒤 이미지를 다시 빌드하고 클라이언트를 재연결한다.

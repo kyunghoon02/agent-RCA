@@ -209,6 +209,7 @@ def load_krca_runtime_config(path: Path) -> KRCARuntimeConfig:
         maximum_scope_slots=MAXIMUM_ADAPTER_SCOPE_SLOTS if is_adapter else 1,
         cluster_label=labels.get("cluster"),
         cluster_id=str(raw["cluster_id"]) if labels.get("cluster") else None,
+        recent_traffic_template=queries.get("recent_traffic"),
     )
 
     collection_raw = _mapping(raw["collection"], "collection")
