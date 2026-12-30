@@ -1,6 +1,6 @@
 "use client";
 
-import { Activity, CircleCheck, CircleX, ScanSearch } from "lucide-react";
+import { Activity, CircleCheck, CircleX, TriangleAlert } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
 import type { IncidentStatus, IncidentSummary } from "@/lib/types";
 import { cn } from "@/lib/utils";
@@ -24,11 +24,11 @@ const CARDS: SummaryCard[] = [
     accent: "text-status-running",
   },
   {
-    key: "analyzing",
-    label: "Analyzing",
-    icon: ScanSearch,
-    statuses: ["ANALYZING"],
-    accent: "text-status-running",
+    key: "partial",
+    label: "Incomplete",
+    icon: TriangleAlert,
+    statuses: ["PARTIAL"],
+    accent: "text-status-warning",
   },
   {
     key: "reported",
