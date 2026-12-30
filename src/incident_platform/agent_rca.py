@@ -10,7 +10,7 @@ import os
 import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from time import monotonic
+from time import monotonic, sleep
 from typing import (
     Annotated,
     Any,
@@ -197,9 +197,10 @@ class AgentRCAPolicy:
     max_llm_calls: int = 6
     max_tool_calls: int = 12
     max_evidence_candidates: int = 8
-    # Sized for a draft that writes its prose in English and in Korean.
-    max_output_tokens: int = 4000
-    max_wall_time_ms: int = 60_000
+    # Sized for thinking plus a draft that writes its prose in English and in
+    # Korean: at 4000 tokens some drafts were cut off before the answer ended.
+    max_output_tokens: int = 8000
+    max_wall_time_ms: int = 120_000
     minimum_conclusive_context_completeness: float = 0.7
     minimum_conclusive_evidence_channels: int = 2
 
@@ -839,6 +840,23 @@ DEFAULT_AGENT_MODEL = "claude-fable-5-2"
 # lowest effort keeps a run inside the per-Incident token and time budget.
 DEFAULT_AGENT_EFFORT = "low"
 AGENT_EFFORT_LEVELS = ("low", "medium", "high", "xhigh", "max")
+_MAX_RETRY_WAIT_SECONDS = 60.0
+
+
+def _retry_wait_seconds(error: anthropic.APIError) -> Optional[float]:
+    """Return how long to wait before retrying, or None when it cannot help."""
+
+    if isinstance(error, anthropic.APIConnectionError):
+        return 1.0
+    if not isinstance(error, anthropic.APIStatusError):
+        return None
+    if error.status_code not in (408, 409, 429) and error.status_code < 500:
+        return None
+    try:
+        requested = float(error.response.headers.get("retry-after", ""))
+    except ValueError:
+        return 1.0
+    return requested if 0 < requested <= _MAX_RETRY_WAIT_SECONDS else 1.0
 
 
 class ClaudeMessagesRunner:
@@ -882,9 +900,9 @@ class ClaudeMessagesRunner:
 
     def run(self, invocation: AgentInvocation) -> AgentModelRun:
         policy = invocation.policy
-        # A failed request is retried once at most: the queue retries the whole
-        # analysis, and the lease has to outlive this run.
-        client = self._client or anthropic.Anthropic(max_retries=1)
+        # The SDK would give a retry the full timeout again, which could outlive
+        # the lease. _request retries instead, inside the same deadline.
+        client = self._client or anthropic.Anthropic(max_retries=0)
         deadline = self._clock() + policy.max_wall_time_ms / 1000
         messages: List[Dict[str, Any]] = [
             {"role": "user", "content": _agent_input(invocation)}
@@ -901,10 +919,9 @@ class ClaudeMessagesRunner:
             )
 
         for _ in range(policy.max_turns):
-            remaining = deadline - self._clock()
-            if remaining <= 0:
-                raise AgentModelBudgetExceeded("Agent wall-time budget was exhausted")
-            response = client.with_options(timeout=remaining).messages.create(
+            response = self._request(
+                client,
+                deadline,
                 model=self.model_name,
                 max_tokens=policy.max_output_tokens,
                 system=_AGENT_INSTRUCTIONS,
@@ -964,6 +981,32 @@ class ClaudeMessagesRunner:
                 raise ValueError("Agent model answer is not a JSON object")
             return model_run(draft)
         raise AgentModelBudgetExceeded("Agent turn budget was exhausted")
+
+    def _request(self, client: Any, deadline: float, **request: Any) -> Any:
+        """Send one request, retried once at most, without passing the deadline.
+
+        One retry is enough: the queue retries the whole analysis.
+        """
+
+        retried = False
+        while True:
+            remaining = deadline - self._clock()
+            if remaining <= 0:
+                raise AgentModelBudgetExceeded("Agent wall-time budget was exhausted")
+            try:
+                return client.with_options(timeout=remaining).messages.create(
+                    **request
+                )
+            except anthropic.APIError as error:
+                wait = _retry_wait_seconds(error)
+                if retried or wait is None:
+                    raise
+                if wait >= deadline - self._clock():
+                    raise AgentModelBudgetExceeded(
+                        "Agent wall-time budget leaves no time to retry"
+                    ) from error
+            retried = True
+            sleep(wait)
 
 
 _AGENT_INSTRUCTIONS = """
