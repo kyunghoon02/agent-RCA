@@ -7,6 +7,8 @@ import logging
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 from incident_platform.agent_rca import (
     AgentInvestigationView,
@@ -570,6 +572,48 @@ def service(repository, runner):
 
 
 class AgentRCAServiceTests(unittest.TestCase):
+    def test_sdk_runner_logs_only_token_categories_and_preserves_totals(self) -> None:
+        sdk_runner = ClaudeMessagesRunner("fake-agent-model", client=object())
+
+        class CaptureRunner(SuccessfulFakeRunner):
+            def run(self, invocation):
+                self.invocation = invocation
+                return super().run(invocation)
+
+        capture = CaptureRunner()
+        repository, incident_id, context_id = prepared_repository()
+        service(repository, capture).run(
+            incident_id, context_id=context_id, generated_at=NOW
+        )
+        response = SimpleNamespace(
+            usage=SimpleNamespace(
+                input_tokens=7,
+                cache_creation_input_tokens=13,
+                cache_read_input_tokens=23,
+                output_tokens=5,
+            ),
+            stop_reason="end_turn",
+            content=[SimpleNamespace(type="text", text='{"private": "response text"}')],
+        )
+        with patch.object(sdk_runner, "_request", return_value=response):
+            with self.assertLogs("incident_platform.agent_rca.token_usage", "INFO") as logs:
+                result = sdk_runner.run(capture.invocation)
+        self.assertEqual(
+            (result.input_tokens, result.output_tokens, result.total_tokens),
+            (43, 5, 48),
+        )
+        self.assertEqual(
+            [json.loads(record.getMessage()) for record in logs.records],
+            [{
+                "event": "agent_rca_token_usage",
+                "turn": 1,
+                "uncached_input_tokens": 7,
+                "cache_creation_input_tokens": 13,
+                "cache_read_input_tokens": 23,
+                "output_tokens": 5,
+            }],
+        )
+
     def test_sdk_runner_disables_context_bearing_failure_logs(self) -> None:
         ClaudeMessagesRunner("fake-agent-model")
 

@@ -11,15 +11,18 @@ cover local assembly, validation and serialization of each measured payload.
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 import hashlib
 import json
 from dataclasses import replace
 from statistics import median
 from time import perf_counter_ns
+from unittest.mock import patch
 
 from incident_platform.agent_rca import (
     AgentInvocation,
     AgentModelRun,
+    AgentToolRuntime,
     _agent_input,
     _run_agent_tool,
 )
@@ -29,6 +32,7 @@ from tests.test_agent_rca import (
     prepared_repository,
     service,
 )
+from tests.test_fault_localization import LocalizedAbstainingRunner, downstream, latency_payload
 
 
 def summarize(samples: list[int], payload: str) -> dict:
@@ -61,11 +65,14 @@ class MeasuringRunner(SuccessfulFakeRunner):
         )
         return super().run(invocation)
 
-    def measure(self, invocation: AgentInvocation) -> dict:
+    def measure(
+        self, invocation: AgentInvocation, *, tool_runtime: AgentToolRuntime | None = None
+    ) -> dict:
         reference = invocation.references[0]
         reference_id = reference["reference_document_id"]
-        source = invocation.tool_runtime
+        source = tool_runtime if tool_runtime is not None else invocation.tool_runtime
         candidate_refs = list(source.evidence_id_by_candidate_ref)
+        candidate_refs = candidate_refs[:4]
         calls = (
             ("inspect_evidence", {"candidate_refs": candidate_refs}),
             ("inspect_reference", {"reference_document_id": reference_id}),
@@ -104,6 +111,80 @@ class MeasuringRunner(SuccessfulFakeRunner):
         }
 
 
+def sli_measurements(runner: MeasuringRunner) -> dict:
+    fixture = downstream.DownstreamCollectionTests()
+    with patch.object(downstream, "payload", latency_payload):
+        fixture.setUp()
+    with patch.object(fixture.worker, "_clock", lambda: fixture.now):
+        collected = fixture.worker.process_one()
+    if collected["status"] != "PROCESSED":
+        raise RuntimeError("SLI fixture did not freeze a Context")
+    capture = LocalizedAbstainingRunner()
+    service(fixture.incidents, capture).run(
+        fixture.incident_id, context_id=collected["context_id"], generated_at=fixture.now
+    )
+    invocation = capture.invocation
+    feature = next(
+        item for item in invocation.evidence
+        if item["facts"].get("feature_set") == "krca-api-edge-v1"
+    )
+    # Widen the tool batch with four synthetic edges sharing the collected
+    # feature shape. Keep the real fixture's initial localization projection.
+    edges = {}
+    for suffix in range(1, 5):
+        evidence_id = f"{feature['evidence_id']}-{suffix}"
+        edge_id = f"frontend-child-{suffix}"
+        edges[evidence_id] = {
+            **feature,
+            "evidence_id": evidence_id,
+            "facts": {
+                **feature["facts"],
+                "edge_id": edge_id,
+                "child": {**feature["facts"]["child"], "service": f"child-{suffix}"},
+            },
+            "provenance": {**feature["provenance"], "locator": f"fixture://{edge_id}"},
+        }
+    runtime = replace(
+        invocation.tool_runtime,
+        context_evidence_ids=frozenset(edges),
+        evidence_by_id=edges,
+        evidence_id_by_candidate_ref={
+            f"E{index}": evidence_id for index, evidence_id in enumerate(edges, start=1)
+        },
+    )
+    result = runner.measure(invocation, tool_runtime=runtime)
+    response, _ = _run_agent_tool(
+        replace(
+            runtime, attempted_tool_calls=0, tool_events=[],
+            inspected_evidence_ids=set(), inspected_reference_ids=set(),
+        ),
+        "inspect_evidence",
+        {"candidate_refs": list(runtime.evidence_id_by_candidate_ref)},
+    )
+    fields = Counter(
+        (
+            key,
+            json.dumps(
+                {key: value}, ensure_ascii=False, separators=(",", ":"), sort_keys=True
+            )[1:-1],
+        )
+        for item in json.loads(response)["results"]
+        for key, value in item["result"].items()
+    )
+    repeated_by_field: Counter[str] = Counter()
+    for (key, field), count in fields.items():
+        if count > 1:
+            repeated_by_field[key] += len(field.encode("utf-8")) * (count - 1)
+    result["repeated_identical_top_level_field_bytes"] = repeated_by_field.total()
+    result["repeated_bytes_by_field"] = dict(repeated_by_field)
+    result["initial_hard_rules_utf8_bytes"] = len(
+        json.dumps(
+            json.loads(_agent_input(invocation))["hard_rules"], separators=(",", ":")
+        ).encode("utf-8")
+    )
+    return result
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--iterations", type=int, default=1000)
@@ -113,6 +194,7 @@ def main() -> None:
     runner = MeasuringRunner(args.iterations)
     repository, incident_id, context_id = prepared_repository()
     service(repository, runner).run(incident_id, context_id=context_id, generated_at=NOW)
+    runner.measurements["sli_fixture_four_edge_tool_batch"] = sli_measurements(runner)
     print(json.dumps({"iterations": args.iterations, **runner.measurements}, indent=2))
 
 
