@@ -53,6 +53,7 @@ function lastQuery(): IncidentListQuery {
 
 describe("IncidentListView filtering", () => {
   beforeEach(async () => {
+    sessionStorage.clear();
     vi.useFakeTimers();
     mocks.mode.value = "fixture";
     mocks.listIncidents.mockReset();
@@ -107,7 +108,7 @@ describe("IncidentListView filtering", () => {
 
     // Summary cards carry their count in the accessible name; the quick
     // filter button is just "Failed".
-    fireEvent.click(screen.getByRole("button", { name: /Failed \d+ of/ }));
+    fireEvent.click(screen.getByRole("button", { name: /Failed\s*\d+\s*of/ }));
     await flush();
 
     expect(lastQuery().statuses).toEqual(["FAILED"]);
@@ -122,7 +123,7 @@ describe("IncidentListView filtering", () => {
     await flush();
     expect(lastQuery().cursor).not.toBeNull();
 
-    fireEvent.click(screen.getByRole("button", { name: /Reported \d+ of/ }));
+    fireEvent.click(screen.getByRole("button", { name: /Reported\s*\d+\s*of/ }));
     await flush();
 
     // A cursor is bound to the filters that produced it, so changing filters
@@ -131,11 +132,36 @@ describe("IncidentListView filtering", () => {
     expect(lastQuery().statuses).toEqual(["REPORTED"]);
   });
 
+  it("restores the filtered cursor and sort after returning to the list", async () => {
+    const result = await fixtures.listIncidents(baseQuery());
+    mocks.listIncidents.mockResolvedValue({ ...result, next_cursor: "next-cursor" });
+
+    const initialView = render(<IncidentListView />);
+    await flush();
+    fireEvent.change(screen.getByLabelText("Alert or resource"), {
+      target: { value: "checkoutservice" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Apply" }));
+    await flush();
+    fireEvent.change(screen.getByLabelText("Sort"), { target: { value: "severity" } });
+    fireEvent.click(screen.getByRole("button", { name: /Next/ }));
+    await flush();
+    initialView.unmount();
+
+    mocks.listIncidents.mockClear();
+    render(<IncidentListView />);
+    await flush();
+
+    expect(mocks.listIncidents).toHaveBeenCalledTimes(1);
+    expect(lastQuery()).toMatchObject({ search: "checkoutservice", cursor: "next-cursor" });
+    expect(screen.getByLabelText("Sort")).toHaveValue("severity");
+  });
+
   it("clears every filter at once", async () => {
     render(<IncidentListView />);
     await flush();
 
-    fireEvent.click(screen.getByRole("button", { name: /Analyzing \d+ of/ }));
+    fireEvent.click(screen.getByRole("button", { name: /Analyzing\s*\d+\s*of/ }));
     await flush();
 
     fireEvent.click(screen.getByRole("button", { name: /Clear 1/ }));
@@ -168,6 +194,7 @@ describe("IncidentListView filtering", () => {
 
 describe("IncidentListView resilience", () => {
   beforeEach(() => {
+    sessionStorage.clear();
     vi.useFakeTimers();
     mocks.mode.value = "live";
     mocks.listIncidents.mockReset();
@@ -229,6 +256,7 @@ describe("IncidentListView resilience", () => {
 
 describe("Collapse repeats reflects what the page can safely group", () => {
   beforeEach(() => {
+    sessionStorage.clear();
     vi.useFakeTimers();
     mocks.mode.value = "live";
     mocks.listIncidents.mockReset();

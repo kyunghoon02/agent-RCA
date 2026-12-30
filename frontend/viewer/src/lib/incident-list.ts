@@ -37,7 +37,7 @@ export interface QuickFilter {
 export const QUICK_FILTERS: QuickFilter[] = [
   {
     id: "needs-agent",
-    label: "Needs Agent",
+    label: "Analyzing",
     description:
       "Pipeline is at ANALYZING. Whether a runtime has claimed the work is only visible on the Incident.",
     statuses: ["ANALYZING"],
@@ -62,7 +62,7 @@ export const QUICK_FILTERS: QuickFilter[] = [
   },
   {
     id: "collector-problems",
-    label: "Collector problems",
+    label: "Collector issues (page)",
     description:
       "At least one Provider reported PARTIAL, FAILED or TIMED_OUT. Applied to the loaded page.",
     statuses: [],
