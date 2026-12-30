@@ -15,10 +15,14 @@ beforeEach(async () => {
 });
 
 describe("Report Evidence references", () => {
-  it("includes Evidence cited only by the SLI assessment", () => {
+  it("includes Evidence cited only by the SLI assessment", async () => {
     const before = reportEvidenceIds(report);
+    const detail = await new FixtureViewerAdapter().getIncidentDetail("inc-frontend-0003");
+    const assessment = detail.reports[0].report.sli_assessment!;
     report.sli_assessment = {
-      evidence_ids: ["ev-sli-entrypoint"], hops: [{ evidence_ids: ["ev-sli-hop"] }],
+      ...assessment,
+      evidence_ids: ["ev-sli-entrypoint"],
+      hops: [{ ...assessment.hops[0], evidence_ids: ["ev-sli-hop"] }],
     };
     expect(reportEvidenceIds(report)).toEqual(
       [...before, "ev-sli-entrypoint", "ev-sli-hop"].sort(),

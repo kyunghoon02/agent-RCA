@@ -1,13 +1,6 @@
 "use client";
 
-import {
-  Database,
-  FileText,
-  GitBranch,
-  Layers,
-  MinusCircle,
-} from "lucide-react";
-import type { LucideIcon } from "lucide-react";
+import { MinusCircle } from "lucide-react";
 import { CollectorStatusBadge } from "@/components/status";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { collectorRows, describeCollector } from "@/lib/collectors";
@@ -15,57 +8,28 @@ import { cn } from "@/lib/utils";
 import { formatTimestamp } from "@/lib/format";
 import type { CollectorStatus, IncidentDetail } from "@/lib/types";
 
-function CountCard({
-  icon: Icon,
-  label,
-  value,
-  hint,
-}: {
-  icon: LucideIcon;
-  label: string;
-  value: string | number;
-  hint?: string;
-}) {
-  return (
-    <Card>
-      <CardContent className="flex items-center gap-3 px-3 py-3">
-        <Icon className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
-        <div className="min-w-0">
-          <p className="text-[11px] uppercase tracking-wide text-muted-foreground">{label}</p>
-          <p className="tabular text-lg font-semibold leading-tight">{value}</p>
-          {hint && <p className="text-[11px] text-muted-foreground">{hint}</p>}
-        </div>
-      </CardContent>
-    </Card>
-  );
-}
-
 export function OverviewTab({ detail }: { detail: IncidentDetail }) {
   const pathCount = detail.contexts.reduce(
     (total, context) => total + context.state_paths.length,
     0,
   );
-  const report = detail.reports.at(0);
   const rows = collectorRows(detail.incident.collector_statuses);
 
   return (
     <div className="flex flex-col gap-3">
-      <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
-        <CountCard icon={Database} label="Evidence" value={detail.evidence.length} />
-        <CountCard icon={Layers} label="Frozen Contexts" value={detail.contexts.length} />
-        <CountCard
-          icon={GitBranch}
-          label="StateGraph paths"
-          value={pathCount}
-          hint={detail.contexts.length === 0 ? "no Context frozen" : undefined}
-        />
-        <CountCard
-          icon={FileText}
-          label="RCA Report"
-          value={report ? "1" : "none"}
-          hint={report ? `${report.report.status} · ${report.report.path} path` : "not generated"}
-        />
-      </div>
+      <dl className="flex flex-wrap gap-x-5 gap-y-2 rounded-lg border border-border px-4 py-3 text-sm">
+        {([
+          ["Evidence items", detail.evidence.length],
+          ["Frozen Contexts", detail.contexts.length],
+          ["StateGraph paths", pathCount],
+          ["RCA reports", detail.reports.length],
+        ] as const).map(([label, value]) => (
+          <div className="flex items-baseline gap-2" key={label}>
+            <dt className="text-muted-foreground">{label}</dt>
+            <dd className="tabular font-semibold">{value}</dd>
+          </div>
+        ))}
+      </dl>
 
       <ProviderResults rows={rows} />
 
@@ -105,7 +69,7 @@ export function OverviewTab({ detail }: { detail: IncidentDetail }) {
 
 function Row({ term, value }: { term: string; value: string }) {
   return (
-    <div className="flex items-baseline gap-2">
+    <div className="flex min-w-0 flex-col gap-0.5 sm:flex-row sm:gap-2">
       <dt className="min-w-32 shrink-0 text-muted-foreground">{term}</dt>
       <dd className="break-all font-mono">{value}</dd>
     </div>
@@ -122,7 +86,7 @@ function LabelledMap({
   const keys = Object.keys(entries).sort();
   return (
     <div>
-      <p className="mb-1 text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
+      <p className="mb-1 text-xs font-semibold uppercase tracking-wide text-muted-foreground">
         {title}
       </p>
       {keys.length === 0 ? (
@@ -130,8 +94,8 @@ function LabelledMap({
       ) : (
         <dl className="flex flex-col gap-0.5 rounded border border-border bg-surface-sunken p-2">
           {keys.map((key) => (
-            <div key={key} className="flex items-baseline gap-2 text-[11px]">
-              <dt className="shrink-0 font-mono text-muted-foreground">{key}</dt>
+            <div key={key} className="flex min-w-0 flex-wrap items-baseline gap-x-2 text-xs">
+              <dt className="break-all font-mono text-muted-foreground">{key}</dt>
               <dd className="break-all font-mono">{entries[key]}</dd>
             </div>
           ))}
@@ -217,7 +181,7 @@ function ProviderResults({
             <section key={bucket} className={cn("rounded border px-2.5 py-2", meta.surface)}>
               <h3
                 className={cn(
-                  "text-[10px] font-semibold uppercase tracking-wider",
+                  "text-xs font-semibold uppercase tracking-wider",
                   meta.tone,
                 )}
               >
@@ -231,13 +195,13 @@ function ProviderResults({
                       <span className="min-w-40 text-xs font-medium">{descriptor.label}</span>
                       {status && <CollectorStatusBadge status={status.status} />}
                       {status && (
-                        <span className="tabular text-[10px] text-muted-foreground">
+                        <span className="tabular text-xs text-muted-foreground">
                           {status.attempts} attempt{status.attempts === 1 ? "" : "s"}
                           {status.ended_at ? ` · ${formatTimestamp(status.ended_at)}` : ""}
                         </span>
                       )}
                       {status?.error && (
-                        <span className="font-mono text-[10px] text-status-critical">
+                        <span className="font-mono text-xs text-status-critical">
                           {status.error}
                         </span>
                       )}
@@ -250,7 +214,7 @@ function ProviderResults({
         })}
 
         {buckets.unconfigured.length > 0 && (
-          <p className="flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
+          <p className="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
             <MinusCircle className="size-3 shrink-0" aria-hidden="true" />
             <span className="font-medium">Not configured:</span>
             {buckets.unconfigured
