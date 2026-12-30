@@ -86,6 +86,7 @@ var servicePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$`)
 var staticSegment = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_.-]{0,63}$`)
 var parameterSegment = regexp.MustCompile(`^\{[A-Za-z_][A-Za-z0-9_-]{0,63}\}$`)
 var opaqueSegment = regexp.MustCompile(`(?i)^[0-9a-f]{16,}$|^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+var operationLabel = regexp.MustCompile(`^[a-z][a-z0-9_-]*(\.[a-z][a-z0-9_-]*)+$`)
 
 func attribute(attrs []*common.KeyValue, key string) (string, bool, bool) {
 	var value string
@@ -127,11 +128,23 @@ func normalizedOperation(method, route string) string {
 func operation(span *trace.Span) string {
 	attrs := span.GetAttributes()
 	switch span.GetKind() {
-	case trace.Span_SPAN_KIND_INTERNAL:
+	case trace.Span_SPAN_KIND_INTERNAL, trace.Span_SPAN_KIND_CLIENT:
 		value, _, ok := attribute(attrs, "discovery.operation")
-		method, route, split := strings.Cut(value, " ")
-		if ok && split {
-			return normalizedOperation(method, route)
+		if !ok {
+			return ""
+		}
+		if span.GetKind() == trace.Span_SPAN_KIND_INTERNAL {
+			if method, route, split := strings.Cut(value, " "); split {
+				return normalizedOperation(method, route)
+			}
+		}
+		if len(value) <= 160 && operationLabel.MatchString(value) {
+			for _, segment := range strings.Split(value, ".") {
+				if opaqueSegment.MatchString(segment) {
+					return ""
+				}
+			}
+			return value
 		}
 	case trace.Span_SPAN_KIND_SERVER:
 		method, found, ok := attribute(attrs, "http.request.method")
@@ -182,20 +195,29 @@ func (s *store) expire(now time.Time) {
 }
 
 func (s *store) source(target observation) (observation, bool) {
-	if target.kind != trace.Span_SPAN_KIND_SERVER {
+	parent, service := target.parent, target.api.Service
+	switch target.kind {
+	case trace.Span_SPAN_KIND_SERVER:
+		client, ok := s.spans[parent]
+		if !ok || client.kind != trace.Span_SPAN_KIND_CLIENT || client.api.Service == service {
+			return observation{}, false
+		}
+		// Attribute the remote route to the caller even when the client
+		// also has its own explicitly labeled local operation.
+		parent, service = client.parent, client.api.Service
+	case trace.Span_SPAN_KIND_INTERNAL, trace.Span_SPAN_KIND_CLIENT:
+	default:
 		return observation{}, false
 	}
-	client, ok := s.spans[target.parent]
-	if !ok || client.kind != trace.Span_SPAN_KIND_CLIENT || client.api.Service == target.api.Service {
-		return observation{}, false
-	}
-	parent := client.parent
 	for depth := 0; depth < maxAncestorDepth; depth++ {
 		span, ok := s.spans[parent]
-		if !ok || span.api.Service != client.api.Service {
+		if !ok || span.key == target.key || span.api.Service != service {
 			break
 		}
 		if span.api.Operation != "" {
+			if span.api == target.api || s.hasAncestorCycle(target) {
+				break
+			}
 			return span, true
 		}
 		if span.kind == trace.Span_SPAN_KIND_SERVER {
@@ -204,6 +226,23 @@ func (s *store) source(target observation) (observation, bool) {
 		parent = span.parent
 	}
 	return observation{}, false
+}
+
+func (s *store) hasAncestorCycle(target observation) bool {
+	seen := map[spanKey]struct{}{target.key: {}}
+	parent := target.parent
+	for depth := 0; depth <= maxAncestorDepth; depth++ {
+		span, ok := s.spans[parent]
+		if !ok {
+			return false
+		}
+		if _, repeated := seen[parent]; repeated {
+			return true
+		}
+		seen[parent] = struct{}{}
+		parent = span.parent
+	}
+	return false
 }
 
 type edgeAggregate struct {
