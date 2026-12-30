@@ -74,7 +74,7 @@ describe("Panel with a stored Report", () => {
     expect(screen.getByText(/Deployment revision 8 added an envFrom reference/)).toBeInTheDocument();
     expect(screen.getByText(/Evidence cited/)).toBeInTheDocument();
     expect(screen.queryByText(/open checks for the recorded cause/)).not.toBeInTheDocument();
-    expect(screen.getByText("1 open check for alternative hypotheses.")).toBeInTheDocument();
+    expect(screen.queryByText(/open checks? for alternative hypotheses/)).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: /Open RCA Report/ })).toBeInTheDocument();
   });
 
@@ -142,5 +142,44 @@ describe("SLI incident summary", () => {
     expect(screen.getByText("Insufficient telemetry to compare")).toBeInTheDocument();
     expect(screen.getByText("Insufficient telemetry").parentElement).toHaveTextContent("frontend");
     expect(screen.queryByText(/75\.00%/)).not.toBeInTheDocument();
+  });
+
+  it.each([true, false])("keeps the non-regression observation separate with causal hypothesis %s", async (hasCause) => {
+    const detail = await adapter.getIncidentDetail("inc-frontend-0003");
+    const report = detail.reports[0].report;
+    const assessment = report.sli_assessment!;
+    const [cause, rejected] = report.hypotheses;
+    assessment.outcome = "NO_SLI_REGRESSION";
+    assessment.impact.status = "NOT_DEGRADED";
+    assessment.missing_evidence = ["Collect more SLI samples"];
+    const observation = {
+      ...cause,
+      cause_id: null,
+      confidence: 0,
+      summary: "No sustained entrypoint regression was observed.",
+      entity: {
+        api_version: "v1",
+        kind: "Service",
+        cluster_id: assessment.cluster_id,
+        namespace: assessment.namespace,
+        name: assessment.entrypoint.service,
+        uid: null,
+        exists: true,
+      },
+      supporting_evidence_ids: assessment.evidence_ids,
+      missing_evidence: assessment.missing_evidence,
+    };
+    report.hypotheses = [observation, { ...rejected, rank: 2 }];
+    if (hasCause) report.hypotheses.push({ ...cause, rank: 3 });
+
+    await renderPanel("inc-frontend-0003", report);
+    expect(screen.getByText(/No sustained regression detected/)).toBeVisible();
+    if (hasCause) {
+      expect(screen.getByText("Leading hypothesis").parentElement).toHaveTextContent(cause.summary);
+      expect(screen.getByText("Next check").parentElement).toHaveTextContent(cause.missing_evidence[0]);
+    } else {
+      expect(screen.getByText("No causal hypothesis recorded.")).toBeVisible();
+      expect(screen.queryByText("Leading hypothesis")).not.toBeInTheDocument();
+    }
   });
 });
