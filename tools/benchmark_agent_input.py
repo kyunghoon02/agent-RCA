@@ -153,14 +153,27 @@ def sli_measurements(runner: MeasuringRunner) -> dict:
         },
     )
     result = runner.measure(invocation, tool_runtime=runtime)
-    response, _ = _run_agent_tool(
-        replace(
+    def inspect(*, compact: bool):
+        fresh = replace(
             runtime, attempted_tool_calls=0, tool_events=[],
             inspected_evidence_ids=set(), inspected_reference_ids=set(),
-        ),
-        "inspect_evidence",
-        {"candidate_refs": list(runtime.evidence_id_by_candidate_ref)},
-    )
+        )
+        body, _ = _run_agent_tool(
+            fresh, "inspect_evidence",
+            {"candidate_refs": list(runtime.evidence_id_by_candidate_ref)},
+            compact_evidence_batch=compact,
+        )
+        return body, fresh.tool_events
+
+    response, original_audit = inspect(compact=False)
+    compact, compact_audit = inspect(compact=True)
+    expanded = json.loads(compact)
+    shared = expanded.get("shared_evidence_fields", {})
+    for item in expanded["results"]:
+        item["result"] = {**shared, **item["result"]}
+    if expanded["results"] != json.loads(response)["results"] or compact_audit != original_audit:
+        raise RuntimeError("Compact evidence changed the inspect results or audit")
+    result["experimental_batch_utf8_bytes"] = len(compact.encode("utf-8"))
     fields = Counter(
         (
             key,
