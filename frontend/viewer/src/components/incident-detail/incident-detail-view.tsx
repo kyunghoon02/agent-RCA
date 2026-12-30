@@ -24,6 +24,7 @@ import { usePollingResource } from "@/lib/hooks/use-polling-resource";
 import { deriveLifecycle, entityNamespace, reachedStatusesFromTimeline } from "@/lib/lifecycle";
 import type { IncidentDetail, IncidentWorkState } from "@/lib/types";
 import { RefreshControls } from "@/components/incidents/refresh-controls";
+import { hasKoreanProse, type ProseLanguage } from "@/lib/report-language";
 import { deriveDiagnosis } from "@/lib/diagnosis";
 import { DiagnosisPanel } from "./diagnosis-panel";
 import { LifecycleStepper } from "./lifecycle-stepper";
@@ -47,6 +48,7 @@ export function IncidentDetailView({ incidentId }: { incidentId: string }) {
   const adapter = React.useMemo(() => getViewerAdapter(), []);
   const [polling, setPolling] = React.useState(true);
   const [intervalMs, setIntervalMs] = React.useState(DEFAULT_POLL_INTERVAL_MS);
+  const [language, setLanguage] = React.useState<ProseLanguage>("ko");
   const [tab, setTab] = React.useState<string>("overview");
   const [focusedEvidenceId, setFocusedEvidenceId] = React.useState<string | null>(null);
 
@@ -106,6 +108,14 @@ export function IncidentDetailView({ incidentId }: { incidentId: string }) {
         ) : (
           detail.error && <DisconnectedNotice error={detail.error} />
         )}
+        <Button
+          variant="outline"
+          className="w-fit"
+          onClick={refreshAll}
+          disabled={detail.isFetching}
+        >
+          {detail.isFetching ? "Retrying…" : "Retry loading incident"}
+        </Button>
       </div>
     );
   }
@@ -124,61 +134,33 @@ export function IncidentDetailView({ incidentId }: { incidentId: string }) {
   // scrollIntoView from Evidence deep links. `clip` clips horizontally without
   // creating one.
   return (
-    <div className="flex min-w-0 flex-col gap-3 overflow-x-clip">
+    <div className="flex min-w-0 flex-col gap-3 overflow-x-clip [--text-sm:14px] [--text-xs:12px]">
       <BackLink />
 
-      {adapter.mode === "fixture" && <DemoDataNotice />}
+      <header className="min-w-0">
+        <div className="flex flex-wrap items-center gap-2">
+          <h1 className="break-words text-xl font-semibold tracking-tight sm:text-2xl">
+            {incident.alert.name}
+          </h1>
+          <SeverityBadge severity={incident.severity} />
+        </div>
+        <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
+          <EntityRefLabel entity={incident.source_entity} showNamespace={false} />
+          {namespace && <span>Namespace {namespace}</span>}
+          <span className="tabular">Incident start {formatTimestamp(incident.window.incident_start)}</span>
+        </div>
+      </header>
       {detail.isStale && detail.error && (
         <StaleDataNotice error={detail.error} lastUpdatedAt={detail.lastUpdatedAt} />
       )}
-      <TruncationNotice truncated={data.truncated} />
-
       <DiagnosisPanel
         incident={incident}
         work={work.data}
         reports={data.reports}
         diagnosis={diagnosis}
-        onOpenReport={() => setTab("report")}
+        language={tab === "report" && data.reports[0] && hasKoreanProse(data.reports[0].report) ? language : "en"}
+        onOpenReport={tab !== "report" ? () => setTab("report") : undefined}
         onFocusEvidence={focusEvidence}
-      />
-
-      <Card className="p-3">
-        <div className="flex flex-wrap items-start justify-between gap-3">
-          <div className="min-w-0">
-            <div className="flex flex-wrap items-center gap-2">
-              <h1 className="font-mono text-sm font-semibold">{incident.incident_id}</h1>
-              <SeverityBadge severity={incident.severity} />
-              <IncidentStatusBadge status={incident.status} />
-            </div>
-            <p className="mt-1 text-sm font-medium">{incident.alert.name}</p>
-            <div className="mt-1 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-muted-foreground">
-              <EntityRefLabel entity={incident.source_entity} showNamespace={false} />
-              <span>namespace {namespace ?? "—"}</span>
-              <span className="tabular">
-                triggered {formatTimestamp(incident.triggered_at)}
-              </span>
-              <span className="tabular">updated {formatTimestamp(incident.updated_at)}</span>
-            </div>
-          </div>
-          <RefreshControls
-            polling={polling}
-            onPollingChange={setPolling}
-            intervalMs={intervalMs}
-            onIntervalChange={setIntervalMs}
-            onRefresh={refreshAll}
-            isFetching={detail.isFetching || work.isFetching}
-          />
-        </div>
-
-        <div className="mt-4">
-          <LifecycleStepper steps={lifecycle} />
-        </div>
-      </Card>
-
-      <WorkQueueCards
-        incident={incident}
-        work={work.data}
-        isLoading={work.isLoading}
       />
 
       <Tabs value={tab} onValueChange={setTab}>
@@ -216,6 +198,8 @@ export function IncidentDetailView({ incidentId }: { incidentId: string }) {
             incident={incident}
             reports={data.reports}
             agentRuns={data.agent_runs}
+            languagePreference={language}
+            onLanguageChange={setLanguage}
             work={work.data}
             onFocusEvidence={focusEvidence}
           />
@@ -228,6 +212,32 @@ export function IncidentDetailView({ incidentId }: { incidentId: string }) {
           />
         </TabsContent>
       </Tabs>
+
+      <TruncationNotice truncated={data.truncated} />
+      {adapter.mode === "fixture" && <DemoDataNotice />}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <span className="break-all font-mono text-xs text-muted-foreground">{incident.incident_id}</span>
+        <RefreshControls
+          polling={polling}
+          onPollingChange={setPolling}
+          intervalMs={intervalMs}
+          onIntervalChange={setIntervalMs}
+          onRefresh={refreshAll}
+          isFetching={detail.isFetching || work.isFetching}
+        />
+      </div>
+      <details className="rounded-lg border border-border p-3">
+        <summary className="cursor-pointer text-sm font-semibold">Pipeline and workers</summary>
+        <div className="mt-3 flex flex-col gap-3">
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            <IncidentStatusBadge status={incident.status} />
+            <span>Triggered {formatTimestamp(incident.triggered_at)}</span>
+            <span>Updated {formatTimestamp(incident.updated_at)}</span>
+          </div>
+          <LifecycleStepper steps={lifecycle} />
+          <WorkQueueCards incident={incident} work={work.data} isLoading={work.isLoading} />
+        </div>
+      </details>
     </div>
   );
 }
@@ -242,7 +252,7 @@ function TabCount({ value, detail }: { value: string; detail: IncidentDetail }) 
   };
   const count = counts[value];
   if (count === null || count === undefined) return null;
-  return <span className="tabular text-[10px] text-muted-foreground">{count}</span>;
+  return <span className="tabular text-xs text-muted-foreground">{count}</span>;
 }
 
 function BackLink() {
@@ -261,8 +271,8 @@ function DetailSkeleton() {
     <div className="flex flex-col gap-3">
       <Skeleton className="h-7 w-32" />
       <Card className="p-3">
-        <Skeleton className="h-5 w-64" />
-        <Skeleton className="mt-2 h-4 w-96" />
+        <Skeleton className="h-5 w-full max-w-64" />
+        <Skeleton className="mt-2 h-4 w-full max-w-96" />
         <Skeleton className="mt-4 h-12 w-full" />
       </Card>
       <div className="grid gap-2 md:grid-cols-3">
@@ -270,7 +280,7 @@ function DetailSkeleton() {
           <Skeleton key={index} className="h-48" />
         ))}
       </div>
-      <Skeleton className="h-9 w-96" />
+      <Skeleton className="h-9 w-full max-w-96" />
       <Skeleton className="h-64 w-full" />
     </div>
   );

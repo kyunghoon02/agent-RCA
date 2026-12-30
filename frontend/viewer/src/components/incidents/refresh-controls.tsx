@@ -29,7 +29,7 @@ export function RefreshControls({
   isFetching: boolean;
 }) {
   return (
-    <div className="flex items-center gap-1.5">
+    <div className="flex flex-wrap items-center gap-1.5">
       <Button
         variant="outline"
         size="sm"
@@ -38,7 +38,7 @@ export function RefreshControls({
         title="Refresh now"
       >
         <RefreshCw
-          className={cn("size-3.5", isFetching && "animate-[spin_1s_linear_infinite]")}
+          className={cn("size-3.5", isFetching && "motion-safe:animate-[spin_1s_linear_infinite]")}
           aria-hidden="true"
         />
         Refresh
@@ -63,7 +63,7 @@ export function RefreshControls({
         onValueChange={(value) => onIntervalChange(Number(value))}
         disabled={!polling}
       >
-        <SelectTrigger className="h-8 w-[5.5rem]" aria-label="Auto-refresh interval">
+        <SelectTrigger className="h-8 w-auto min-w-24" aria-label="Auto-refresh interval">
           <SelectValue />
         </SelectTrigger>
         <SelectContent>

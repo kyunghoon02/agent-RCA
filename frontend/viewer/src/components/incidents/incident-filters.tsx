@@ -2,7 +2,6 @@
 
 import * as React from "react";
 import { Search, X } from "lucide-react";
-import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
@@ -73,7 +72,7 @@ export function IncidentFilters({
         });
       }}
     >
-      <div className="flex flex-col gap-1">
+      <div className="flex min-w-0 flex-col gap-1">
         <Label htmlFor="incident-search">Alert or resource</Label>
         <div className="relative">
           <Search
@@ -84,27 +83,27 @@ export function IncidentFilters({
             id="incident-search"
             value={searchDraft}
             maxLength={100}
-            placeholder="checkoutservice"
+            placeholder="e.g. checkoutservice"
             onChange={(event) => setSearchDraft(event.target.value)}
-            className="w-56 pl-7"
+            className="w-full pl-7 sm:w-56"
           />
         </div>
       </div>
 
-      <div className="flex flex-col gap-1">
+      <div className="flex min-w-0 flex-col gap-1">
         <Label htmlFor="incident-namespace">Namespace</Label>
         <Input
           id="incident-namespace"
           value={namespaceDraft}
           maxLength={253}
-          placeholder="online-boutique"
+          placeholder="e.g. online-boutique"
           onChange={(event) => setNamespaceDraft(event.target.value)}
-          className="w-48"
+          className="w-full sm:w-48"
         />
       </div>
 
       <FilterPopover
-        label="Status"
+        label="Analysis stage"
         selected={value.statuses}
         options={INCIDENT_STATUSES}
         onToggle={(status) => onChange({ ...value, statuses: toggle(value.statuses, status) })}
@@ -150,13 +149,12 @@ function FilterPopover<T extends string>({
   onToggle: (value: T) => void;
 }) {
   return (
-    <div className="flex flex-col gap-1">
+    <div className="flex min-w-0 flex-col gap-1">
       <Label>{label}</Label>
       <Popover>
         <PopoverTrigger asChild>
-          <Button type="button" variant="outline" size="sm" className="h-8 min-w-28 justify-between">
-            {selected.length === 0 ? `All ${label.toLowerCase()}` : `${selected.length} selected`}
-            {selected.length > 0 && <Badge tone="neutral">{selected.length}</Badge>}
+          <Button type="button" variant="outline" size="sm" aria-label={`Filter by ${label.toLowerCase()}`}>
+            {selected.length === 0 ? "Any" : `${selected.length} selected`}
           </Button>
         </PopoverTrigger>
         <PopoverContent>

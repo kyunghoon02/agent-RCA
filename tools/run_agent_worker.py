@@ -230,10 +230,10 @@ class AgentWorkerRuntimeConfig:
                 os.environ.get("AGENT_RCA_MAX_EVIDENCE_CANDIDATES", "8")
             ),
             max_output_tokens=int(
-                os.environ.get("AGENT_RCA_MAX_OUTPUT_TOKENS", "4000")
+                os.environ.get("AGENT_RCA_MAX_OUTPUT_TOKENS", "8000")
             ),
             max_wall_time_ms=int(
-                os.environ.get("AGENT_RCA_MAX_WALL_TIME_MS", "60000")
+                os.environ.get("AGENT_RCA_MAX_WALL_TIME_MS", "120000")
             ),
             knowledge_root=knowledge_root,
             knowledge_index_path=os.environ.get(

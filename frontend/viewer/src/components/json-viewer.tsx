@@ -51,14 +51,14 @@ export function JsonViewer({
           className={cn("size-3 transition-transform", open && "rotate-90")}
         />
         {label}
-        <span className="ml-auto text-[11px] font-normal text-muted-foreground/70">
+        <span className="ml-auto text-xs font-normal text-muted-foreground/70">
           {open ? "collapse" : "expand"}
         </span>
       </button>
       {open && (
         <pre
           id={contentId}
-          className="scroll-x max-h-80 overflow-y-auto border-t border-border bg-surface-sunken px-3 py-2 font-mono text-[11px] leading-relaxed"
+          className="scroll-x max-h-80 overflow-y-auto border-t border-border bg-surface-sunken px-3 py-2 font-mono text-xs leading-relaxed"
         >
           {JSON.stringify(value, null, 2)}
         </pre>

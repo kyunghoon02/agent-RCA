@@ -85,9 +85,9 @@ spec:
             - name: AGENT_RCA_MAX_EVIDENCE_CANDIDATES
               value: "8"
             - name: AGENT_RCA_MAX_OUTPUT_TOKENS
-              value: "4000"
+              value: "8000"
             - name: AGENT_RCA_MAX_WALL_TIME_MS
-              value: "60000"
+              value: "120000"
             - name: AGENT_RCA_KNOWLEDGE_ROOT
               value: /app/knowledge
             - name: AGENT_RCA_KNOWLEDGE_INDEX

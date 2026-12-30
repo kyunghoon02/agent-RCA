@@ -34,6 +34,7 @@ from incident_platform.incident_work import (
 )
 from incident_platform.incidents import AlertmanagerIngestionService
 from incident_platform.knowledge import BoundedKnowledgeRetriever
+from incident_platform.krca import KRCADrilldownRun
 from incident_platform.krca_runtime import load_krca_runtime_config
 from incident_platform.projectors import KubernetesEvidenceProjector
 from incident_platform.providers.krca_metrics import _associate_with_entrypoint
@@ -99,6 +100,29 @@ def failing(*services):
     telemetry = healthy_telemetry()
     for service in services:
         telemetry[(service, "failure_rate")] = step(0.001, 0.4)
+    return telemetry
+
+
+END = FIRED_AT.timestamp()  # The last step both collections can see.
+
+
+def until(function, last):
+    """The same series, without any sample after ``last``."""
+
+    return lambda timestamp: function(timestamp) if timestamp <= last else None
+
+
+def cut_traffic(rate, stopped):
+    """What rate(...[1m]) shows once no request arrives any more."""
+
+    return lambda timestamp: rate * min(1.0, max(0.0, 1 - (timestamp - stopped) / 60))
+
+
+def scrape_lost(telemetry, service, *, last, stopped=None):
+    for metric in ("failure_rate", "latency", "qps", "latency_baseline"):
+        telemetry[(service, metric)] = until(telemetry[(service, metric)], last)
+    if stopped is not None:
+        telemetry[(service, "qps")] = until(cut_traffic(20.0, stopped), last)
     return telemetry
 
 
@@ -725,6 +749,162 @@ class SLIRCAPipelineTests(unittest.TestCase):
             any("inventory" in item for item in assessment["missing_evidence"])
         )
 
+    def hop(self, report, service):
+        return next(
+            item
+            for item in report["sli_assessment"]["hops"]
+            if item["service"] == service
+        )
+
+    def test_a_dependency_that_stops_reporting_is_not_called_normal(self):
+        # As when its Pods are killed: only samples from before the loss remain.
+        cases = {
+            "gone for two steps": (
+                dict(last=END - 30), {"SERIES_LOST_BEFORE_END"}),
+            # The alert fires so early that a rate query still covers all but one step.
+            "gone for one step, traffic falling": (
+                dict(last=END - 15, stopped=END - 60), {"TRAFFIC_LOST_BEFORE_END"}),
+        }
+        for name, (loss, reasons) in cases.items():
+            for alert, metric in (
+                (ERROR_ALERT, "failure_rate"), (LATENCY_ALERT, "latency")
+            ):
+                with self.subTest(name, alert=alert):
+                    self.reset()
+                    telemetry = healthy_telemetry()
+                    for service in ("storefront", "orders"):
+                        telemetry[(service, "failure_rate")] = step(0.001, 0.4)
+                        telemetry[(service, "latency")] = step(100.0, 4800.0)
+                    scrape_lost(telemetry, "inventory", **loss)
+
+                    report = self.report_for(telemetry, alert)
+
+                    hop = self.hop(report, "inventory")
+                    self.assertEqual(hop["status"], "INSUFFICIENT_DATA")
+                    self.assertEqual(set(hop["signal"]["reason_codes"]), reasons)
+                    self.assertIsNone(hop["signal"]["incident_value"])
+                    self.assertIsNotNone(hop["signal"]["baseline_value"])
+                    # The dependency that was seen to the end keeps its verdict.
+                    self.assertEqual(
+                        self.hop(report, "payments")["status"], "NOT_DEGRADED"
+                    )
+                    # A loss neither ranks a hop nor proves anything.
+                    assessment = report["sli_assessment"]
+                    self.assertEqual(assessment["leading_services"], ["orders"])
+                    self.assertEqual(
+                        ranked_services(report["fault_localization"]), [(1, "orders")]
+                    )
+                    self.assert_no_proof(report)
+                    missing = " ".join(assessment["missing_evidence"])
+                    self.assertIn("inventory POST /reservations", missing)
+                    self.assertIn("neither normal nor faulty", missing)
+                    markdown = self.incidents.get_report_markdown(report["report_id"])
+                    self.assertIn(next(iter(reasons)), markdown.replace("\\", ""))
+                    self.assertIn("neither normal nor faulty", markdown)
+                    evidence = next(
+                        item
+                        for item in self.incidents.list_evidence(self.incident_id)
+                        if item["facts"].get("edge_id") == "orders-inventory"
+                    )
+                    self.assertEqual(
+                        evidence["facts"]["sli_assessment"]["child"][metric]["status"],
+                        "INSUFFICIENT_DATA",
+                    )
+                    self.assertIn("cannot be judged", evidence["summary"])
+
+    def test_a_dependency_that_is_no_longer_called_is_not_called_normal(self):
+        # It is scraped to the end, but the calls before it fail first.
+        telemetry = failing("storefront", "orders")
+        for metric in ("failure_rate", "latency"):
+            telemetry[("payments", metric)] = until(
+                telemetry[("payments", metric)], END - 15
+            )
+        telemetry[("payments", "qps")] = cut_traffic(20.0, END - 75)
+
+        hop = self.hop(self.report_for(telemetry, ERROR_ALERT), "payments")
+
+        self.assertEqual(hop["status"], "INSUFFICIENT_DATA")
+        self.assertIn("TRAFFIC_LOST_BEFORE_END", hop["signal"]["reason_codes"])
+
+    def test_a_lost_dependency_is_not_ruled_out_when_no_hop_is_associated(self):
+        telemetry = scrape_lost(failing("storefront"), "orders", last=END - 45)
+
+        report = self.report_for(telemetry, ERROR_ALERT)
+
+        self.assertEqual(report["sli_assessment"]["outcome"], "NO_ASSOCIATED_HOP")
+        self.assertIn(
+            "orders POST /internal/orders could not be judged",
+            report["hypotheses"][0]["summary"],
+        )
+
+    def test_a_lost_entrypoint_is_not_reported_as_healthy(self):
+        report = self.report_for(
+            scrape_lost(healthy_telemetry(), "storefront", last=END - 45), ERROR_ALERT
+        )
+
+        self.assertEqual(report["sli_assessment"]["outcome"], "INSUFFICIENT_TELEMETRY")
+        self.assertIn(
+            "SERIES_LOST_BEFORE_END", report["sli_assessment"]["missing_evidence"][0]
+        )
+        self.assert_no_proof(report)
+
+    def test_ordinary_scrape_timing_and_shared_delay_stay_normal(self):
+        for name, services, last in (
+            ("one step late", ("inventory",), END - 15),
+            ("all series arrive late", SERVICES, END - 45),
+        ):
+            for source, outcome in (
+                (healthy_telemetry, "NO_SLI_REGRESSION"),
+                (lambda: failing("storefront", "orders"), "ASSOCIATED_HOP"),
+            ):
+                with self.subTest(name, outcome=outcome):
+                    self.reset()
+                    telemetry = source()
+                    for service in services:
+                        scrape_lost(telemetry, service, last=last)
+                    report = self.report_for(telemetry, ERROR_ALERT)
+                    self.assertEqual(report["sli_assessment"]["outcome"], outcome)
+                    for service in ("inventory", "payments"):
+                        self.assertEqual(
+                            self.hop(report, service)["status"], "NOT_DEGRADED"
+                        )
+
+    def test_the_services_the_report_ranks_are_collected_first(self):
+        # The propagation score misses payments, which the report ranks first.
+        telemetry = failing("storefront", "orders")
+        telemetry[("payments", "latency")] = step(50.0, 5000.0)
+
+        localized = self.localize(telemetry, ERROR_ALERT)
+
+        checkpoint = self.incidents.get_localization_collection(self.incident_id)
+        self.assertEqual(
+            checkpoint["selection"]["services"], ["payments", "orders", "inventory"]
+        )
+        context = self.incidents.get_context(localized["context_id"])
+        frozen = {
+            item["subject"]["name"]
+            for item in self.incidents.list_evidence(self.incident_id)
+            if item["evidence_id"] in context["evidence_ids"]
+            and item["source"] == "kubernetes"
+        }
+        self.assertIn("payments", frozen)
+        _, report = self.analyze(localized)
+        self.assertEqual(
+            ranked_services(report["fault_localization"]),
+            [(1, "payments"), (2, "orders")],
+        )
+
+    def test_a_service_only_the_report_ranks_is_collected_without_propagation(self):
+        with patch.object(
+            KRCADrilldownRun, "requires_fallback", property(lambda run: True)
+        ):
+            localized = self.localize(
+                failing("storefront", "orders", "payments"), ERROR_ALERT
+            )
+        self.assertEqual(localized["resolution_method"], "sli-associated-services")
+        checkpoint = self.incidents.get_localization_collection(self.incident_id)
+        self.assertEqual(checkpoint["selection"]["services"], ["payments", "orders"])
+
     def test_late_processing_keeps_the_baseline_and_ignores_recovery(self):
         recovered = FIRED_AT.timestamp() + 300
         telemetry = healthy_telemetry()
@@ -1038,6 +1218,69 @@ class SLIAdapterConfigTests(unittest.TestCase):
         self.assertEqual(sustained["status"], "DEGRADED")
         self.assertEqual(sustained["incident_samples"], 6)
         self.assertEqual(sustained["onset_at"], "1970-01-01T00:26:00Z")
+
+    def test_only_a_series_seen_to_the_end_is_normal(self):
+        times = [float(item) for item in range(0, 1801, 15)]
+
+        def compare(value=lambda _: 0.0, rate=lambda _: 10.0, absent=(), **options):
+            present = [item for item in times if item not in absent]
+            return compare_sli(
+                "failure_rate",
+                {item: value(item) for item in present},
+                {item: rate(item) for item in present},
+                start=0,
+                incident_start=1500,
+                end=1800,
+                step_seconds=15,
+                policy=SLIAssessmentPolicy(),
+                **options,
+            )
+
+        def steps(first, last):
+            return {float(item) for item in range(first, last + 1, 15)}
+
+        lost = steps(1770, 1800)
+        gappy = steps(300, 330)
+        cases = (
+            ({}, []),
+            ({"absent": {1800.0}}, []),
+            ({"absent": lost}, ["SERIES_LOST_BEFORE_END"]),
+            # A series with such gaps in its baseline is no worse off than usual.
+            ({"absent": lost | gappy}, []),
+            # Yet no baseline excuses a loss that could hide a sustained breach.
+            (
+                {"absent": steps(1755, 1800) | steps(300, 375)},
+                ["SERIES_LOST_BEFORE_END"],
+            ),
+            ({"absent": lost, "available_until": 1755.0}, []),
+            (
+                {"absent": steps(1740, 1800), "available_until": 1725.0},
+                ["SERIES_LOST_BEFORE_END"],
+            ),
+            ({"absent": steps(1500, 1530)}, []),
+            ({"absent": steps(1500, 1545)}, ["SERIES_INTERRUPTED"]),
+            (
+                {"rate": lambda item: 10.0 if item < 1770 else 3.0},
+                ["TRAFFIC_LOST_BEFORE_END"],
+            ),
+            ({"rate": lambda item: 10.0 if item < 1770 else 7.0}, []),
+            # Traffic that is as low at times in the baseline was not cut.
+            ({"rate": lambda item: 3.0 if item % 300 == 0 else 10.0}, []),
+        )
+        for options, reasons in cases:
+            with self.subTest(options=options):
+                result = compare(**options)
+                if reasons:
+                    self.assertEqual(result["status"], "INSUFFICIENT_DATA")
+                    self.assertEqual(result["reason_codes"], reasons)
+                    self.assertIsNone(result["incident_value"])
+                else:
+                    self.assertEqual(result["status"], "NOT_DEGRADED")
+
+        # What was seen to regress did regress, whatever became of it.
+        broken = compare(lambda item: 0.5 if 1500 <= item else 0.0, absent=lost)
+        self.assertEqual(broken["status"], "DEGRADED")
+        self.assertEqual(broken["reason_codes"], [])
 
     def test_association_lag_uses_real_time_across_gaps(self):
         # A pseudo-random signal correlates only at its true lag.

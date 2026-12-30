@@ -1,7 +1,7 @@
 "use client";
 
 import * as React from "react";
-import { Inbox, SearchX } from "lucide-react";
+import { Inbox, SearchX, SlidersHorizontal } from "lucide-react";
 import { EmptyState } from "@/components/empty-state";
 import {
   DemoDataNotice,
@@ -13,14 +13,14 @@ import { Card } from "@/components/ui/card";
 import { getViewerAdapter } from "@/lib/adapter";
 import { DEFAULT_PAGE_SIZE, DEFAULT_POLL_INTERVAL_MS } from "@/lib/config";
 import { usePollingResource } from "@/lib/hooks/use-polling-resource";
-import type { IncidentListQuery, IncidentListResult, IncidentStatus } from "@/lib/types";
+import { INCIDENT_STATUSES, SEVERITIES, type IncidentListQuery, type IncidentListResult, type IncidentStatus } from "@/lib/types";
 import {
   hasCollectorProblems,
   hasGroupableRepeats,
+  hasStableEntityIdentity,
   QUICK_FILTERS,
   type QuickFilter,
 } from "@/lib/incident-list";
-import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { CursorPagination } from "./pagination";
 import { EMPTY_FILTERS, IncidentFilters, type FilterState } from "./incident-filters";
@@ -40,6 +40,38 @@ function buildQuery(filters: FilterState, cursor: string | null): IncidentListQu
   };
 }
 
+interface StoredListState {
+  filters: FilterState;
+  cursorStack: (string | null)[];
+  quickFilterId: string | null;
+  order: "recent" | "severity";
+}
+
+function restoreListState(key: string): StoredListState | null {
+  try {
+    const saved: StoredListState | null = JSON.parse(sessionStorage.getItem(key) ?? "null");
+    if (!saved) return null;
+    const { filters, cursorStack, quickFilterId, order } = saved;
+    if (
+      !Array.isArray(filters?.statuses) ||
+      !filters.statuses.every((status) => INCIDENT_STATUSES.includes(status)) ||
+      !Array.isArray(filters.severities) ||
+      !filters.severities.every((severity) => SEVERITIES.includes(severity)) ||
+      typeof filters.namespace !== "string" ||
+      typeof filters.search !== "string" ||
+      !Array.isArray(cursorStack) ||
+      cursorStack[0] !== null ||
+      !cursorStack.slice(1).every((cursor) => typeof cursor === "string") ||
+      (quickFilterId !== null && !QUICK_FILTERS.some((filter) => filter.id === quickFilterId)) ||
+      (order !== "recent" && order !== "severity")
+    ) return null;
+
+    return saved;
+  } catch {
+    return null;
+  }
+}
+
 export function IncidentListView() {
   const adapter = React.useMemo(() => getViewerAdapter(), []);
 
@@ -50,6 +82,31 @@ export function IncidentListView() {
   const [selectedId, setSelectedId] = React.useState<string | null>(null);
   const [quickFilterId, setQuickFilterId] = React.useState<string | null>(null);
   const [collapseRepeats, setCollapseRepeats] = React.useState(true);
+
+  const [order, setOrder] = React.useState<StoredListState["order"]>("recent");
+  const [ready, setReady] = React.useState(false);
+  const [showFilters, setShowFilters] = React.useState(false);
+  const storageKey = `viewer:incident-list:v1:${adapter.mode}`;
+
+  React.useEffect(() => {
+    const saved = restoreListState(storageKey);
+    if (saved) {
+      setFilters(saved.filters);
+      setCursorStack(saved.cursorStack);
+      setQuickFilterId(saved.quickFilterId);
+      setOrder(saved.order);
+    }
+    setReady(true);
+  }, [storageKey]);
+
+  React.useEffect(() => {
+    if (!ready) return;
+    try {
+      sessionStorage.setItem(storageKey, JSON.stringify({ filters, cursorStack, quickFilterId, order }));
+    } catch {
+      // The list still works with browser storage disabled.
+    }
+  }, [cursorStack, filters, order, quickFilterId, ready, storageKey]);
 
   const cursor = cursorStack[cursorStack.length - 1] ?? null;
   const query = React.useMemo(() => buildQuery(filters, cursor), [filters, cursor]);
@@ -66,7 +123,7 @@ export function IncidentListView() {
       fetcher,
       fetchKey: JSON.stringify(query),
       intervalMs: polling ? intervalMs : 0,
-      enabled: true,
+      enabled: ready,
     });
 
   usePublishViewerStatus({
@@ -116,19 +173,17 @@ export function IncidentListView() {
   const groupable = React.useMemo(() => hasGroupableRepeats(items), [items]);
 
   const hasFilters =
+    Boolean(activeQuick) ||
     filters.statuses.length > 0 ||
     filters.severities.length > 0 ||
     Boolean(filters.namespace) ||
     Boolean(filters.search);
 
   return (
-    <div className="flex flex-col gap-3">
+    <div className="mx-auto flex w-full max-w-[100rem] flex-col gap-2.5 sm:gap-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div>
-          <h1 className="text-base font-semibold tracking-tight">Incidents</h1>
-          <p className="text-xs text-muted-foreground">
-            Stored Incidents ordered by last update. This view issues read queries only.
-          </p>
+          <h1 className="text-xl font-semibold tracking-tight sm:text-2xl">Incidents</h1>
         </div>
         <RefreshControls
           polling={polling}
@@ -150,66 +205,90 @@ export function IncidentListView() {
         onSelectStatuses={applyStatuses}
       />
 
-      <Card className="flex flex-col gap-2 p-3">
-        <div className="flex flex-wrap items-center gap-1.5">
-          <span className="mr-1 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
-            Quick filters
-          </span>
-          {QUICK_FILTERS.map((filter) => (
+      <Card className="flex flex-col gap-2 p-2 sm:p-3">
+        <div className="flex flex-wrap items-center justify-between gap-2 lg:items-end">
+          <div id="list-filters" className={showFilters ? "order-last w-full lg:order-first lg:w-auto" : "hidden lg:order-first lg:block"}>
+            <IncidentFilters
+              value={filters}
+              onChange={(next) => {
+                setQuickFilterId(null);
+                applyFilters(next);
+              }}
+            />
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
             <Button
-              key={filter.id}
               type="button"
-              variant={quickFilterId === filter.id ? "secondary" : "outline"}
-              size="xs"
-              aria-pressed={quickFilterId === filter.id}
-              title={filter.description}
-              onClick={() => toggleQuickFilter(filter)}
+              variant={hasFilters ? "secondary" : "outline"}
+              size="sm"
+              className="lg:hidden"
+              aria-expanded={showFilters}
+              aria-controls="list-filters list-quick-filters"
+              onClick={() => setShowFilters((current) => !current)}
             >
-              {filter.label}
-              {filter.clientOnly && (
-                <Badge tone="outline" className="ml-1">
-                  page
-                </Badge>
-              )}
+              <SlidersHorizontal className="size-3.5" aria-hidden="true" />
+              {hasFilters ? "Filters applied" : "Filters"}
             </Button>
-          ))}
-          <Button
-            type="button"
-            variant={collapseRepeats && groupable ? "secondary" : "outline"}
-            size="xs"
-            disabled={!groupable}
-            aria-pressed={groupable && collapseRepeats}
-            aria-describedby={groupable ? undefined : "collapse-repeats-note"}
-            title={
-              groupable
-                ? "Fold consecutive re-fires of the same alert on the same entity into one row."
-                : "Unavailable: no Incident on this page has a stable source Entity identity to group on."
-            }
-            className="ml-auto"
-            onClick={() => setCollapseRepeats((current) => !current)}
-          >
-            Collapse repeats
-          </Button>
-          {!groupable && (
-            <span
-              id="collapse-repeats-note"
-              className="w-full text-[11px] text-muted-foreground"
+            <label className="flex items-center gap-1.5 text-xs font-medium">
+              Sort
+              <select
+                className="h-8 rounded-md border border-input bg-card px-2 text-xs"
+                value={order}
+                onChange={(event) => setOrder(event.target.value === "severity" ? "severity" : "recent")}
+              >
+                <option value="recent">Recently updated</option>
+                <option value="severity">Severity (this page)</option>
+              </select>
+            </label>
+            <Button
+              type="button"
+              variant={collapseRepeats && groupable ? "secondary" : "outline"}
+              size="sm"
+              disabled={!groupable}
+              aria-pressed={groupable && collapseRepeats}
+              className="aria-pressed:border-ring aria-pressed:text-primary"
+              aria-describedby={groupable || items.length === 0 ? undefined : "collapse-repeats-note"}
+              onClick={() => setCollapseRepeats((current) => !current)}
             >
-              Collapse repeats is unavailable on this page: grouping needs a stable
-              source Entity identity (graph <code className="font-mono">entity_id</code>,
-              or Kubernetes <code className="font-mono">cluster_id</code> +{" "}
-              <code className="font-mono">uid</code>), and these Incidents do not carry
-              one. Grouping on namespace and name alone would merge unrelated Incidents.
-            </span>
-          )}
+              Collapse repeats
+            </Button>
+            {!groupable && items.length > 0 && (
+              <details className="text-xs text-muted-foreground">
+                <summary id="collapse-repeats-note" className="cursor-pointer">Why unavailable?</summary>
+                <p className="mt-1 max-w-prose">
+                  Collapse repeats is unavailable on this page.{" "}
+                  {items.some(hasStableEntityIdentity)
+                    ? "There are no consecutive re-fires of the same alert and severity from the same source on a stable entity."
+                    : "Grouping needs a graph entity ID or a Kubernetes cluster ID and UID."}
+                </p>
+              </details>
+            )}
+          </div>
         </div>
-        <IncidentFilters value={filters} onChange={applyFilters} />
+        <div id="list-quick-filters" className={showFilters ? "block" : "hidden lg:block"}>
+          <div className="flex flex-wrap items-center gap-1.5">
+            {QUICK_FILTERS.map((filter) => (
+              <Button
+                key={filter.id}
+                type="button"
+                variant={quickFilterId === filter.id ? "secondary" : "outline"}
+                size="sm"
+                aria-pressed={quickFilterId === filter.id}
+                className="aria-pressed:border-ring aria-pressed:text-primary"
+                title={filter.description}
+                onClick={() => toggleQuickFilter(filter)}
+              >
+                {filter.label}
+              </Button>
+            ))}
+          </div>
+        </div>
       </Card>
 
       <Card>
         {isLoading ? (
           <IncidentTableSkeleton />
-        ) : items.length === 0 ? (
+        ) : error && !isStale ? null : items.length === 0 ? (
           <div className="p-4">
             {hasFilters ? (
               <EmptyState
@@ -226,27 +305,28 @@ export function IncidentListView() {
             )}
           </div>
         ) : (
-          <>
-            <IncidentTable
-              items={items}
-              selectedId={selectedId}
-              onSelect={setSelectedId}
-              collapseRepeats={collapseRepeats && groupable}
-            />
-            <CursorPagination
-              page={cursorStack.length}
-              loadedCount={items.length}
-              hasPrevious={cursorStack.length > 1}
-              hasNext={Boolean(data?.next_cursor)}
-              disabled={isFetching}
-              onPrevious={() => setCursorStack((stack) => stack.slice(0, -1))}
-              onNext={() =>
-                setCursorStack((stack) =>
-                  data?.next_cursor ? [...stack, data.next_cursor] : stack,
-                )
-              }
-            />
-          </>
+          <IncidentTable
+            order={order}
+            items={items}
+            selectedId={selectedId}
+            onSelect={setSelectedId}
+            collapseRepeats={collapseRepeats && groupable}
+          />
+        )}
+        {!isLoading && data && (
+          <CursorPagination
+            page={cursorStack.length}
+            loadedCount={items.length}
+            hasPrevious={cursorStack.length > 1}
+            hasNext={Boolean(data?.next_cursor)}
+            disabled={isFetching}
+            onPrevious={() => setCursorStack((stack) => stack.slice(0, -1))}
+            onNext={() =>
+              setCursorStack((stack) =>
+                data?.next_cursor ? [...stack, data.next_cursor] : stack,
+              )
+            }
+          />
         )}
       </Card>
     </div>

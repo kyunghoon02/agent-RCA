@@ -16,6 +16,7 @@ from ..sli import (
     SLI_ASSESSMENT_VERSION,
     SLI_ENTRYPOINT_FEATURE_SET,
     SLI_KINDS,
+    UNOBSERVED_REASONS,
     SLIAssessmentPolicy,
     SLIAssessmentRequest,
     compare_sli,
@@ -219,10 +220,9 @@ class PrometheusAPIFeatureProvider:
 
         deadline = time.monotonic() + request.timeout_seconds
         cache: Dict[Tuple[str, APIRef], _SeriesObservation] = {}
-        drafts = []
-        partial_reasons = []
+        observations = {}
         for edge in selected:
-            required = {
+            observations[edge.edge_id] = {
                 "parent_failure": self._query(
                     "failure_rate", edge.parent, request, deadline, cache
                 ),
@@ -241,11 +241,19 @@ class PrometheusAPIFeatureProvider:
                     "latency_baseline", edge.child, request, deadline, cache
                 ),
             }
-            draft, edge_partial = self._edge_draft(edge, required, request)
+        drafts = []
+        partial_reasons = []
+        # Every series is read by now, so each can be told from a delay of them all.
+        for edge in selected:
+            draft, edge_partial = self._edge_draft(
+                edge, observations[edge.edge_id], request
+            )
             if self._sli is not None:
                 facts = self._sli_facts(self._sli, edge, request, deadline, cache)
                 draft = replace(
-                    draft, facts={**draft.facts, "sli_assessment": facts}
+                    draft,
+                    facts={**draft.facts, "sli_assessment": facts},
+                    summary=draft.summary + _unobserved_summary(edge.child, facts),
                 )
             drafts.append(draft)
             partial_reasons.extend(edge_partial)
@@ -329,6 +337,20 @@ class PrometheusAPIFeatureProvider:
     ) -> Dict[str, Any]:
         """Compare entrypoint and child SLIs; all series are already budgeted."""
 
+        # The baseline query reads an earlier time and would hide a delay.
+        available_until = (
+            max(
+                (
+                    max(item.samples)
+                    for (metric, _), item in cache.items()
+                    if metric != "latency_baseline" and item.samples
+                ),
+                default=None,
+            )
+            if edge is not None
+            else None
+        )
+
         def compare(api: APIRef, kind: str) -> Tuple[_SeriesObservation, Dict[str, Any]]:
             series = self._query(kind, api, request, deadline, cache)
             traffic = self._query("qps", api, request, deadline, cache)
@@ -342,6 +364,7 @@ class PrometheusAPIFeatureProvider:
                 step_seconds=self._query_spec.step_seconds,
                 policy=sli.policy,
                 truncated=series.truncated or traffic.truncated,
+                available_until=available_until,
             )
 
         source_series, source = compare(sli.source, sli.sli_kind)
@@ -687,6 +710,23 @@ class PrometheusAPIFeatureProvider:
             completeness=0.0,
             confidence=1.0,
         )
+
+
+def _unobserved_summary(child: APIRef, assessment: Mapping[str, Any]) -> str:
+    """Warn whoever reads only the summary that a quiet child was not normal."""
+
+    reasons = [
+        f"{kind}: {text}"
+        for kind, comparison in assessment["child"].items()
+        for code, text in UNOBSERVED_REASONS.items()
+        if code in comparison["reason_codes"]
+    ]
+    if not reasons:
+        return ""
+    return (
+        f" {child.key} cannot be judged normal or faulty ({'; '.join(reasons)}); "
+        "the loss itself does not prove a cause."
+    )
 
 
 def _timestamp(value: str) -> float:
