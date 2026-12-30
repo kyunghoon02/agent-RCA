@@ -3,11 +3,14 @@ from __future__ import annotations
 import hashlib
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
+from incident_platform.errors import KnowledgeRepositoryError
 from incident_platform.knowledge import ReferenceDocument, SemanticSearchCandidate
 from incident_platform.vector_knowledge import (
     KnowledgeVectorPolicy,
     PostgreSQLVectorKnowledgeIndex,
+    QueryEmbeddingCache,
     chunk_markdown,
 )
 
@@ -20,7 +23,11 @@ class StaticEmbeddingProvider:
     model_name = "fixture-embedding-1536"
     dimensions = 1536
 
+    def __init__(self):
+        self.requests = []
+
     def embed(self, texts):
+        self.requests.append(tuple(texts))
         return tuple(
             tuple([float(index + 1)] + [0.0] * 1535)
             for index, _ in enumerate(texts)
@@ -124,13 +131,15 @@ class VectorKnowledgeTests(unittest.TestCase):
         )
 
         self.assertEqual(hits[0].score, 0.87)
-        statement, parameters = cursor.calls[0]
+        # The first call asks whether any candidate has a vector at all.
+        self.assertEqual(len(cursor.calls), 2)
+        statement, parameters = cursor.calls[1]
         self.assertIn("jsonb_to_recordset(%s::jsonb)", statement)
         self.assertIn("<=> %s::vector", statement)
         self.assertNotIn("pod memory pressure", statement)
         self.assertIn(item.metadata["reference_document_id"], parameters[0])
         self.assertEqual(parameters[2], StaticEmbeddingProvider.model_name)
-        self.assertEqual(parameters[3], 5)
+        self.assertEqual(parameters[3:], (1536, 5))
 
     def test_vector_sync_replaces_only_current_model_document_rows(self) -> None:
         item = document("A short bounded runbook")
@@ -148,14 +157,90 @@ class VectorKnowledgeTests(unittest.TestCase):
 
         self.assertEqual(result.documents, 1)
         self.assertEqual(result.chunks, 1)
-        self.assertEqual(len(cursor.calls), 2)
-        delete_statement, delete_parameters = cursor.calls[0]
-        insert_statement, insert_parameters = cursor.calls[1]
+        self.assertEqual(result.embedded_chunks, 1)
+        self.assertEqual(len(cursor.calls), 4)
+        delete_statement, delete_parameters = cursor.calls[2]
+        insert_statement, insert_parameters = cursor.calls[3]
         self.assertIn("DELETE FROM operational_knowledge_chunks", delete_statement)
         self.assertEqual(delete_parameters[0], item.metadata["reference_document_id"])
         self.assertIn("INSERT INTO operational_knowledge_chunks", insert_statement)
         self.assertEqual(insert_parameters[1], item.metadata["content_hash"])
         self.assertTrue(insert_parameters[-1].startswith("["))
+
+    def test_no_candidate_or_no_stored_vector_sends_no_query(self) -> None:
+        provider = StaticEmbeddingProvider()
+        index = PostgreSQLVectorKnowledgeIndex(
+            lambda: RecordingConnection(RecordingCursor()), provider
+        )
+        item = document("A bounded runbook").metadata
+        candidate = SemanticSearchCandidate(
+            item["reference_document_id"], item["content_hash"]
+        )
+
+        self.assertEqual(index.search("query", candidates=(), limit=5), ())
+        self.assertEqual(index.search("query", candidates=(candidate,), limit=5), ())
+        self.assertEqual(provider.requests, [])
+
+
+class QueryEmbeddingCacheTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.now = 0.0
+        self.provider = StaticEmbeddingProvider()
+
+    def index(self, cache, provider=None):
+        return PostgreSQLVectorKnowledgeIndex(
+            lambda: None, provider or self.provider, query_cache=cache
+        )
+
+    def cache(self, **bounds):
+        return QueryEmbeddingCache(clock=lambda: self.now, **bounds)
+
+    @staticmethod
+    def ask(index, *queries):
+        return [index.query_vector(query, has_vectors=lambda: True) for query in queries]
+
+    def test_an_exact_repeat_is_free_until_it_expires(self) -> None:
+        index = self.index(self.cache(ttl_seconds=10))
+        first, second = self.ask(index, "slow pool", "slow pool")
+        self.assertEqual(first, second)
+        self.assertEqual(self.provider.requests, [("slow pool",)])
+        self.ask(index, "Slow pool")
+        self.assertEqual(len(self.provider.requests), 2)
+        self.now = 10.0
+        self.ask(index, "slow pool")
+        self.assertEqual(len(self.provider.requests), 3)
+
+    def test_the_least_recently_used_entry_is_dropped(self) -> None:
+        index = self.index(self.cache(max_entries=2))
+        self.ask(index, "a", "b", "a", "c", "a", "b")
+        self.assertEqual(
+            [request[0] for request in self.provider.requests], ["a", "b", "c", "b"]
+        )
+
+    def test_models_dimensions_and_instances_are_isolated(self) -> None:
+        cache = self.cache()
+        other_model = StaticEmbeddingProvider()
+        other_model.model_name = "another-model"
+        other_size = StaticEmbeddingProvider()
+        other_size.dimensions = 8
+        self.ask(self.index(cache), "query")
+        self.ask(self.index(cache, other_model), "query")
+        self.assertEqual(len(other_model.requests), 1)
+        self.assertIsNone(cache.get(other_size, "query"))
+        self.ask(self.index(self.cache()), "query")
+        self.assertEqual(len(self.provider.requests), 2)
+
+    def test_a_failure_is_not_cached_and_the_text_is_not_kept(self) -> None:
+        cache = self.cache()
+        index = self.index(cache)
+        with patch.object(
+            self.provider, "embed", side_effect=KnowledgeRepositoryError("down")
+        ), self.assertRaises(KnowledgeRepositoryError):
+            self.ask(index, "private words")
+        self.assertEqual(len(cache._entries), 0)
+        self.ask(index, "private words")
+        self.assertEqual(len(self.provider.requests), 1)
+        self.assertNotIn("private words", repr(vars(cache)))
 
 
 if __name__ == "__main__":

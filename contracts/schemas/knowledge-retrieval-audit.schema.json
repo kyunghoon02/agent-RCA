@@ -66,6 +66,18 @@
         "INDEX_BUDGET_EXCEEDED"
       ]
     },
+    "degraded_reasons": {
+      "description": "Present when a part of the search was unavailable and the rest still ran.",
+      "type": "array",
+      "items": {
+        "enum": [
+          "SEMANTIC_INDEX_UNAVAILABLE",
+          "INCIDENT_MEMORY_UNAVAILABLE"
+        ]
+      },
+      "minItems": 1,
+      "uniqueItems": true
+    },
     "requested_at": {
       "type": "string",
       "format": "date-time"

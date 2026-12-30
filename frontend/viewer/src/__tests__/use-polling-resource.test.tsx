@@ -127,4 +127,21 @@ describe("usePollingResource", () => {
     expect(fetcher).toHaveBeenCalledTimes(1);
     expect(result.current.data).toBe("payload");
   });
+
+  it("supersedes a pending poll on manual refresh and ignores its late response", async () => {
+    let finishFirst!: (payload: string) => void;
+    const fetcher = vi.fn<(signal: AbortSignal) => Promise<string>>()
+      .mockImplementationOnce(() => new Promise((resolve) => { finishFirst = resolve; }))
+      .mockResolvedValueOnce("current");
+    const { result } = renderHook(() =>
+      usePollingResource({ fetcher, fetchKey: "detail", intervalMs: 0 }),
+    );
+
+    act(() => result.current.refresh());
+    await flush();
+    expect(fetcher.mock.calls[0][0].aborted).toBe(true);
+    await act(async () => finishFirst("superseded"));
+    expect(result.current.data).toBe("current");
+    expect(result.current.isFetching).toBe(false);
+  });
 });

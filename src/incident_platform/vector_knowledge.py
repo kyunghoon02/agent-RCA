@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
-import math
+import threading
+from collections import OrderedDict
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Iterator, List, Optional, Protocol, Sequence, Tuple
+from time import monotonic
+from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
 
+from .embeddings import SUPPORTED_DIMENSIONS, EmbeddingProvider, validate_vector
 from .errors import ContractViolation, KnowledgeRepositoryError
 from .knowledge import (
     ReferenceDocument,
@@ -21,16 +25,6 @@ ConnectionFactory = Callable[[], Any]
 DEFAULT_VECTOR_MIGRATIONS_DIR = (
     Path(__file__).resolve().parents[2] / "db" / "vector_migrations"
 )
-
-
-class EmbeddingProvider(Protocol):
-    """Provider-neutral embedding boundary used by sync and query paths."""
-
-    model_name: str
-    dimensions: int
-
-    def embed(self, texts: Sequence[str]) -> Tuple[Tuple[float, ...], ...]:
-        ...
 
 
 @dataclass(frozen=True)
@@ -62,53 +56,69 @@ class KnowledgeVectorSyncResult:
     chunks: int
     embedding_model: str
     dimensions: int
+    unchanged_documents: int = 0
+    embedded_chunks: int = 0
+    reused_chunks: int = 0
 
 
-class OpenAIEmbeddingProvider:
-    """Lazy OpenAI embeddings adapter; credentials remain environment-owned."""
+@dataclass(frozen=True)
+class _PreparedChunk:
+    index: int
+    text: str
+    embedded_text: str
+    embedded_text_hash: str
+
+
+_PreparedDocuments = Dict[str, Tuple[ReferenceDocument, Tuple[_PreparedChunk, ...]]]
+
+
+class QueryEmbeddingCache:
+    """Bounded in-memory query vectors, so a repeated query costs no request.
+
+    Only the vector is kept, under a digest of the model, dimensions and exact
+    text. Search results are never kept: review status and scope are read from
+    PostgreSQL on every retrieval. A failed request leaves no entry.
+    """
 
     def __init__(
         self,
         *,
-        client: Optional[Any] = None,
-        model_name: str = "text-embedding-3-small",
-        dimensions: int = 1_536,
+        max_entries: int = 256,
+        ttl_seconds: float = 900.0,
+        clock: Callable[[], float] = monotonic,
     ) -> None:
-        if not model_name.strip():
-            raise ValueError("embedding model name must be non-empty")
-        if dimensions != 1_536:
-            raise ValueError("pgvector migration currently fixes embeddings at 1536")
-        if client is None:
-            try:
-                from openai import OpenAI
-            except ImportError as error:
-                raise RuntimeError("openai package is required for live embeddings") from error
-            client = OpenAI()
-        self._client = client
-        self.model_name = model_name
-        self.dimensions = dimensions
+        if not 1 <= max_entries <= 10_000 or not 0 < ttl_seconds <= 86_400:
+            raise ValueError("query embedding cache bounds are invalid")
+        self._max_entries = max_entries
+        self._ttl_seconds = ttl_seconds
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._entries: "OrderedDict[str, Tuple[float, str]]" = OrderedDict()
 
-    def embed(self, texts: Sequence[str]) -> Tuple[Tuple[float, ...], ...]:
-        normalized = tuple(text for text in texts if isinstance(text, str) and text.strip())
-        if len(normalized) != len(texts) or not normalized:
-            raise ContractViolation("embedding input must contain non-empty strings")
-        try:
-            response = self._client.embeddings.create(
-                model=self.model_name,
-                input=list(normalized),
-                dimensions=self.dimensions,
-            )
-        except Exception as error:
-            raise KnowledgeRepositoryError("embedding provider request failed") from error
-        rows = sorted(response.data, key=lambda item: item.index)
-        if [row.index for row in rows] != list(range(len(normalized))):
-            raise KnowledgeRepositoryError("embedding provider returned invalid indexes")
-        vectors = tuple(tuple(float(value) for value in row.embedding) for row in rows)
-        if len(vectors) != len(normalized):
-            raise KnowledgeRepositoryError("embedding provider returned an incomplete batch")
-        for vector in vectors:
-            _validate_vector(vector, self.dimensions)
-        return vectors
+    @staticmethod
+    def _key(provider: EmbeddingProvider, text: str) -> str:
+        identity = json.dumps([provider.model_name, provider.dimensions, text])
+        return hashlib.sha256(identity.encode("utf-8")).hexdigest()
+
+    def get(self, provider: EmbeddingProvider, text: str) -> Optional[str]:
+        key = self._key(provider, text)
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is None:
+                return None
+            if self._clock() - entry[0] >= self._ttl_seconds:
+                del self._entries[key]
+                return None
+            self._entries.move_to_end(key)
+            return entry[1]
+
+    def put(self, provider: EmbeddingProvider, text: str, vector: str) -> None:
+        key = self._key(provider, text)
+        with self._lock:
+            self._entries[key] = (self._clock(), vector)
+            self._entries.move_to_end(key)
+            while len(self._entries) > self._max_entries:
+                self._entries.popitem(last=False)
 
 
 @contextmanager
@@ -208,91 +218,228 @@ class PostgreSQLVectorKnowledgeIndex:
         embedding_provider: EmbeddingProvider,
         *,
         policy: Optional[KnowledgeVectorPolicy] = None,
+        query_cache: Optional[QueryEmbeddingCache] = None,
     ) -> None:
-        if embedding_provider.dimensions != 1_536:
-            raise ValueError("pgvector migration currently fixes embeddings at 1536")
+        if embedding_provider.dimensions not in SUPPORTED_DIMENSIONS:
+            raise ValueError("embedding dimensions are not supported by the index")
         self._connection_factory = connection_factory
         self._embedding_provider = embedding_provider
         self._policy = policy or KnowledgeVectorPolicy()
+        self._query_cache = query_cache
+
+    @property
+    def embedding_model(self) -> str:
+        return self._embedding_provider.model_name
+
+    @property
+    def dimensions(self) -> int:
+        return self._embedding_provider.dimensions
+
+    def query_vector(
+        self, query_text: str, *, has_vectors: Callable[[], bool]
+    ) -> Optional[str]:
+        """Return the query vector, or None when there is nothing to compare.
+
+        ``has_vectors`` is asked before a request, so a corpus or scope that was
+        never synced costs nothing.
+        """
+
+        provider = self._embedding_provider
+        if self._query_cache is not None:
+            cached = self._query_cache.get(provider, query_text)
+            if cached is not None:
+                return cached
+        if not has_vectors():
+            return None
+        vector = _vector_literal(
+            provider.embed((query_text,))[0], provider.dimensions
+        )
+        if self._query_cache is not None:
+            self._query_cache.put(provider, query_text, vector)
+        return vector
 
     def sync_documents(
         self,
         documents: Sequence[ReferenceDocument],
     ) -> KnowledgeVectorSyncResult:
-        """Atomically replace current-model chunks for each hash-verified document."""
+        """Embed only what changed and atomically replace the changed documents.
 
-        prepared: List[Tuple[ReferenceDocument, int, str, str]] = []
-        for document in documents:
-            chunks = chunk_markdown(
-                document.content,
-                max_characters=self._policy.max_chunk_characters,
-                overlap_characters=self._policy.chunk_overlap_characters,
+        A document is unchanged when its stored rows for this model are exactly
+        the expected ones: same hash, version, chunk texts and embedded titles,
+        with none missing or left over.
+        """
+
+        prepared: _PreparedDocuments = {
+            document.metadata["reference_document_id"]: (
+                document,
+                self._prepare_chunks(document),
             )
-            if len(chunks) > self._policy.max_chunks_per_document:
-                raise KnowledgeRepositoryError(
-                    "Knowledge document exceeds its chunk budget"
-                )
-            title = document.metadata["title"]
-            for index, chunk in enumerate(chunks):
-                prepared.append((document, index, chunk, f"{title}\n\n{chunk}"))
-        if len(prepared) > self._policy.max_total_chunks:
+            for document in documents
+        }
+        if len(prepared) != len(documents):
+            raise ContractViolation("Knowledge documents to sync must be unique")
+        total = sum(len(chunks) for _, chunks in prepared.values())
+        if total > self._policy.max_total_chunks:
             raise KnowledgeRepositoryError("Knowledge corpus exceeds its chunk budget")
 
-        vectors: List[Tuple[float, ...]] = []
+        changed = self._changed_documents(prepared)
+        wanted = {
+            chunk.embedded_text_hash: chunk
+            for _, chunks in changed.values()
+            for chunk in chunks
+        }
+        vectors = self._stored_vectors(sorted(changed), wanted)
+        missing = [chunk for key, chunk in wanted.items() if key not in vectors]
         batch_size = self._policy.max_embedding_batch_size
-        for offset in range(0, len(prepared), batch_size):
-            texts = [item[3] for item in prepared[offset : offset + batch_size]]
-            vectors.extend(self._embedding_provider.embed(texts))
-        if len(vectors) != len(prepared):
-            raise KnowledgeRepositoryError("embedding count does not match chunk count")
+        for offset in range(0, len(missing), batch_size):
+            batch = missing[offset : offset + batch_size]
+            embedded = self._embedding_provider.embed(
+                [chunk.embedded_text for chunk in batch]
+            )
+            if len(embedded) != len(batch):
+                raise KnowledgeRepositoryError(
+                    "embedding count does not match chunk count"
+                )
+            for chunk, vector in zip(batch, embedded):
+                vectors[chunk.embedded_text_hash] = _vector_literal(
+                    vector, self._embedding_provider.dimensions
+                )
+        if changed:
+            self._replace_documents(changed, vectors)
+        changed_chunks = sum(len(chunks) for _, chunks in changed.values())
+        return KnowledgeVectorSyncResult(
+            documents=len(documents),
+            chunks=total,
+            embedding_model=self.embedding_model,
+            dimensions=self.dimensions,
+            unchanged_documents=len(documents) - len(changed),
+            embedded_chunks=len(missing),
+            reused_chunks=changed_chunks - len(missing),
+        )
 
+    def _prepare_chunks(
+        self, document: ReferenceDocument
+    ) -> Tuple[_PreparedChunk, ...]:
+        chunks = chunk_markdown(
+            document.content,
+            max_characters=self._policy.max_chunk_characters,
+            overlap_characters=self._policy.chunk_overlap_characters,
+        )
+        if len(chunks) > self._policy.max_chunks_per_document:
+            raise KnowledgeRepositoryError("Knowledge document exceeds its chunk budget")
+        prepared = []
+        for index, chunk in enumerate(chunks):
+            text = f"{document.metadata['title']}\n\n{chunk}"
+            digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+            prepared.append(_PreparedChunk(index, chunk, text, f"sha256:{digest}"))
+        return tuple(prepared)
+
+    def _changed_documents(self, prepared: _PreparedDocuments) -> _PreparedDocuments:
+        stored: Dict[str, set] = {}
+        for row in self._fetch(
+            """
+            SELECT reference_document_id, content_hash, document_version,
+                   chunk_index, chunk_text, embedded_text_hash,
+                   embedding_dimensions
+            FROM operational_knowledge_chunks
+            WHERE reference_document_id = ANY(%s) AND embedding_model = %s
+            """,
+            (sorted(prepared), self.embedding_model),
+        ):
+            stored.setdefault(row[0], set()).add(tuple(row[1:]))
+        return {
+            reference_id: (document, chunks)
+            for reference_id, (document, chunks) in prepared.items()
+            if stored.get(reference_id)
+            != {
+                (
+                    document.metadata["content_hash"],
+                    document.metadata["version"],
+                    chunk.index,
+                    chunk.text,
+                    chunk.embedded_text_hash,
+                    self.dimensions,
+                )
+                for chunk in chunks
+            }
+        }
+
+    def _stored_vectors(
+        self, reference_ids: Sequence[str], wanted: Dict[str, _PreparedChunk]
+    ) -> Dict[str, str]:
+        """Vectors of chunks that a changed document still contains unchanged."""
+
+        if not reference_ids:
+            return {}
+        return {
+            row[0]: str(row[2])
+            for row in self._fetch(
+                """
+                SELECT embedded_text_hash, chunk_text, embedding::text
+                FROM operational_knowledge_chunks
+                WHERE reference_document_id = ANY(%s)
+                  AND embedding_model = %s
+                  AND embedding_dimensions = %s
+                  AND embedded_text_hash = ANY(%s)
+                """,
+                (
+                    list(reference_ids),
+                    self.embedding_model,
+                    self.dimensions,
+                    sorted(wanted),
+                ),
+            )
+            if wanted[row[0]].text == row[1]
+        }
+
+    def _fetch(self, statement: str, parameters: Tuple[Any, ...]) -> List[Any]:
         try:
             with _connection(self._connection_factory) as connection:
                 with connection.cursor() as cursor:
-                    for document in documents:
-                        metadata = document.metadata
+                    cursor.execute(statement, parameters)
+                    return cursor.fetchall()
+        except Exception as error:
+            raise KnowledgeRepositoryError("pgvector Knowledge read failed") from error
+
+    def _replace_documents(
+        self, changed: _PreparedDocuments, vectors: Dict[str, str]
+    ) -> None:
+        try:
+            with _connection(self._connection_factory) as connection:
+                with connection.cursor() as cursor:
+                    for reference_id, (document, chunks) in changed.items():
                         cursor.execute(
                             """
                             DELETE FROM operational_knowledge_chunks
                             WHERE reference_document_id = %s
                               AND embedding_model = %s
                             """,
-                            (
-                                metadata["reference_document_id"],
-                                self._embedding_provider.model_name,
-                            ),
+                            (reference_id, self.embedding_model),
                         )
-                    for (document, chunk_index, chunk, _), vector in zip(
-                        prepared, vectors
-                    ):
-                        metadata = document.metadata
-                        cursor.execute(
-                            """
-                            INSERT INTO operational_knowledge_chunks (
-                                reference_document_id, content_hash, document_version,
-                                chunk_index, chunk_text, embedding_model, embedding
-                            ) VALUES (%s, %s, %s, %s, %s, %s, %s::vector)
-                            """,
-                            (
-                                metadata["reference_document_id"],
-                                metadata["content_hash"],
-                                metadata["version"],
-                                chunk_index,
-                                chunk,
-                                self._embedding_provider.model_name,
-                                _vector_literal(vector, self._embedding_provider.dimensions),
-                            ),
-                        )
-        except KnowledgeRepositoryError:
-            raise
+                        for chunk in chunks:
+                            cursor.execute(
+                                """
+                                INSERT INTO operational_knowledge_chunks (
+                                    reference_document_id, content_hash,
+                                    document_version, chunk_index, chunk_text,
+                                    embedding_model, embedded_text_hash,
+                                    embedding_dimensions, embedding
+                                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s::vector)
+                                """,
+                                (
+                                    reference_id,
+                                    document.metadata["content_hash"],
+                                    document.metadata["version"],
+                                    chunk.index,
+                                    chunk.text,
+                                    self.embedding_model,
+                                    chunk.embedded_text_hash,
+                                    self.dimensions,
+                                    vectors[chunk.embedded_text_hash],
+                                ),
+                            )
         except Exception as error:
             raise KnowledgeRepositoryError("pgvector Knowledge sync failed") from error
-        return KnowledgeVectorSyncResult(
-            documents=len(documents),
-            chunks=len(prepared),
-            embedding_model=self._embedding_provider.model_name,
-            dimensions=self._embedding_provider.dimensions,
-        )
 
     def search(
         self,
@@ -318,11 +465,27 @@ class PostgreSQLVectorKnowledgeIndex:
         ]
         if len({item["reference_document_id"] for item in identities}) != len(identities):
             raise ContractViolation("semantic Knowledge candidates must be unique")
-        query_vector = self._embedding_provider.embed((query_text,))[0]
-        vector_literal = _vector_literal(
-            query_vector,
-            self._embedding_provider.dimensions,
+        payload = json.dumps(identities, sort_keys=True)
+        vector_literal = self.query_vector(
+            query_text,
+            has_vectors=lambda: bool(
+                self._fetch(
+                    """
+                    SELECT 1
+                    FROM operational_knowledge_chunks AS chunk
+                    JOIN jsonb_to_recordset(%s::jsonb) AS candidate(
+                        reference_document_id TEXT, content_hash TEXT
+                    ) USING (reference_document_id, content_hash)
+                    WHERE chunk.embedding_model = %s
+                      AND chunk.embedding_dimensions = %s
+                    LIMIT 1
+                    """,
+                    (payload, self.embedding_model, self.dimensions),
+                )
+            ),
         )
+        if vector_literal is None:
+            return ()
         try:
             with _connection(self._connection_factory) as connection:
                 with connection.cursor() as cursor:
@@ -343,14 +506,16 @@ class PostgreSQLVectorKnowledgeIndex:
                           ON candidate.reference_document_id = chunk.reference_document_id
                          AND candidate.content_hash = chunk.content_hash
                         WHERE chunk.embedding_model = %s
+                          AND chunk.embedding_dimensions = %s
                         GROUP BY chunk.reference_document_id, chunk.content_hash
                         ORDER BY score DESC, chunk.reference_document_id
                         LIMIT %s
                         """,
                         (
-                            json.dumps(identities, sort_keys=True),
+                            payload,
                             vector_literal,
-                            self._embedding_provider.model_name,
+                            self.embedding_model,
+                            self.dimensions,
                             limit,
                         ),
                     )
@@ -367,15 +532,6 @@ class PostgreSQLVectorKnowledgeIndex:
         )
 
 
-def _validate_vector(vector: Sequence[float], dimensions: int) -> None:
-    if len(vector) != dimensions:
-        raise KnowledgeRepositoryError(
-            f"embedding dimension mismatch: expected {dimensions}, got {len(vector)}"
-        )
-    if any(not math.isfinite(float(value)) for value in vector):
-        raise KnowledgeRepositoryError("embedding contains a non-finite value")
-
-
 def _vector_literal(vector: Sequence[float], dimensions: int) -> str:
-    _validate_vector(vector, dimensions)
+    validate_vector(vector, dimensions)
     return "[" + ",".join(format(float(value), ".9g") for value in vector) + "]"

@@ -9,6 +9,7 @@ import logging
 import math
 import os
 import re
+import sys
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
@@ -45,9 +46,19 @@ from .fault_localization import (
     model_view as localization_model_view,
     propagation_localization,
 )
-from .knowledge import BoundedKnowledgeRetriever, KnowledgeRetrievalRun
+from .knowledge import (
+    OPERATIONAL_DOCUMENT_TYPES,
+    PAST_INCIDENT_TYPE,
+    BoundedKnowledgeRetriever,
+    KnowledgeRetrievalRun,
+    PastIncidentScope,
+)
 from .proof_binding import bound_root_proof
-from .reporting import render_markdown
+from .reporting import (
+    attach_past_incidents,
+    render_markdown,
+    reported_past_incidents,
+)
 from .repository import IncidentRepository, context_evidence_ids
 from .root_cause_taxonomy import ROOT_CAUSE_IDS, RootCauseId
 from .service_changes import is_change_evidence
@@ -244,6 +255,16 @@ class AgentRCAPolicy:
 
 def _canonical_json(value: Any) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+
+
+def _model_json(value: Any) -> str:
+    rendered = json.dumps(
+        value, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+    )
+    if rendered.isascii():
+        return rendered
+    # Preserve lone surrogate escapes accepted by the previous ASCII encoder.
+    return rendered.encode("utf-8", errors="backslashreplace").decode("utf-8")
 
 
 def _content_hash(value: Any) -> str:
@@ -626,9 +647,12 @@ class AgentToolRuntime:
     attempted_tool_calls: int = 0
 
     def inspect_candidate(self, candidate_ref: str) -> str:
+        return _model_json(self._inspect_candidate(candidate_ref))
+
+    def _inspect_candidate(self, candidate_ref: str) -> Dict[str, Any]:
         self.attempted_tool_calls += 1
         if self.attempted_tool_calls > self.max_tool_calls:
-            return _canonical_json({"status": "BUDGET_EXHAUSTED"})
+            return {"status": "BUDGET_EXHAUSTED"}
         evidence_id = self.evidence_id_by_candidate_ref.get(candidate_ref)
         if evidence_id is None or evidence_id not in self.context_evidence_ids:
             return self._record("inspect_evidence", candidate_ref, "DENIED", {})
@@ -648,16 +672,19 @@ class AgentToolRuntime:
         if self.attempted_tool_calls > self.max_tool_calls:
             return _canonical_json({"status": "BUDGET_EXHAUSTED"})
         if evidence_id not in self.context_evidence_ids:
-            return self._record("inspect_evidence", evidence_id, "DENIED", {})
+            return _model_json(
+                self._record("inspect_evidence", evidence_id, "DENIED", {})
+            )
         item = self.evidence_by_id.get(evidence_id)
         if item is None:
-            return self._record("inspect_evidence", evidence_id, "NOT_FOUND", {})
+            return _model_json(
+                self._record("inspect_evidence", evidence_id, "NOT_FOUND", {})
+            )
         self.inspected_evidence_ids.add(evidence_id)
-        return self._record(
-            "inspect_evidence",
-            evidence_id,
-            "SUCCEEDED",
-            _model_evidence_payload(item),
+        return _model_json(
+            self._record(
+                "inspect_evidence", evidence_id, "SUCCEEDED", _model_evidence_payload(item)
+            )
         )
 
     def inspect_reference(self, reference_document_id: str) -> str:
@@ -666,21 +693,20 @@ class AgentToolRuntime:
             return _canonical_json({"status": "BUDGET_EXHAUSTED"})
         item = self.reference_by_id.get(reference_document_id)
         if item is None:
-            return self._record(
-                "inspect_reference", reference_document_id, "DENIED", {}
+            return _model_json(
+                self._record("inspect_reference", reference_document_id, "DENIED", {})
             )
         self.inspected_reference_ids.add(reference_document_id)
-        return self._record(
-            "inspect_reference", reference_document_id, "SUCCEEDED", item
+        return _model_json(
+            self._record("inspect_reference", reference_document_id, "SUCCEEDED", item)
         )
 
     def _record(
         self, tool_name: str, requested_id: str, status: str, payload: Any
-    ) -> str:
+    ) -> Dict[str, Any]:
         if len(self.tool_events) >= self.max_tool_calls:
-            result = {"status": "BUDGET_EXHAUSTED"}
-            return _canonical_json(result)
-        result = {"status": status, "result": copy.deepcopy(payload)}
+            return {"status": "BUDGET_EXHAUSTED"}
+        result = {"status": status, "result": payload}
         self.tool_events.append(
             {
                 "sequence": len(self.tool_events) + 1,
@@ -690,7 +716,7 @@ class AgentToolRuntime:
                 "result_hash": _content_hash(result),
             }
         )
-        return _canonical_json(result)
+        return result
 
 
 class _InspectEvidenceInput(BaseModel):
@@ -755,7 +781,11 @@ _AGENT_TOOLS: Tuple[Dict[str, Any], ...] = (
 
 
 def _run_agent_tool(
-    runtime: AgentToolRuntime, name: str, tool_input: Any
+    runtime: AgentToolRuntime,
+    name: str,
+    tool_input: Any,
+    *,
+    compact_evidence_batch: bool = False,
 ) -> Tuple[str, bool]:
     """Run one tool call and return ``(result, is_error)``.
 
@@ -766,8 +796,11 @@ def _run_agent_tool(
     try:
         if name == "inspect_evidence":
             refs = _InspectEvidenceInput.model_validate(tool_input).candidate_refs
-            results = [json.loads(runtime.inspect_candidate(ref)) for ref in refs]
-            return _canonical_json({"results": results}), False
+            results = [runtime._inspect_candidate(ref) for ref in refs]
+            original = _model_json({"results": results})
+            if compact_evidence_batch:
+                return _compact_evidence_batch(results, original), False
+            return original, False
         if name == "inspect_reference":
             reference_id = _InspectReferenceInput.model_validate(
                 tool_input
@@ -776,6 +809,48 @@ def _run_agent_tool(
     except ValidationError:
         return _canonical_json({"status": "INVALID_INPUT"}), True
     return _canonical_json({"status": "UNKNOWN_TOOL"}), True
+
+
+def _compact_evidence_batch(results: List[Dict[str, Any]], original: str) -> str:
+    if len(results) < 2 or any(item["status"] != "SUCCEEDED" for item in results):
+        return original
+    payloads = [item["result"] for item in results]
+    scope_keys = ("incident_id", "subject", "window", "source")
+    scope = {key: payloads[0].get(key) for key in scope_keys}
+    if (
+        not isinstance(scope["subject"], dict) or not scope["subject"]
+        or not isinstance(scope["window"], dict) or not scope["window"]
+        or not isinstance(scope["source"], str) or not scope["source"]
+        or not isinstance(scope["incident_id"], str) or not scope["incident_id"]
+        or any(
+            not isinstance(payload.get("evidence_id"), str) or not payload["evidence_id"]
+            or not isinstance(payload.get("facts"), dict)
+            or any(
+                _canonical_json(payload.get(key)) != _canonical_json(value)
+                for key, value in scope.items()
+            )
+            for payload in payloads
+        )
+    ):
+        return original
+    shared = dict(scope)
+    for key in ("schema_version", "kind", "observed_at"):
+        if key in payloads[0] and all(
+            key in payload and _canonical_json(payload[key]) == _canonical_json(payloads[0][key])
+            for payload in payloads[1:]
+        ):
+            shared[key] = payloads[0][key]
+    candidate = _model_json({
+        "shared_evidence_fields": shared,
+        "instructions": "Apply shared_evidence_fields to each results[i].result in this batch.",
+        "results": [
+            {**item, "result": {key: value for key, value in payload.items() if key not in shared}}
+            for item, payload in zip(results, payloads, strict=True)
+        ],
+    })
+    if len(candidate.encode("utf-8")) < len(original.encode("utf-8")):
+        return candidate
+    return original
 
 
 def _korean_text(source: Mapping[str, Any], field_name: str) -> Dict[str, str]:
@@ -940,6 +1015,8 @@ class ClaudeMessagesRunner:
             {"role": "user", "content": _agent_input(invocation)}
         ]
         llm_calls = input_tokens = output_tokens = 0
+        compact_evidence_batch = os.getenv("AGENT_RCA_COMPACT_EVIDENCE_BATCH") == "1"
+        emit_token_usage = os.getenv("AGENT_RCA_LOG_TOKEN_USAGE") == "1"
 
         def model_run(draft: Mapping[str, Any]) -> AgentModelRun:
             return AgentModelRun(
@@ -966,12 +1043,26 @@ class ClaudeMessagesRunner:
             )
             llm_calls += 1
             usage = response.usage
-            input_tokens += (
-                int(usage.input_tokens or 0)
-                + int(usage.cache_creation_input_tokens or 0)
-                + int(usage.cache_read_input_tokens or 0)
-            )
-            output_tokens += int(usage.output_tokens or 0)
+            uncached = int(usage.input_tokens or 0)
+            cache_creation = int(usage.cache_creation_input_tokens or 0)
+            cache_read = int(usage.cache_read_input_tokens or 0)
+            turn_output = int(usage.output_tokens or 0)
+            input_tokens += uncached + cache_creation + cache_read
+            output_tokens += turn_output
+            usage_logger = logging.getLogger(__name__ + ".token_usage")
+            if emit_token_usage or usage_logger.isEnabledFor(logging.INFO):
+                event = _canonical_json({
+                        "event": "agent_rca_token_usage",
+                        "turn": llm_calls,
+                        "uncached_input_tokens": uncached,
+                        "cache_creation_input_tokens": cache_creation,
+                        "cache_read_input_tokens": cache_read,
+                        "output_tokens": turn_output,
+                })
+                if emit_token_usage:
+                    print(event, file=sys.stderr, flush=True)
+                else:
+                    usage_logger.info("%s", event)
 
             if response.stop_reason == "refusal":
                 raise AgentModelRefused("The model declined the request")
@@ -988,7 +1079,8 @@ class ClaudeMessagesRunner:
                 results = []
                 for call in tool_calls:
                     content, is_error = _run_agent_tool(
-                        invocation.tool_runtime, call.name, call.input
+                        invocation.tool_runtime, call.name, call.input,
+                        compact_evidence_batch=compact_evidence_batch,
                     )
                     result = {
                         "type": "tool_result",
@@ -1127,9 +1219,7 @@ def _agent_input(invocation: AgentInvocation) -> str:
     )
     package = {
         "task": "Produce an Evidence-gated RCA draft for this Incident.",
-        "investigation_view": copy.deepcopy(
-            dict(invocation.investigation_view.package)
-        ),
+        "investigation_view": dict(invocation.investigation_view.package),
         "operational_reference_catalog": reference_catalog,
         "symptom": dict(invocation.symptom),
         "fault_localization": localization_model_view(
@@ -1182,7 +1272,16 @@ def _agent_input(invocation: AgentInvocation) -> str:
             },
         },
     }
-    return _canonical_json(package)
+    if any(
+        item["document_type"] == PAST_INCIDENT_TYPE for item in invocation.references
+    ):
+        package["hard_rules"]["incident_memory_policy"] = {
+            "past_cases_are_not_current_evidence": True,
+            "past_cause_must_be_proven_again_by_current_evidence": True,
+            "use_only_to_choose_what_to_inspect_or_verify": True,
+            "failed_past_actions_must_not_be_suggested_as_proven": True,
+        }
+    return _model_json(package)
 
 
 class EvidenceGate:
@@ -1557,7 +1656,9 @@ class AgentRCAService:
             symptom, fault_localization = self._localize(
                 incident, context, evidence
             )
-            knowledge = self._retrieve(context, candidate_evidence, now)
+            knowledge = self._retrieve(
+                context, candidate_evidence, now, incident=incident
+            )
             tool_runtime = AgentToolRuntime(
                 context_evidence_ids=frozenset(candidate_ids),
                 evidence_by_id=candidate_by_id,
@@ -1614,6 +1715,7 @@ class AgentRCAService:
                 completed_at,
                 symptom=symptom,
                 fault_localization=fault_localization,
+                past_incidents=reported_past_incidents(knowledge.references),
             )
             markdown = render_markdown(report)
             self._repository.store_agent_run(audit)
@@ -1665,8 +1767,21 @@ class AgentRCAService:
         context: Mapping[str, Any],
         evidence: Sequence[Mapping[str, Any]],
         requested_at: datetime,
+        *,
+        incident: Mapping[str, Any],
     ) -> KnowledgeRetrievalRun:
         terms = []
+        document_types = OPERATIONAL_DOCUMENT_TYPES
+        scope = None
+        if self._retriever.searches_past_incidents:
+            # What was alerted on describes a past case better than collector names.
+            alert = incident["alert"]
+            words = " ".join(
+                (alert["name"], alert.get("annotations", {}).get("summary", ""))
+            ).split()
+            terms.extend(word[:80] for word in words[:8])
+            document_types = (*document_types, PAST_INCIDENT_TYPE)
+            scope = PastIncidentScope.from_incident(incident, context)
         for item in evidence:
             terms.extend((item["kind"], item["source"], item["subject"]["name"]))
             terms.extend(str(item["summary"]).split()[:4])
@@ -1677,14 +1792,13 @@ class AgentRCAService:
                 "kreq",
                 {"context_id": context["context_id"], "terms": query_terms},
             ),
-            allowed_document_types=(
-                "architecture", "service-catalog", "runbook", "slo", "tool-guide"
-            ),
+            allowed_document_types=document_types,
             query_terms=query_terms,
             top_k=5,
             character_budget=12_000,
-            timeout_seconds=2.0,
+            timeout_seconds=self._retriever.timeout_seconds,
             requested_at=requested_at,
+            past_incident_scope=scope,
         )
 
     def _build_audit(
@@ -1751,6 +1865,10 @@ class AgentRCAService:
             "cited_evidence_ids": sorted(cited_evidence),
             "cited_reference_document_ids": sorted(cited_references),
         }
+        if "degraded_reasons" in knowledge.audit:
+            audit["knowledge_degraded_reasons"] = list(
+                knowledge.audit["degraded_reasons"]
+            )
         if contract_failure is not None:
             audit["contract_failure"] = copy.deepcopy(dict(contract_failure))
         validate_contract("agent-run-audit.schema.json", audit)
@@ -1832,6 +1950,7 @@ class AgentRCAService:
         *,
         symptom: Optional[Mapping[str, str]] = None,
         fault_localization: Optional[Mapping[str, Any]] = None,
+        past_incidents: Sequence[Mapping[str, Any]] = (),
     ) -> Dict[str, Any]:
         entities = {
             entity["entity_id"]: copy.deepcopy(dict(entity))
@@ -1957,6 +2076,7 @@ class AgentRCAService:
         attach_localization(
             report, symptom or {"sli": "unspecified"}, fault_localization
         )
+        attach_past_incidents(report, past_incidents)
         validate_contract("rca-report.schema.json", report)
         return report
 

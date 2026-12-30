@@ -1,0 +1,83 @@
+{
+  "schema_version": "1.0.0",
+  "action_id": "act-27ffcfdd7fc665f52c2660a0",
+  "incident_id": "inc-55970bb5fd4c4b50d0d19496",
+  "verdict": "RECOVERED",
+  "reason_codes": [
+    "STABLE_PERIOD_NORMAL"
+  ],
+  "entrypoint": {
+    "cluster_id": "bookstore-prod",
+    "namespace": "bookstore",
+    "service": "storefront",
+    "operation": "POST /orders"
+  },
+  "performed_at": "2026-12-01T09:20:00Z",
+  "next_action_at": null,
+  "baseline_period": {
+    "start": "2026-12-01T08:35:00Z",
+    "end": "2026-12-01T08:55:00Z"
+  },
+  "observed_period": {
+    "start": "2026-12-01T09:25:00Z",
+    "end": "2026-12-01T09:35:00Z"
+  },
+  "signals": [
+    {
+      "kind": "failure_rate",
+      "unit": "ratio",
+      "status": "NORMAL",
+      "reason_codes": [
+        "NO_SUSTAINED_REGRESSION"
+      ],
+      "baseline_value": 0.001,
+      "observed_value": 0.001,
+      "threshold": 0.05,
+      "baseline_request_rate": 20.0,
+      "observed_request_rate": 20.0,
+      "baseline_samples": 80,
+      "observed_samples": 41,
+      "breaching_samples": 0,
+      "coverage": 1.0,
+      "last_breach_at": null
+    },
+    {
+      "kind": "latency",
+      "unit": "milliseconds",
+      "status": "NORMAL",
+      "reason_codes": [
+        "NO_SUSTAINED_REGRESSION"
+      ],
+      "baseline_value": 100.0,
+      "observed_value": 100.0,
+      "threshold": 150.0,
+      "baseline_request_rate": 20.0,
+      "observed_request_rate": 20.0,
+      "baseline_samples": 80,
+      "observed_samples": 41,
+      "breaching_samples": 0,
+      "coverage": 1.0,
+      "last_breach_at": null
+    }
+  ],
+  "policy": {
+    "stable_seconds": 600,
+    "maximum_seconds": 3600,
+    "settle_seconds": 300,
+    "baseline_seconds": 1200,
+    "onset_lead_seconds": 300,
+    "minimum_baseline_samples": 40,
+    "minimum_incident_samples": 4,
+    "minimum_coverage": 0.7,
+    "minimum_request_rate": 0.1,
+    "failure_rate_minimum": 0.05,
+    "failure_rate_minimum_increase": 0.03,
+    "latency_minimum_increase_milliseconds": 50,
+    "latency_minimum_increase_ratio": 0.5,
+    "association_minimum_correlation": 0.8,
+    "association_significance_alpha": 0.05,
+    "association_onset_tolerance_seconds": 30,
+    "association_tie_margin": 0.05
+  },
+  "causality_verified": false
+}

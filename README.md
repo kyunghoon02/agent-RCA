@@ -438,6 +438,12 @@ make validate-core
 
 CI는 임시 PostgreSQL 17.6에서 repository 통합 테스트와 Viewer 검색·pagination도 검증한다.
 로컬 통합 테스트는 별도 테스트 DB를 `POSTGRES_TEST_DSN`으로 지정할 때 실행한다.
+CI는 pgvector가 설치된 별도 DB에서 `make test-incident-memory`를 실행한다.
+로컬에서는 빈 테스트 DB를 `PGVECTOR_TEST_DSN`으로 지정한다. 실제 Ollama 모델까지
+검사하려면 [두 모델을 준비](knowledge/README.md#로컬-하이브리드-검색)하고
+`RUN_LOCAL_OLLAMA_TESTS=1`을 설정한다. CI에서는 이 검사만 생략한다.
+Go MCP 서버는 `mcp/`에서 `go vet ./...`, `go test -race ./...`와
+`CGO_ENABLED=0 go build .`로 검증한다.
 
 다른 서비스의 오류율·latency Alert를 연결하려면
 [Service Adapter Onboarding](config/examples/README.md)을 따른다. 어댑터 YAML 하나로 metric,
@@ -468,6 +474,7 @@ evaluation/          preregistration, scenario와 Ground Truth isolation policy
 frontend/viewer/     read-only Incident/RCA Viewer
 infra/terraform/     GCP VPC, IAM과 Compute Engine provisioning
 knowledge/           versioned operational reference와 retrieval index
+mcp/                 Go 기반 로컬 stdio MCP 서버 (Viewer API 읽기 전용)
 platform/            Kubernetes manifest와 Kustomize base, standalone Compose
 src/                 Incident, Evidence, StateGraph와 Agent RCA core
 tests/               deterministic fixture와 contract test
@@ -487,6 +494,7 @@ truth이고, 하위 README는 해당 컴포넌트의 설치·실행 명령만 �
 - [KRCA-style API Drilldown](contracts/krca-drilldown.md)
 - [Service Adapter Onboarding](config/examples/README.md)
 - [Standalone Runtime](platform/standalone/README.md)
+- [로컬 MCP 연결](platform/standalone/README.md#로컬-mcp-연결)
 - [Temporal StateGraph Model](contracts/graph/stategraph-model.yaml)
 - [Viewer Contract](contracts/viewer.md)
 - [Agent RCA Runtime Scope](config/project-scope.yaml)

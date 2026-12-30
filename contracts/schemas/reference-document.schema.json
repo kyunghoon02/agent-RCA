@@ -20,7 +20,31 @@
     "review_status",
     "sensitivity"
   ],
+  "allOf": [
+    {
+      "if": {
+        "properties": {"document_type": {"const": "incident-memory"}}
+      },
+      "then": {
+        "required": ["past_incident"],
+        "properties": {
+          "source_kind": {"const": "postgresql"},
+          "source_class": {"const": "incident-memory"}
+        }
+      },
+      "else": {
+        "properties": {
+          "past_incident": false,
+          "source_kind": {"const": "git-path"},
+          "source_class": {"const": "operational-knowledge"}
+        }
+      }
+    }
+  ],
   "properties": {
+    "past_incident": {
+      "$ref": "urn:agent-rca:schema:incident-memory#/$defs/pastIncident"
+    },
     "schema_version": {
       "const": "1.0.0"
     },
@@ -34,7 +58,8 @@
         "service-catalog",
         "runbook",
         "slo",
-        "tool-guide"
+        "tool-guide",
+        "incident-memory"
       ]
     },
     "title": {
@@ -43,10 +68,16 @@
       "maxLength": 200
     },
     "source_class": {
-      "const": "operational-knowledge"
+      "enum": [
+        "operational-knowledge",
+        "incident-memory"
+      ]
     },
     "source_kind": {
-      "const": "git-path"
+      "enum": [
+        "git-path",
+        "postgresql"
+      ]
     },
     "source_path_or_uri": {
       "type": "string",

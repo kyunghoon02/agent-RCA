@@ -150,6 +150,14 @@ class FakePrometheus:
                     spec.expected_labels(adapter.namespace, api),
                     telemetry.get((api.service, metric)),
                 )
+            recent = spec.recent_traffic_query()
+            if recent is not None:
+                self._series[spec.scoped_expression(recent, adapter.namespace, api)] = (
+                    spec.expected_labels(adapter.namespace, api),
+                    telemetry.get(
+                        (api.service, "recent_traffic"), telemetry.get((api.service, "qps"))
+                    ),
+                )
 
     def query_range(self, expression, *, start, end, step_seconds, timeout_seconds):
         self.expressions.append(expression)

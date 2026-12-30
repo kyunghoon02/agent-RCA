@@ -706,7 +706,14 @@ class MigrationTests(PostgreSQLStateGraphTestCase):
                 )
                 """
             )
-        self.assertEqual(apply_migrations(connect), ["008_stategraph.sql"])
+        self.assertEqual(
+            apply_migrations(connect),
+            [
+                "008_stategraph.sql",
+                "009_incident_memory.sql",
+                "010_recovery_actions.sql",
+            ],
+        )
         with connect() as connection:
             (count,) = connection.execute(
                 "SELECT count(*) FROM stategraph_observation_cycles"

@@ -387,6 +387,25 @@ export interface RcaReport {
   fault_localization?: FaultLocalization | null;
   /** Present only for service-adapter Incidents; never a verified cause. */
   sli_assessment?: SliAssessment;
+  /** Absent when no reviewed case matched or the search is off. */
+  past_incidents?: PastIncidentReference[];
+}
+
+/**
+ * contracts/schemas/incident-memory.schema.json#/$defs/reportedPastIncidents:
+ * an operator-reviewed case, never Evidence for the current Incident.
+ */
+export interface PastIncidentReference {
+  reference_document_id: string;
+  title: string;
+  is_evidence: false;
+  incident_id: string;
+  cluster_id: string;
+  namespace: string;
+  service: string;
+  occurred_at: string;
+  reviewed_at: string;
+  outcome: "resolved" | "mitigated" | "unresolved";
 }
 
 /** A runtime metric or log count that changed around the regression; timing only. */
@@ -418,7 +437,10 @@ export type AgentRunStatus =
   | "BUDGET_EXHAUSTED";
 
 export interface AgentContractFailure {
-  schema_name: "agent-rca-draft.schema.json";
+  schema_name:
+    | "agent-rca-draft.schema.json"
+    | "agent-rca-draft-v1.2.schema.json"
+    | "agent-rca-draft-v1.3.schema.json";
   instance_pointer: string;
   schema_pointer: string;
   keyword: string;
@@ -433,6 +455,11 @@ export interface AgentRunAudit {
   context_id: string;
   knowledge_audit_id: string;
   knowledge_status: "SUCCEEDED" | "NO_MATCH" | "STALE_ONLY" | "FAILED" | "TIMED_OUT";
+  /** Absent unless a part of the search was unavailable and the rest still ran. */
+  knowledge_degraded_reasons?: (
+    | "SEMANTIC_INDEX_UNAVAILABLE"
+    | "INCIDENT_MEMORY_UNAVAILABLE"
+  )[];
   model: string;
   status: AgentRunStatus;
   reason_code:

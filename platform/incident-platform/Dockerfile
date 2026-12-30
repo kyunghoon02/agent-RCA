@@ -25,6 +25,9 @@ COPY tools/run_incident_receiver.py /app/tools/run_incident_receiver.py
 COPY tools/run_incident_worker.py /app/tools/run_incident_worker.py
 COPY tools/run_agent_worker.py /app/tools/run_agent_worker.py
 COPY tools/run_incident_viewer.py /app/tools/run_incident_viewer.py
+COPY tools/manage_incident_memory.py /app/tools/manage_incident_memory.py
+COPY tools/manage_recovery_actions.py /app/tools/manage_recovery_actions.py
+COPY tools/sync_knowledge_vectors.py /app/tools/sync_knowledge_vectors.py
 
 COPY --from=hubble-cli /usr/bin/hubble /usr/local/bin/hubble
 RUN hubble version | grep -F 'hubble v1.20.1@'

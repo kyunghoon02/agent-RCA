@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from time import perf_counter
 from typing import Callable, Mapping, Protocol, Sequence
 
 from dotenv import load_dotenv
@@ -21,6 +22,10 @@ from incident_platform.agent_rca import (
     AgentRCAServiceRun,
     ClaudeMessagesRunner,
 )
+from incident_platform.embeddings import embedding_provider_from_environment
+from incident_platform.errors import ContractViolation
+from incident_platform.evidence import parse_time
+from incident_platform.incident_memory import PostgreSQLIncidentMemoryRepository
 from incident_platform.incident_work import (
     IncidentAnalysisWorkClaim,
     IncidentAnalysisWorkRepository,
@@ -44,10 +49,23 @@ from incident_platform.postgresql import (
     apply_migrations,
 )
 from incident_platform.sli_reporting import SLIAwareRCAService
+from incident_platform.vector_knowledge import (
+    PostgreSQLVectorKnowledgeIndex,
+    QueryEmbeddingCache,
+)
 
 
 UTC = timezone.utc
 ROOT = Path(__file__).resolve().parents[1]
+KNOWLEDGE_RETRIEVAL_METHODS = {
+    "lexical": "entity-key+lexical",
+    "hybrid": "entity-key+lexical+vector-rrf",
+}
+# A local model on a CPU needs longer than words do. The query embedding and the
+# few statements around it fit the budget, so a slow model still leaves words.
+HYBRID_RETRIEVAL_TIMEOUT_SECONDS = 5.0
+QUERY_EMBEDDING_TIMEOUT_SECONDS = 3.0
+RETRIEVAL_STATEMENT_TIMEOUT_MS = 500
 
 
 def _required_environment(name: str) -> str:
@@ -120,6 +138,9 @@ class AgentWorkerRuntimeConfig:
     postgres_password: str
     idle_poll_interval_seconds: float = 30.0
     model_enabled: bool = True
+    skip_related_sli_model: bool = False
+    incident_memory_enabled: bool = False
+    knowledge_retrieval: str = "lexical"
 
     def __post_init__(self) -> None:
         validate_claim_request(
@@ -165,6 +186,8 @@ class AgentWorkerRuntimeConfig:
             raise ValueError("Agent model name is required")
         if not 1 <= self.postgres_port <= 65535:
             raise ValueError("PostgreSQL port is invalid")
+        if self.knowledge_retrieval not in KNOWLEDGE_RETRIEVAL_METHODS:
+            raise ValueError("AGENT_RCA_KNOWLEDGE_RETRIEVAL must be lexical or hybrid")
         policy = self.policy()
         lease_budget_ms = max(0, (self.lease_seconds - 30) * 1000)
         if policy.max_wall_time_ms > lease_budget_ms:
@@ -246,12 +269,29 @@ class AgentWorkerRuntimeConfig:
             postgres_username=_required_environment("POSTGRES_USERNAME"),
             postgres_password=_required_secret_environment("POSTGRES_PASSWORD"),
             model_enabled=_boolean_environment("AGENT_RCA_MODEL_ENABLED", True),
+            skip_related_sli_model=_boolean_environment(
+                "AGENT_RCA_SKIP_RELATED_SLI_MODEL"
+            ),
+            incident_memory_enabled=_boolean_environment(
+                "AGENT_RCA_INCIDENT_MEMORY_ENABLED"
+            ),
+            knowledge_retrieval=os.environ.get(
+                "AGENT_RCA_KNOWLEDGE_RETRIEVAL", "lexical"
+            ),
         )
 
 
 def _postgres_connection_factory(
     config: AgentWorkerRuntimeConfig,
+    *,
+    statement_timeout_ms: int = 0,
 ) -> Callable[[], object]:
+    options = (
+        {"options": f"-c statement_timeout={statement_timeout_ms}"}
+        if statement_timeout_ms
+        else {}
+    )
+
     def connect() -> object:
         import psycopg
 
@@ -263,6 +303,7 @@ def _postgres_connection_factory(
             password=config.postgres_password,
             connect_timeout=5,
             application_name="agent-rca-worker",
+            **options,
         )
 
     return connect
@@ -310,6 +351,7 @@ class AgentWorker:
         }
 
     def process_one(self) -> Mapping[str, object]:
+        started = perf_counter()
         now = self._clock()
         if self._config.target_incident_id is not None:
             reaped = 0
@@ -372,7 +414,22 @@ class AgentWorker:
             self._next_claim_at = now + timedelta(
                 seconds=self._config.min_claim_interval_seconds
             )
-        result = self._process_claim(claim, reaped=reaped)
+        claimed_at = self._clock()
+        claim_ms = (perf_counter() - started) * 1000
+        result = {
+            **self._process_claim(claim, reaped=reaped),
+            "claim_elapsed_ms": claim_ms,
+            "attempt_elapsed_ms": (perf_counter() - started) * 1000,
+        }
+        updated_at = claim.incident.get("updated_at")
+        if isinstance(updated_at, str):
+            try:
+                idle = claimed_at - parse_time(updated_at, "Incident updated_at")
+                result["incident_update_to_claim_ms"] = max(
+                    0.0, idle.total_seconds() * 1000
+                )
+            except ContractViolation:
+                pass
         if self._config.target_incident_id is None:
             self._update_circuit(result)
         return result
@@ -394,6 +451,7 @@ class AgentWorker:
         *,
         reaped: int,
     ) -> Mapping[str, object]:
+        analysis_started = perf_counter()
         try:
             run = self._agent.run(
                 claim.incident_id,
@@ -401,6 +459,7 @@ class AgentWorker:
                 generated_at=self._clock(),
             )
         except Exception as error:
+            analysis_ms = (perf_counter() - analysis_started) * 1000
             error_code = type(error).__name__.upper()
             try:
                 self._work.fail(
@@ -416,6 +475,7 @@ class AgentWorker:
                     "context_id": claim.context_id,
                     "attempt": claim.attempt_count,
                     "error_code": error_code,
+                    "analysis_elapsed_ms": analysis_ms,
                     "reaped": reaped,
                 }
             return {
@@ -425,9 +485,18 @@ class AgentWorker:
                 "context_id": claim.context_id,
                 "attempt": claim.attempt_count,
                 "error_code": error_code,
+                "analysis_elapsed_ms": analysis_ms,
                 "reaped": reaped,
             }
 
+        analysis_ms = (perf_counter() - analysis_started) * 1000
+        completion_started = perf_counter()
+        related = getattr(run, "related_model_incident_id", None)
+        related_details = (
+            {"related_model_incident_id": related, "model_skip_reason": "RELATED_SLI"}
+            if related is not None
+            else {}
+        )
         try:
             self._work.complete(
                 claim,
@@ -444,6 +513,9 @@ class AgentWorker:
                 "context_id": claim.context_id,
                 "attempt": claim.attempt_count,
                 "error_code": type(error).__name__.upper(),
+                "analysis_elapsed_ms": analysis_ms,
+                "work_completion_elapsed_ms": (perf_counter() - completion_started) * 1000,
+                **related_details,
                 "reaped": reaped,
             }
         # A deterministic report may have no audit; its model usage is then zero.
@@ -466,6 +538,9 @@ class AgentWorker:
             "output_tokens": usage.get("output_tokens", 0),
             "total_tokens": usage.get("total_tokens", 0),
             "wall_time_ms": usage.get("wall_time_ms", 0),
+            "analysis_elapsed_ms": analysis_ms,
+            "work_completion_elapsed_ms": (perf_counter() - completion_started) * 1000,
+            **related_details,
             "reaped": reaped,
         }
 
@@ -479,6 +554,13 @@ class AgentWorkerMetrics:
         "failure_persistence_failed",
         "work_completion_failed",
     )
+    _TIMING_FIELDS = {
+        "queue_claim": "claim_elapsed_ms",
+        "incident_update_to_claim": "incident_update_to_claim_ms",
+        "analysis": "analysis_elapsed_ms",
+        "work_completion": "work_completion_elapsed_ms",
+        "attempt": "attempt_elapsed_ms",
+    }
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
@@ -491,6 +573,9 @@ class AgentWorkerMetrics:
         self._duration_seconds_sum = 0.0
         self._duration_seconds_count = 0
         self._last_success_timestamp = 0.0
+        self._related_sli_model_skips = 0
+        self._phase_sum = dict.fromkeys(self._TIMING_FIELDS, 0.0)
+        self._phase_count = dict.fromkeys(self._TIMING_FIELDS, 0)
 
     def observe(self, result: Mapping[str, object], *, observed_at: datetime) -> None:
         outcome = str(result.get("status", "")).lower()
@@ -498,6 +583,12 @@ class AgentWorkerMetrics:
             return
         with self._lock:
             self._runs[outcome] += 1
+            if result.get("model_skip_reason") == "RELATED_SLI":
+                self._related_sli_model_skips += 1
+            for phase, field in self._TIMING_FIELDS.items():
+                if field in result:
+                    self._phase_sum[phase] += float(result[field]) / 1000
+                    self._phase_count[phase] += 1
             if outcome != "processed":
                 return
             self._llm_calls += int(result.get("llm_calls", 0))
@@ -528,6 +619,23 @@ class AgentWorkerMetrics:
                 f'agent_rca_worker_runs_total{{outcome="{outcome}"}} {count}'
                 for outcome, count in self._runs.items()
             )
+            lines.extend(
+                [
+                    "# TYPE agent_rca_worker_related_sli_model_skips_total counter",
+                    f"agent_rca_worker_related_sli_model_skips_total {self._related_sli_model_skips}",
+                    "# HELP agent_rca_worker_phase_duration_seconds Local attempt timings by phase. Incident update to claim measures time since the last Incident update.",
+                    "# TYPE agent_rca_worker_phase_duration_seconds summary",
+                ]
+            )
+            for phase in self._TIMING_FIELDS:
+                lines.extend(
+                    [
+                        f'agent_rca_worker_phase_duration_seconds_sum{{phase="{phase}"}} '
+                        f"{self._phase_sum[phase]:.6f}",
+                        f'agent_rca_worker_phase_duration_seconds_count{{phase="{phase}"}} '
+                        f"{self._phase_count[phase]}",
+                    ]
+                )
             lines.extend(
                 [
                     "# TYPE agent_rca_worker_llm_calls_total counter",
@@ -658,6 +766,47 @@ def start_metrics_server(
     return server
 
 
+def build_retriever(config: AgentWorkerRuntimeConfig) -> BoundedKnowledgeRetriever:
+    """Search the Git corpus, and what an operator switched on beside it."""
+
+    repository = GitReferenceDocumentRepository(
+        Path(config.knowledge_root),
+        Path(config.knowledge_index_path),
+    )
+    hybrid = config.knowledge_retrieval == "hybrid"
+    if not hybrid and not config.incident_memory_enabled:
+        return BoundedKnowledgeRetriever(repository)
+    connection_factory = ReusableConnectionFactory(
+        _postgres_connection_factory(
+            config, statement_timeout_ms=RETRIEVAL_STATEMENT_TIMEOUT_MS
+        )
+    )
+    atexit.register(connection_factory.close)
+    index = (
+        PostgreSQLVectorKnowledgeIndex(
+            connection_factory,
+            embedding_provider_from_environment(
+                os.environ, query_timeout_seconds=QUERY_EMBEDDING_TIMEOUT_SECONDS
+            ),
+            query_cache=QueryEmbeddingCache(),
+        )
+        if hybrid
+        else None
+    )
+    return BoundedKnowledgeRetriever(
+        repository,
+        semantic_index=index,
+        retrieval_method=KNOWLEDGE_RETRIEVAL_METHODS[config.knowledge_retrieval],
+        past_incidents=(
+            PostgreSQLIncidentMemoryRepository(connection_factory, vector_index=index)
+            if config.incident_memory_enabled
+            else None
+        ),
+        lexical_fallback=True,
+        timeout_seconds=HYBRID_RETRIEVAL_TIMEOUT_SECONDS if hybrid else 2.0,
+    )
+
+
 def build_worker(
     config: AgentWorkerRuntimeConfig,
 ) -> tuple[AgentWorker, IncidentWorkQueueTelemetryRepository]:
@@ -670,15 +819,12 @@ def build_worker(
     atexit.register(connection_factory.close)
     incident_repository = PostgreSQLIncidentRepository(connection_factory)
     work_repository = PostgreSQLIncidentAnalysisWorkRepository(connection_factory)
-    knowledge_repository = GitReferenceDocumentRepository(
-        Path(config.knowledge_root),
-        Path(config.knowledge_index_path),
-    )
     service = SLIAwareRCAService(
         incident_repository,
-        BoundedKnowledgeRetriever(knowledge_repository),
+        build_retriever(config),
         ClaudeMessagesRunner(config.model_name) if config.model_enabled else None,
         policy=config.policy(),
+        skip_related_sli_model=config.skip_related_sli_model,
     )
     queue_telemetry = PostgreSQLIncidentWorkQueueTelemetryRepository(
         connection_factory
