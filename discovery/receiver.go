@@ -28,18 +28,24 @@ type receiver struct {
 	scope     scope
 	tokenHash [32]byte
 	slots     chan struct{}
+	metrics   *collectorMetrics
 }
 
 func (r *receiver) ServeHTTP(w http.ResponseWriter, req *http.Request) {
+	accepted := false
+	if m := r.metrics; m != nil {
+		defer func() {
+			if !accepted {
+				m.rejectedRequests.Add(1)
+			}
+		}()
+	}
 	if req.Method != http.MethodPost {
 		w.Header().Set("Allow", http.MethodPost)
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	hash := sha256.Sum256([]byte(req.Header.Get("Authorization")))
-	if subtle.ConstantTimeCompare(hash[:], r.tokenHash[:]) != 1 {
-		w.Header().Set("WWW-Authenticate", "Bearer")
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
+	if !authorize(w, req, r.tokenHash) {
 		return
 	}
 	select {
@@ -107,8 +113,25 @@ func (r *receiver) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		http.Error(w, err.Error(), status)
 		return
 	}
-	rejected := invalid + r.store.ingest(spans, time.Now())
+	now := time.Now()
+	rejected := invalid + r.store.ingest(spans, now)
+	accepted = true
+	if m := r.metrics; m != nil {
+		m.acceptedRequests.Add(1)
+		m.acceptedSpans.Add(uint64(len(spans) + invalid - rejected))
+		m.rejectedSpans.Add(uint64(rejected))
+	}
 	writeExportResponse(w, contentType, rejected)
+}
+
+func authorize(w http.ResponseWriter, req *http.Request, tokenHash [32]byte) bool {
+	hash := sha256.Sum256([]byte(req.Header.Get("Authorization")))
+	if subtle.ConstantTimeCompare(hash[:], tokenHash[:]) == 1 {
+		return true
+	}
+	w.Header().Set("WWW-Authenticate", "Bearer")
+	http.Error(w, "unauthorized", http.StatusUnauthorized)
+	return false
 }
 
 func writeReadError(w http.ResponseWriter, err error) {

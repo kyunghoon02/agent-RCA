@@ -86,6 +86,7 @@ func newID() string {
 type sender struct {
 	client          *http.Client
 	endpoint, token string
+	metrics         *collectorMetrics
 }
 
 func (s sender) send(ctx context.Context, body []byte) (bool, error) {
@@ -110,6 +111,14 @@ func (s sender) send(ctx context.Context, body []byte) (bool, error) {
 }
 
 func (s sender) deliver(ctx context.Context, b batch, retryDelay time.Duration) {
+	delivered := false
+	if m := s.metrics; m != nil {
+		defer func() {
+			if !delivered {
+				m.failedBatches.Add(1)
+			}
+		}()
+	}
 	body, err := json.Marshal(b)
 	if err != nil {
 		slog.Error("cannot encode discovery batch", "batch_id", b.ID)
@@ -117,8 +126,16 @@ func (s sender) deliver(ctx context.Context, b batch, retryDelay time.Duration) 
 	}
 	const attempts = 5
 	for attempt := 1; attempt <= attempts; attempt++ {
+		if s.metrics != nil && attempt > 1 {
+			s.metrics.retries.Add(1)
+		}
 		retry, err := s.send(ctx, body)
 		if err == nil {
+			delivered = true
+			if m := s.metrics; m != nil {
+				m.lastSuccess.Store(time.Now().Unix())
+				m.sentBatches.Add(1)
+			}
 			return
 		}
 		if !retry || attempt == attempts || ctx.Err() != nil {
@@ -140,24 +157,25 @@ func (s sender) deliver(ctx context.Context, b batch, retryDelay time.Duration) 
 
 func run(ctx context.Context, cfg config) error {
 	observations := newStore(cfg.interval)
+	queue := make(chan batch, queueSize)
+	metrics := &collectorMetrics{queue: queue}
 	handler := &receiver{
 		store: observations, scope: cfg.scope,
 		tokenHash: sha256.Sum256([]byte("Bearer " + cfg.token)),
 		slots:     make(chan struct{}, 4),
+		metrics:   metrics,
 	}
-	mux := http.NewServeMux()
-	mux.Handle("/v1/traces", handler)
 	server := &http.Server{
-		Addr: cfg.listen, Handler: mux,
+		Addr: cfg.listen, Handler: collectorRoutes(handler, metrics),
 		ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second,
 		WriteTimeout: 15 * time.Second, IdleTimeout: 30 * time.Second,
 		MaxHeaderBytes: 16 << 10,
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	queue := make(chan batch, queueSize)
 	s := sender{
 		endpoint: cfg.endpoint, token: cfg.token,
+		metrics: metrics,
 		client: &http.Client{
 			Timeout:       5 * time.Second,
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
@@ -183,6 +201,7 @@ func run(ctx context.Context, cfg config) error {
 			case now := <-ticker.C:
 				batches, dropped := observations.collect(now, cfg.scope, cap(queue)-len(queue))
 				if dropped > 0 {
+					metrics.overflowBatches.Add(uint64(dropped))
 					slog.Error("discovery queue full", "dropped_batches", dropped)
 				}
 				for _, b := range batches {

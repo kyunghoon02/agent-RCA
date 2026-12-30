@@ -1,0 +1,31 @@
+# Use job_name: discovery and supply DISCOVERY_TOKEN as the scrape bearer token
+# through authorization.credentials_file. Keep the target configured even if it stops.
+groups:
+  - name: discovery
+    rules:
+      - alert: DiscoveryScrapeUnavailable
+        expr: up{job="discovery"} == 0 or absent(up{job="discovery"})
+        for: 2m
+        annotations:
+          summary: Discovery metrics are unavailable
+      - alert: DiscoveryBatchesLost
+        expr: |
+          increase(discovery_overflow_batches_total{job="discovery"}[10m]) > 0
+          or increase(discovery_failed_batches_total{job="discovery"}[10m]) > 0
+        annotations:
+          summary: Discovery dropped batches before or during delivery
+      - alert: DiscoveryDeliveryStalled
+        expr: |
+          (time() - discovery_last_success_timestamp_seconds{job="discovery"} > 600)
+          and (discovery_queue_depth{job="discovery"} > 0
+               or increase(discovery_retries_total{job="discovery"}[10m]) > 0)
+        for: 2m
+        annotations:
+          summary: Discovery has pending or retried delivery and no recent backend acknowledgement
+      - alert: DiscoveryRequestsRejected
+        expr: |
+          increase(discovery_rejected_requests_total{job="discovery"}[5m]) > 0
+          and increase(discovery_accepted_requests_total{job="discovery"}[5m]) == 0
+        for: 5m
+        annotations:
+          summary: Discovery is rejecting requests without processing any
