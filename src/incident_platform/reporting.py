@@ -940,6 +940,17 @@ def render_markdown(report: Mapping[str, Any], *, language: str = "en") -> str:
                 f"- {text['result']}: `{_markdown_text(localization['status'])}`",
             ]
         )
+        adjustment = localization.get("feedback_adjustment")
+        if adjustment:
+            service = _markdown_text(adjustment["promoted_service"])
+            support = adjustment["supporting_reviews"]
+            total = adjustment["compared_reviews"]
+            note = (
+                f"Operator feedback promoted `{service}` one place ({support}/{total} comparable reviews)."
+                if language == "en"
+                else f"비교 가능한 운영자 검토 {total}건 중 {support}건을 근거로 `{service}` 후보를 한 단계 올렸습니다."
+            )
+            lines.extend(["", note])
         for candidate in localization["candidates"]:
             lines.extend(
                 [

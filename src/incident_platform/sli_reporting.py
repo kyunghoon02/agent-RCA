@@ -22,9 +22,10 @@ from .contracts import validate_contract
 from .deterministic import DeterministicRCAEngine
 from .errors import ContractViolation, InvalidTransition
 from .fault_localization import association_localization, incident_symptom
+from .feedback import PostgreSQLFeedbackRepository
 from .knowledge import BoundedKnowledgeRetriever, KnowledgeRetrievalRun
 from .proof_binding import bind_decision
-from .reporting import FastPathReportBuilder, reported_past_incidents
+from .reporting import FastPathReportBuilder, render_markdown, reported_past_incidents
 from .repository import IncidentRepository, context_evidence_ids
 from .service_changes import is_change_evidence
 from .sli import (
@@ -157,6 +158,7 @@ class SLIAwareRCAService(AgentRCAService):
         *,
         policy: Optional[AgentRCAPolicy] = None,
         skip_related_sli_model: bool = False,
+        feedback: Optional[PostgreSQLFeedbackRepository] = None,
     ) -> None:
         super().__init__(
             repository,
@@ -166,6 +168,7 @@ class SLIAwareRCAService(AgentRCAService):
             candidate_selector=SLIAwareEvidenceCandidateSelector(),
         )
         self._state = _RunState()
+        self._feedback = feedback
         self._duplicate_guard = (
             SLIDuplicateGuard() if skip_related_sli_model and model_runner else None
         )
@@ -386,6 +389,10 @@ class SLIAwareRCAService(AgentRCAService):
             apply_sli_assessment(report, assessment, context)
             _realign_korean(report, korean)
             validate_contract("rca-report.schema.json", report)
+        if self._feedback is not None and report.get("fault_localization"):
+            incident = self._repository.get(context["incident_id"])
+            self._feedback.adjust(incident, context, report)
+            validate_contract("rca-report.schema.json", report)
         return report
 
     def _report_deterministically(
@@ -440,6 +447,10 @@ class SLIAwareRCAService(AgentRCAService):
             limitations=(reason,),
             past_incidents=self._past_incidents(incident, context, evidence),
         )
+        if self._feedback is not None and report.get("fault_localization"):
+            self._feedback.adjust(incident, context, report)
+            validate_contract("rca-report.schema.json", report)
+            markdown = render_markdown(report)
         self._repository.store_report(report, markdown)
         reported = self._repository.transition(
             incident_id,

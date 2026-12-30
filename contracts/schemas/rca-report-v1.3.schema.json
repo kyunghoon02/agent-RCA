@@ -332,6 +332,22 @@
                 "INSUFFICIENT_TELEMETRY"
               ]
             },
+            "feedback_adjustment": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["baseline_ranks", "promoted_service", "supporting_reviews", "compared_reviews"],
+              "properties": {
+                "baseline_ranks": {
+                  "type": "object",
+                  "minProperties": 2,
+                  "maxProperties": 3,
+                  "additionalProperties": {"type": "integer", "minimum": 1, "maximum": 3}
+                },
+                "promoted_service": {"type": "string", "minLength": 1},
+                "supporting_reviews": {"type": "integer", "minimum": 4},
+                "compared_reviews": {"type": "integer", "minimum": 5, "maximum": 200}
+              }
+            },
             "candidates": {
               "type": "array",
               "maxItems": 3,
