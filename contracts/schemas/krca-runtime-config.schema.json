@@ -127,6 +127,12 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "seasonal_weeks": {
+          "description": "UTC weeks of history for the alerted entrypoint SLI. Zero disables seasonal reads.",
+          "type": "integer",
+          "default": 0,
+          "anyOf": [{"const": 0}, {"minimum": 3, "maximum": 8}]
+        },
         "baseline_seconds": {"type": "integer", "minimum": 60, "maximum": 1800},
         "onset_lead_seconds": {"type": "integer", "minimum": 0, "maximum": 1740},
         "minimum_baseline_samples": {"type": "integer", "minimum": 3, "maximum": 1000},

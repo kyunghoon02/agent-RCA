@@ -304,7 +304,11 @@ def _sli_policy(
     query_spec: PrometheusAPIFeatureQuerySpec,
 ) -> SLIAssessmentPolicy:
     try:
-        policy = SLIAssessmentPolicy(**_mapping(raw["sli"], "sli"))
+        values = dict(_mapping(raw["sli"], "sli"))
+        if "seasonal_weeks" in values:
+            # JSON Schema accepts integral numbers such as 3.0 for an integer field.
+            values["seasonal_weeks"] = int(values["seasonal_weeks"])
+        policy = SLIAssessmentPolicy(**values)
     except ValueError as error:
         raise ContractViolation(f"KRCA SLI policy is invalid: {error}") from error
     lookback = policy.baseline_seconds + policy.onset_lead_seconds
@@ -319,6 +323,8 @@ def _sli_policy(
         raise ContractViolation(
             "KRCA SLI baseline cannot hold its minimum sample count"
         )
+    # Seasonal reads use at most one baseline window per query. The stricter
+    # collection-window check therefore covers those reads too.
     if (
         collection.window_seconds // query_spec.step_seconds + 1
         > query_spec.max_samples_per_query
