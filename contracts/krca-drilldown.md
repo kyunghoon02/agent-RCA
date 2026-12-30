@@ -200,6 +200,19 @@ profile은 여전히 edge가 하나 이상 필요하다.
    시계열 누락, 기준 표본 부족, 낮은 coverage나 traffic은 `INSUFFICIENT_DATA`다. 수집한 뒤에
    Incident 종료가 확인됐고 악화 표본이 종료 이후까지 이어지면, 진입점과 child 모두 그 비교를
    쓰지 않는다(`BREACH_AFTER_INCIDENT_END`). 저장된 요약값으로는 종료 뒤의 표본을 뺄 수 없다.
+   악화가 보이지 않더라도 구간 끝까지 관측한 시계열만 `NOT_DEGRADED`다. 아래의 경우는
+   `INSUFFICIENT_DATA`이고 장애값을 비운다. 이미 확인된 악화는 그대로 `DEGRADED`다.
+
+   | reason code | 조건 |
+   |---|---|
+   | `SERIES_LOST_BEFORE_END` | 끝에서 2 step 이상 표본이 없다. 기준 구간에도 빈 곳이 있던 시계열은 그만큼 더 허용하지만, 지속 악화를 가릴 수 있는 `minimum_incident_samples` step부터는 허용하지 않는다 |
+   | `SERIES_INTERRUPTED` | 장애 구간 중간이 `minimum_incident_samples` step 이상 비었고, 기준 구간의 가장 긴 공백보다도 길다 |
+   | `TRAFFIC_LOST_BEFORE_END` | 마지막 요청률이 기준 median의 절반 이하이고 기준 구간의 어떤 표본보다도 낮다 |
+
+   한 step 누락은 일반적인 scrape 시차로 본다. 같은 수집의 모든 시계열이 함께 늦으면 수집 지연으로
+   보고 `minimum_incident_samples - 1` step까지 뺀다. `rate()`는 조회 범위만큼 이전 값을 끌고 오므로
+   중단 직후에는 시계열이 남아 있고 요청률만 줄어든다. 단절은 원인도 순위 근거도 아니며, 그 hop을
+   제외할 수 없다는 뜻으로 `missing_evidence`와 Evidence `summary`에 남는다.
 3. **연관성.** 진입점과 child가 각각 `DEGRADED`이고, 위의 최대 시차 Pearson correlation과
    p-value 기준을 넘고, child의 시작이 진입점보다 허용 오차 이상 늦지 않아야 한다. child는
    실패율과 latency를 모두 평가하므로 하위 latency가 상위 오류로 나타난 경우도 다룬다.
@@ -224,9 +237,10 @@ Agent worker는 Frozen Context의 Evidence만으로 이 판정을 다시 구성�
 실패하거나 초안이 거부되면 등록된 규칙과 SLI 판정만으로 `path: fast` Report를 저장하고,
 실패한 Agent Run audit은 그대로 남긴다. SLI Evidence가 없는 Incident는 기존처럼 fail-closed한다.
 
-하위 서비스 상세 수집 대상은 여전히 KRCA edge score가 정한다. 따라서 SLI hop이 Top-N에
-없으면 그 서비스의 Kubernetes Evidence가 Context에 없을 수 있다. fixture로만 검증했으며
-live 환경과 threshold 보정은 검증하지 않았다.
+하위 서비스 상세 수집은 Report가 순위를 매길 연관 서비스를 먼저 고르고, 남은 자리를 KRCA
+Top-N으로 채운다. 저장된 Evidence만으로 고르므로 재시도해도 같다. 예산을 넘겨 빠진 연관 서비스는
+`incomplete_changes`에 이름을 남긴다. 모델 catalog에도 순위에 오른 서비스의 지표·log 비교를 먼저
+넣는다. fixture로만 검증했으며 live 환경과 threshold 보정은 검증하지 않았다.
 
 ## 최종 Context 이전의 하위 서비스 수집
 
@@ -234,7 +248,7 @@ Incident worker는 profiled Incident에서 다음 순서를 사용한다.
 
 ```text
 COLLECTING: source 서비스 Evidence + allowlisted API dependency feature
-LOCALIZING: KRCA plan → exact Top-N Entity resolution
+LOCALIZING: SLI 연관 서비스, 이어서 KRCA Top-N → exact Entity resolution
             → 선택된 하위 서비스 상세 Evidence 추가 수집
             → Evidence·수집 상태·완료 checkpoint 원자적 저장
             → Projectors → 최종 Frozen Context
@@ -243,7 +257,8 @@ ANALYZING: 기존 bounded Agent → Evidence Gate
 
 - 원래 Incident source는 유지한다. Top-N은 조사 후보이지 root cause 확정 결과가 아니다.
 - trusted profile 안에서 exact resolution이 모두 성공한 경우에만 추가 수집한다.
-  무후보·불완전 resolution은 기존 exact source fallback을 유지한다.
+  무후보·불완전 resolution은 기존 exact source fallback을 유지한다. SLI 연관 서비스가 있으면
+  Context의 `seed_source`는 `sli-associated-services`, 없으면 `krca-top-services`다.
 - 원래 source를 제외한 최대 3개 service를 한 batch로 조회한다. Kubernetes,
   Prometheus service/workload metric, Loki kernel OOM, deployment history와 Hubble만
   허용한다. 어댑터가 선언하면 상태 지표와 log 횟수도 같은 서비스에서 비교한다. trace Provider는 없다.
@@ -257,7 +272,8 @@ ANALYZING: 기존 bounded Agent → Evidence Gate
 - PostgreSQL에서는 활성 localization claim을 잠그고 token·worker·lease를 확인한 뒤
   Evidence, 합산 상태와 `LOCALIZATION_COLLECTION_COMPLETED` audit checkpoint를 같은
   transaction에 저장한다. 저장 완료 후 worker가 재시작되면 같은 selection의 checkpoint를
-  재사용한다. 저장 전 중단된 read-only 외부 조회까지 exactly-once를 보장하지는 않는다.
+  재사용한다. 같은 feature Evidence를 이전 버전이 다르게 순위 매긴 checkpoint도 다시 수집하지
+  않고 쓴다. 저장 전 중단된 read-only 외부 조회까지 exactly-once를 보장하지는 않는다.
 - `plan()`과 `freeze()`를 분리했으며 continuous worker가 그 사이 수집을 연결한다.
   기존 `localize()` convenience API는 이미 필요한 Evidence가 저장된 호출자를 위한 경로다.
 

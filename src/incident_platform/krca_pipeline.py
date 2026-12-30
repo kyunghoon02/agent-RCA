@@ -11,6 +11,7 @@ from .errors import ContractViolation
 from .evidence import EvidenceWindow, parse_time
 from .krca import APIEdgeSignal, APIRef, KRCADrilldownLocalizer, KRCADrilldownRun
 from .localization import IncidentLocalizationRun, IncidentLocalizationService
+from .localization_collection import MAX_ADDITIONAL_SERVICES
 from .projectors import SLIEntrypointEvidenceProjector
 from .resolution import (
     EntityResolutionRequest,
@@ -18,7 +19,12 @@ from .resolution import (
     InvestigationScopeFactory,
     ServiceToEntityResolver,
 )
+from .sli import associated_services
 from .stategraph import InvestigationScope
+
+
+KRCA_SEED_SOURCE = "krca-top-services"
+SLI_SEED_SOURCE = "sli-associated-services"
 
 
 class APIEdgeEvidenceProjector:
@@ -152,7 +158,10 @@ class KRCATopServiceResolutionRun:
 
 
 class KRCATopServiceScopeResolver:
-    """Resolve each KRCA Top-N service and build a multi-seed bounded scope."""
+    """Resolve each selected service and build a multi-seed bounded scope.
+
+    The selection is the KRCA Top-N unless the caller names ``services``.
+    """
 
     def __init__(self, resolver: ServiceToEntityResolver) -> None:
         self._resolver = resolver
@@ -167,21 +176,28 @@ class KRCATopServiceScopeResolver:
         max_candidates: int = 10,
         max_entities: int = 100,
         max_depth: int = 4,
+        services: Optional[Sequence[str]] = None,
+        seed_source: str = KRCA_SEED_SOURCE,
     ) -> KRCATopServiceResolutionRun:
         if not cluster_id.strip() or not namespace.strip():
             raise ContractViolation("KRCA seed resolution scope is required")
+        if services is None:
+            services = [
+                candidate.api.service
+                for candidate in feature_run.drilldown.top_services
+            ]
         resolutions = tuple(
             self._resolver.resolve(
                 EntityResolutionRequest(
                     incident_id=feature_run.incident_id,
                     cluster_id=cluster_id,
                     namespace=namespace,
-                    service_name=candidate.api.service,
+                    service_name=service,
                     window=feature_run.window,
                     max_candidates=max_candidates,
                 )
             )
-            for candidate in feature_run.drilldown.top_services
+            for service in services
         )
         seed_entity_ids = tuple(
             dict.fromkeys(
@@ -199,7 +215,7 @@ class KRCATopServiceScopeResolver:
             correlation_keys = {
                 "cluster_id": cluster_id,
                 "namespace": namespace,
-                "seed_source": "krca-top-services",
+                "seed_source": seed_source,
                 "krca_drilldown_stop": feature_run.drilldown.stop_reason,
             }
             if profile_id is not None:
@@ -296,22 +312,24 @@ class KRCAGuidedLocalizationPlan:
     scope: Optional[InvestigationScope]
     seed_source: str
     fallback_reason: Optional[str]
+    # Every resolved seed service, the one to look at first in front.
+    services: Tuple[str, ...] = ()
 
     @property
     def additional_services(self) -> Tuple[str, ...]:
-        if self.seed_source != "krca-top-services" or self.scope is None:
-            return ()
         return tuple(
-            dict.fromkeys(
-                candidate.api.service
-                for candidate in self.feature_run.drilldown.top_services
-                if candidate.api.service != self.request.service_name
-            )
+            service
+            for service in self.services
+            if service != self.request.service_name
         )
 
 
 class KRCAGuidedIncidentLocalizationService:
-    """Use KRCA Top-N seeds when complete; otherwise retain exact source scope."""
+    """Seed the investigation with the suspected services, else the exact source.
+
+    An Incident with an SLI assessment is reported by the SLI ranking, so those
+    services come first and KRCA Top-N fills what is left of the budget.
+    """
 
     def __init__(
         self,
@@ -385,7 +403,10 @@ class KRCAGuidedIncidentLocalizationService:
         )
         top_resolution = None
         fallback_reason = None
-        if not feature_run.drilldown.requires_fallback:
+        services, seed_source = self._seed_services(
+            request, feature_run, feature_evidence
+        )
+        if services:
             top_resolution = self._top_scope_resolver.resolve(
                 feature_run,
                 cluster_id=request.cluster_id,
@@ -394,6 +415,8 @@ class KRCAGuidedIncidentLocalizationService:
                 max_candidates=request.max_candidates,
                 max_entities=max_entities,
                 max_depth=max_depth,
+                services=services,
+                seed_source=seed_source,
             )
             if top_resolution.scope is not None:
                 return KRCAGuidedLocalizationPlan(
@@ -404,8 +427,9 @@ class KRCAGuidedIncidentLocalizationService:
                     # API ranking uses its bounded feature window. Final topology
                     # and workload Evidence use the Incident investigation window.
                     scope=replace(top_resolution.scope, window=request.window),
-                    seed_source="krca-top-services",
+                    seed_source=seed_source,
                     fallback_reason=None,
+                    services=services,
                 )
             fallback_reason = "TOP_SERVICE_ENTITY_RESOLUTION_INCOMPLETE"
         else:
@@ -442,6 +466,31 @@ class KRCAGuidedIncidentLocalizationService:
             seed_source="source-entity-krca-fallback",
             fallback_reason=fallback_reason,
         )
+
+    @staticmethod
+    def _seed_services(
+        request: EntityResolutionRequest,
+        feature_run: KRCAMetricLocalizationRun,
+        feature_evidence: Sequence[Mapping[str, Any]],
+    ) -> Tuple[Tuple[str, ...], str]:
+        """Choose from stored Evidence alone, so that a retry chooses the same."""
+
+        drilldown = feature_run.drilldown
+        propagated = (
+            ()
+            if drilldown.requires_fallback
+            else tuple(item.api.service for item in drilldown.top_services)
+        )
+        associated = associated_services(feature_evidence)
+        if not associated:
+            return propagated, KRCA_SEED_SOURCE
+        # The source has its details already and must not take up the budget.
+        downstream = [
+            service
+            for service in dict.fromkeys((*associated, *propagated))
+            if service != request.service_name
+        ]
+        return tuple(downstream[:MAX_ADDITIONAL_SERVICES]), SLI_SEED_SOURCE
 
     def freeze(
         self,
