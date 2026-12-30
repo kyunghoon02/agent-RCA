@@ -206,62 +206,66 @@ export function IncidentListView() {
       />
 
       <Card className="flex flex-col gap-2 p-2 sm:p-3">
-        <div className="flex flex-wrap items-center gap-2">
-          <Button
-            type="button"
-            variant={hasFilters ? "secondary" : "outline"}
-            size="sm"
-            className="lg:hidden"
-            aria-expanded={showFilters}
-            aria-controls="list-filters"
-            onClick={() => setShowFilters((current) => !current)}
-          >
-            <SlidersHorizontal className="size-3.5" aria-hidden="true" />
-            {hasFilters ? "Filters applied" : "Filters"}
-          </Button>
-          <label className="flex items-center gap-1.5 text-xs font-medium">
-            Sort
-            <select
-              className="h-8 rounded-md border border-input bg-card px-2 text-xs"
-              value={order}
-              onChange={(event) => setOrder(event.target.value === "severity" ? "severity" : "recent")}
+        <div className="flex flex-wrap items-center justify-between gap-2 lg:items-end">
+          <div id="list-filters" className={showFilters ? "order-last w-full lg:order-first lg:w-auto" : "hidden lg:order-first lg:block"}>
+            <IncidentFilters
+              value={filters}
+              onChange={(next) => {
+                setQuickFilterId(null);
+                applyFilters(next);
+              }}
+            />
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              type="button"
+              variant={hasFilters ? "secondary" : "outline"}
+              size="sm"
+              className="lg:hidden"
+              aria-expanded={showFilters}
+              aria-controls="list-filters list-quick-filters"
+              onClick={() => setShowFilters((current) => !current)}
             >
-              <option value="recent">Recently updated</option>
-              <option value="severity">Severity (this page)</option>
-            </select>
-          </label>
-          <Button
-            type="button"
-            variant={collapseRepeats && groupable ? "secondary" : "outline"}
-            size="sm"
-            disabled={!groupable}
-            aria-pressed={groupable && collapseRepeats}
-            className="aria-pressed:border-ring aria-pressed:text-primary"
-            aria-describedby={groupable || items.length === 0 ? undefined : "collapse-repeats-note"}
-            onClick={() => setCollapseRepeats((current) => !current)}
-          >
-            Collapse repeats
-          </Button>
-          {!groupable && items.length > 0 && (
-            <details className="text-xs text-muted-foreground">
-              <summary id="collapse-repeats-note" className="cursor-pointer">Why unavailable?</summary>
-              <p className="mt-1 max-w-prose">
-                Collapse repeats is unavailable on this page.{" "}
-                {items.some(hasStableEntityIdentity)
-                  ? "There are no consecutive re-fires of the same alert and severity from the same source on a stable entity."
-                  : "Grouping needs a graph entity ID or a Kubernetes cluster ID and UID."}
-              </p>
-            </details>
-          )}
+              <SlidersHorizontal className="size-3.5" aria-hidden="true" />
+              {hasFilters ? "Filters applied" : "Filters"}
+            </Button>
+            <label className="flex items-center gap-1.5 text-xs font-medium">
+              Sort
+              <select
+                className="h-8 rounded-md border border-input bg-card px-2 text-xs"
+                value={order}
+                onChange={(event) => setOrder(event.target.value === "severity" ? "severity" : "recent")}
+              >
+                <option value="recent">Recently updated</option>
+                <option value="severity">Severity (this page)</option>
+              </select>
+            </label>
+            <Button
+              type="button"
+              variant={collapseRepeats && groupable ? "secondary" : "outline"}
+              size="sm"
+              disabled={!groupable}
+              aria-pressed={groupable && collapseRepeats}
+              className="aria-pressed:border-ring aria-pressed:text-primary"
+              aria-describedby={groupable || items.length === 0 ? undefined : "collapse-repeats-note"}
+              onClick={() => setCollapseRepeats((current) => !current)}
+            >
+              Collapse repeats
+            </Button>
+            {!groupable && items.length > 0 && (
+              <details className="text-xs text-muted-foreground">
+                <summary id="collapse-repeats-note" className="cursor-pointer">Why unavailable?</summary>
+                <p className="mt-1 max-w-prose">
+                  Collapse repeats is unavailable on this page.{" "}
+                  {items.some(hasStableEntityIdentity)
+                    ? "There are no consecutive re-fires of the same alert and severity from the same source on a stable entity."
+                    : "Grouping needs a graph entity ID or a Kubernetes cluster ID and UID."}
+                </p>
+              </details>
+            )}
+          </div>
         </div>
-        <div id="list-filters" className={showFilters ? "grid gap-2" : "hidden gap-2 lg:grid"}>
-          <IncidentFilters
-            value={filters}
-            onChange={(next) => {
-              setQuickFilterId(null);
-              applyFilters(next);
-            }}
-          />
+        <div id="list-quick-filters" className={showFilters ? "block" : "hidden lg:block"}>
           <div className="flex flex-wrap items-center gap-1.5">
             {QUICK_FILTERS.map((filter) => (
               <Button
