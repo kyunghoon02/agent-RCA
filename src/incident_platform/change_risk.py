@@ -11,8 +11,8 @@ from .discovery import (
     EDGE_FIELDS,
     SCOPE_FIELDS,
     STALE_AFTER,
-    DiscoveryRepository,
     DiscoveryScope,
+    _graph,
     bounded_text,
 )
 from .incident_memory import _SCOPE_SQL, _scope_parameters
@@ -52,45 +52,21 @@ class PlannedChange:
         )
 
 
-class _GraphBudgetExceeded(Exception):
-    pass
-
-
-class _BoundedDiscoveryRepository(DiscoveryRepository):
-    @staticmethod
-    def _events(cursor, scope, end, start=None):
-        # Only edges observed within Discovery's freshness window can be
-        # eligible. Retirements after those observations are in this window.
-        start = max(start or end - STALE_AFTER, end - STALE_AFTER)
-        cursor.execute(
-            """SELECT observed_at, kind, body FROM discovery_batches
-               WHERE (environment, cluster_id, namespace) = (%s,%s,%s)
-                 AND observed_at <= %s
-                 AND observed_at >= %s
-               ORDER BY observed_at, kind, batch_id
-               LIMIT %s""",
-            (*scope.values, end, start, MAX_GRAPH_BATCHES + 1),
-        )
-        events = cursor.fetchall()
-        if len(events) > MAX_GRAPH_BATCHES:
-            raise _GraphBudgetExceeded
-        return events
-
-
-class _ReadSnapshot:
-    """Let DiscoveryRepository borrow a transaction without closing it."""
-
-    def __init__(self, connection):
-        self._connection = connection
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *_exc):
-        return False
-
-    def cursor(self):
-        return self._connection.cursor()
+def _fresh_graph(cursor, scope, as_of):
+    # Every eligible observation and any retirement after it fall in this window.
+    cursor.execute(
+        """SELECT observed_at, kind, body FROM discovery_batches
+           WHERE (environment, cluster_id, namespace) = (%s,%s,%s)
+             AND observed_at <= %s
+             AND observed_at >= %s
+           ORDER BY observed_at, kind, batch_id
+           LIMIT %s""",
+        (*scope.values, as_of, as_of - STALE_AFTER, MAX_GRAPH_BATCHES + 1),
+    )
+    events = cursor.fetchall()
+    if len(events) > MAX_GRAPH_BATCHES:
+        return None
+    return _graph(events, as_of)
 
 
 def _walk(edges, change, depth, *, upstream):
@@ -188,12 +164,7 @@ def assess_change(
     with _connection(connect) as connection, connection.cursor() as cursor:
         cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
         cursor.execute("SET LOCAL statement_timeout = '3000ms'")
-        try:
-            graph = _BoundedDiscoveryRepository(lambda: _ReadSnapshot(connection)).graph(
-                change.scope, as_of,
-            )
-        except _GraphBudgetExceeded:
-            graph = None
+        graph = _fresh_graph(cursor, change.scope, as_of)
         edges = [edge for edge in graph["edges"] if edge["state"] in FRESH_STATES] if graph else []
         upstream, upstream_limited = _walk(edges, change, depth, upstream=True)
         downstream, downstream_limited = _walk(edges, change, depth, upstream=False)

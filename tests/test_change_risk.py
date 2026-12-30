@@ -58,7 +58,10 @@ class PostgreSQLChangeRiskTest(unittest.TestCase):
             (ROOT / "contracts/examples/incident-memory.example.json").read_text(encoding="utf-8")
         )
         with self.connect() as connection:
-            connection.execute("TRUNCATE discovery_batches, incident_memories, incident_memory_revisions")
+            connection.execute(
+                "TRUNCATE discovery_batches, discovery_checkpoints, "
+                "incident_memories, incident_memory_revisions"
+            )
 
     def incident(self, incident_id, **fields):
         record = {
@@ -71,7 +74,7 @@ class PostgreSQLChangeRiskTest(unittest.TestCase):
 
     def batch(self, connections, *, environment="production", minutes=-1):
         vertices = sorted({vertex for edge in connections for vertex in edge})
-        self.discovery.ingest(parse_batch({
+        batch = parse_batch({
             **dict(zip(("environment", "cluster_id", "namespace"), CHANGE.scope.values)),
             "environment": environment,
             "batch_id": str(uuid4()),
@@ -86,7 +89,9 @@ class PostgreSQLChangeRiskTest(unittest.TestCase):
                  "count": 1, "trace_count": 1}
                 for caller, callee in connections if caller != callee
             ],
-        }))
+        })
+        self.discovery.ingest(batch)
+        return batch
 
     def cli(self, *flags):
         return subprocess.run(
@@ -159,6 +164,7 @@ class PostgreSQLChangeRiskTest(unittest.TestCase):
         self.assertEqual(json.loads(advisory.stdout)["assessment"], "review_recommended")
         self.assertEqual(self.cli("--fail-on-risk").returncode, 3)
 
+    @patch("incident_platform.discovery.CHECKPOINT_BATCHES", 1)
     def test_graph_limit_does_not_publish_partial_dependencies(self):
         target = (CHANGE.service, CHANGE.operation)
         self.batch([(target, ("database", "connect"))])
@@ -167,7 +173,39 @@ class PostgreSQLChangeRiskTest(unittest.TestCase):
             result = assess_change(self.connect, CHANGE, self.now)
         self.assertIn("graph_batch_limit", result["evidence_gaps"])
         self.assertEqual(result["impact"]["downstream_dependencies"], [])
+        self.assertEqual(result["impact"]["upstream_callers"], [])
+        self.assertFalse(result["impact"]["target_observed"])
+        self.assertTrue(result["impact"]["limited"])
         self.assertEqual(result["assessment"], "insufficient_evidence")
+
+    def test_fresh_window_replays_retirement_and_counts_duplicate_batch_once(self):
+        target = (CHANGE.service, CHANGE.operation)
+        self.batch([(target, ("excluded-history", "read"))], minutes=-61)
+        self.batch([(target, ("expired", "read"))], minutes=-60)
+        self.batch([(target, ("retiring", "read"))], minutes=-2)
+        self.discovery.ingest(parse_batch({
+            **dict(zip(("environment", "cluster_id", "namespace"), CHANGE.scope.values)),
+            "batch_id": str(uuid4()),
+            "observed_at": (self.now - timedelta(minutes=1)).isoformat(),
+            "service": "retiring",
+            "version": "current",
+            "source": "routes",
+            "complete": True,
+            "operations": [],
+        }, declared=True))
+        current = self.batch([(target, ("current", "read"))], minutes=0)
+        self.assertFalse(self.discovery.ingest(current))
+        self.batch([(target, ("excluded-future", "read"))], minutes=1)
+
+        with patch("incident_platform.change_risk.MAX_GRAPH_BATCHES", 4):
+            result = assess_change(self.connect, CHANGE, self.now)
+
+        impact = result["impact"]
+        self.assertTrue(impact["target_observed"])
+        self.assertFalse(impact["limited"])
+        dependencies = impact["downstream_dependencies"]
+        self.assertEqual([item["service"] for item in dependencies], ["current"])
+        self.assertEqual(dependencies[0]["path_from_change"][0]["last_seen"], self.now.isoformat())
 
     def test_no_signal_requires_target_observations_and_incident_history(self):
         target = (CHANGE.service, CHANGE.operation)
