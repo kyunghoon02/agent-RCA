@@ -4,11 +4,69 @@ from collections import deque
 from dataclasses import dataclass
 from datetime import datetime
 import json
+from math import isfinite
 from time import monotonic
 from typing import Any, Mapping, Sequence
 
 from .evidence import parse_time
+from .service_changes import MAXIMUM_REPORTED_CHANGES, reported_changes
 from .sli import _within_incident
+
+
+@dataclass(frozen=True)
+class ServiceChange:
+    source: str
+    name: str
+    unit: str
+    onset: datetime
+    baseline: float
+    incident: float
+
+    @property
+    def identity(self) -> tuple[str, str, str, datetime]:
+        return self.source, self.name, self.unit, self.onset
+
+    def matches(self, other: "ServiceChange") -> bool:
+        return (
+            self.identity == other.identity
+            and (self.incident > self.baseline) == (other.incident > other.baseline)
+            and _same_measurement(self.baseline, other.baseline)
+            and _same_measurement(self.incident, other.incident)
+        )
+
+
+def _same_measurement(left: float, right: float) -> bool:
+    return left == right or (
+        min(left, right) > 0 and abs(left - right) <= 0.01 * min(left, right)
+    )
+
+
+def leading_service_changes(
+    changes: Sequence[Mapping[str, Any]], service: str
+) -> tuple[ServiceChange, ...] | None:
+    if len(changes) > MAXIMUM_REPORTED_CHANGES:
+        return None
+    by_identity = {}
+    for item in changes:
+        if item["service"] != service:
+            return None
+        change = ServiceChange(
+            item["source"],
+            item["change_id"],
+            item["unit"],
+            parse_time(item["onset_at"], "service change onset"),
+            item["baseline_value"],
+            item["incident_value"],
+        )
+        if (
+            change.identity in by_identity
+            or not isfinite(change.baseline)
+            or not isfinite(change.incident)
+            or change.baseline == change.incident
+        ):
+            return None
+        by_identity[change.identity] = change
+    return tuple(by_identity[key] for key in sorted(by_identity))
 
 
 @dataclass(frozen=True)
@@ -19,6 +77,7 @@ class DuplicateCandidate:
     last_breach: datetime
     signature: str
     associated_signals: frozenset[str]
+    changes: tuple[ServiceChange, ...] = ()
 
     def matches(self, other: "DuplicateCandidate") -> bool:
         return (
@@ -28,6 +87,8 @@ class DuplicateCandidate:
             and abs((self.onset - other.onset).total_seconds()) <= 15
             and min(self.last_breach, other.last_breach) > max(self.onset, other.onset)
             and bool(self.associated_signals & other.associated_signals)
+            and len(self.changes) == len(other.changes)
+            and all(left.matches(right) for left, right in zip(self.changes, other.changes))
         )
 
 
@@ -55,11 +116,16 @@ def candidate_from_evidence(
             hop["status"] in {"INSUFFICIENT_DATA", "NOT_ASSOCIATED"}
             for hop in assessment["hops"]
         )
-        or assessment["changes"]
         or assessment["incomplete_changes"]
     ):
         return None
     leader = leaders[0]
+    changes = leading_service_changes(
+        reported_changes(incident, evidence, regression_onset=None, limit=None),
+        leader["service"],
+    )
+    if changes is None:
+        return None
     path = leader["path"]
     if len(path) < 2:
         return None
@@ -115,6 +181,7 @@ def candidate_from_evidence(
             sort_keys=True,
         ),
         associated_signals=associated,
+        changes=changes,
     )
 
 

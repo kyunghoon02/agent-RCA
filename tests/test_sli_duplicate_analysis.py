@@ -7,7 +7,11 @@ import unittest
 from unittest.mock import patch
 
 import test_sli_rca_pipeline as fixture
-from incident_platform.sli_duplicate import DuplicateCandidate, SLIDuplicateGuard
+from incident_platform.sli_duplicate import (
+    DuplicateCandidate,
+    SLIDuplicateGuard,
+    leading_service_changes,
+)
 
 
 class CountingRunner(fixture.AssociationClaimingRunner):
@@ -167,3 +171,42 @@ class DuplicateAnalysisTests(unittest.TestCase):
             guard.remember(replace(anchor, incident_id="third"))
             self.assertIsNone(guard.take_match(alert))
             self.assertIsNone(guard.take_match(alert))
+
+    def test_guard_compares_only_equivalent_leading_service_changes(self):
+        change = {
+            "service": "payments",
+            "source": "prometheus",
+            "change_id": "request-timeout",
+            "unit": "milliseconds",
+            "onset_at": fixture.format_time(fixture.NOW),
+            "baseline_value": 0,
+            "incident_value": 472.8,
+            "evidence_id": "first-evidence",
+        }
+
+        def changes(*items):
+            return leading_service_changes(items, "payments")
+
+        anchor = DuplicateCandidate(
+            "first", "failure_rate", fixture.NOW, fixture.NOW + timedelta(seconds=60),
+            "signature", frozenset({"latency"}), changes(change),
+        )
+        alert = replace(anchor, incident_id="second", kind="latency")
+        equivalent = {**change, "incident_value": 472, "evidence_id": "second-evidence"}
+        self.assertTrue(anchor.matches(replace(alert, changes=changes(equivalent))))
+        for update in (
+            {"incident_value": 460},
+            {"baseline_value": 0.001},
+            {"baseline_value": 473},
+            {"onset_at": fixture.format_time(fixture.NOW + timedelta(seconds=1))},
+            {"unit": "seconds"},
+            {"source": "loki"},
+            {"change_id": "other-timeout"},
+        ):
+            with self.subTest(update=update):
+                other = changes({**change, **update})
+                self.assertFalse(anchor.matches(replace(alert, changes=other)))
+        self.assertFalse(anchor.matches(replace(alert, changes=())))
+        added = changes(change, {**change, "change_id": "another"})
+        self.assertFalse(anchor.matches(replace(alert, changes=added)))
+        self.assertIsNone(changes(change, {**change, "service": "orders"}))
