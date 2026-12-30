@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, within } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import { ReportTab } from "@/components/incident-detail/tabs/report-tab";
 import { WorkQueueCards } from "@/components/incident-detail/work-queue-cards";
@@ -29,6 +29,47 @@ function renderReport(
     />,
   );
 }
+
+it("shows stored SLI observations with their rank and Evidence outside the causal list", async () => {
+  const { detail, work } = await load("inc-frontend-0003");
+  const report = detail.reports[0].report;
+  const assessment = report.sli_assessment!;
+  const [cause, rejected] = report.hypotheses;
+  const [hop] = assessment.hops;
+  assessment.outcome = "ASSOCIATED_HOP";
+  assessment.leading_services = [hop.service];
+  assessment.hops = [{ ...hop, status: "ASSOCIATED" }];
+  const observation = {
+    ...cause,
+    cause_id: null,
+    confidence: 0,
+    summary: "Cart latency tracked the entrypoint.",
+    entity: {
+      kind: "Service",
+      api_version: "v1",
+      cluster_id: assessment.cluster_id,
+      namespace: assessment.namespace,
+      name: hop.service,
+      exists: true,
+      uid: null,
+    },
+    supporting_evidence_ids: hop.evidence_ids,
+    missing_evidence: assessment.missing_evidence,
+  };
+  report.hypotheses = [observation, rejected, { ...cause, rank: 3 }];
+
+  renderReport(detail, work);
+  const causal = within(screen.getByRole("heading", { name: "Ranked causal hypotheses (1)" }).parentElement!);
+  expect(causal.getByText(cause.summary)).toBeVisible();
+  expect(causal.getByText("#3")).toBeVisible();
+  expect(causal.queryByText(observation.summary)).toBeNull();
+  expect(screen.queryByText(rejected.summary)).toBeNull();
+  const sli = within(screen.getByText(observation.summary).parentElement!);
+  expect(sli.getByText("SLI observation")).toBeVisible();
+  expect(sli.getByText("#1")).toBeVisible();
+  expect(sli.getByRole("button", { name: hop.evidence_ids[0] })).toBeVisible();
+  expect(sli.queryByText(/confidence/i)).toBeNull();
+});
 
 describe("Agent-disabled empty state", () => {
   it("derives the waiting state from an unclaimed analysis work item", async () => {
@@ -336,8 +377,9 @@ describe("Symptom and fault localization", () => {
       });
       renderReport(detail, work);
 
-      expect(screen.getAllByText(/^#1 \(tied\)$/)).toHaveLength(2);
-      expect(screen.getByText("#3")).toBeInTheDocument();
+      const locations = within(screen.getByRole("heading", { name: "Investigation locations" }).parentElement!);
+      expect(locations.getAllByText(/^#1 \(tied\)$/)).toHaveLength(2);
+      expect(locations.getByText("#3")).toBeInTheDocument();
     });
 
     it.each([

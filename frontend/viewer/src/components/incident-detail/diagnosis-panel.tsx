@@ -7,7 +7,7 @@ import { AgentRuntimeBadge, RcaOutcomeBadge } from "@/components/status";
 import type { Diagnosis } from "@/lib/diagnosis";
 import { formatTimestamp } from "@/lib/format";
 import { proseItems, proseText, type ProseLanguage } from "@/lib/report-language";
-import { reportEvidenceIds, reportRequirementGaps } from "@/lib/report-refs";
+import { reportEvidenceIds, reportHypothesisGroups, reportRequirementGaps } from "@/lib/report-refs";
 import type { Incident, IncidentWorkState, ReportBundle, SliComparison } from "@/lib/types";
 
 const IMPACT_STATUS: Record<SliComparison["status"], string> = {
@@ -44,8 +44,7 @@ export function DiagnosisPanel({
   const entrypoint = assessment?.entrypoint ?? report?.fault_localization?.alerting_api;
   const root = report?.root_cause;
   const confirmed = diagnosis.outcome === "PROVEN" && Boolean(root);
-  const hypotheses = [...(report?.hypotheses ?? [])].sort((left, right) => left.rank - right.rank);
-  const hypothesis = hypotheses.find((item) => item.status !== "rejected");
+  const hypothesis = report ? reportHypothesisGroups(report).hypotheses.at(0) : undefined;
   const candidates = report?.fault_localization?.candidates ?? [];
   const firstRank = Math.min(...candidates.map(({ rank }) => rank));
   const leadingServices = candidates.length
@@ -56,10 +55,10 @@ export function DiagnosisPanel({
     ...(impact?.status === "INSUFFICIENT_DATA" && entrypoint ? [entrypoint.service] : []),
   ])];
   const nextChecks = [...new Set([
-    ...(!confirmed ? assessment?.missing_evidence ?? [] : []),
     ...(!confirmed && hypothesis
       ? proseItems(hypothesis.missing_evidence, hypothesis.missing_evidence_ko, language)
       : []),
+    ...(!confirmed ? assessment?.missing_evidence ?? [] : []),
     ...(report ? proseItems(report.remediation.verification_conditions, report.remediation.verification_conditions_ko, language) : []),
   ])];
   const firstCheck = nextChecks.at(0) ?? (missingServices.length
@@ -111,19 +110,21 @@ export function DiagnosisPanel({
               <p className="mt-1 text-xs text-muted-foreground">
                 {root ? "The report records a possible cause." : "No root cause was recorded for this Incident."}
               </p>
+              {hypothesis ? (
+                <div className="mt-1 break-words">
+                  <p><strong>Leading hypothesis</strong>{" "}
+                    {proseText(hypothesis.summary, hypothesis.summary_ko, language)}
+                  </p>
+                  <EntityRefLabel entity={hypothesis.entity} />
+                </div>
+              ) : !root && (
+                <p className="mt-1 text-xs text-muted-foreground">No causal hypothesis recorded.</p>
+              )}
               {leadingServices.length > 0 && (
                 <p className="mt-1 break-words">
                   <strong>Top investigation {leadingServices.length > 1 ? "locations (tied)" : "location"}</strong>{" "}
                   {leadingServices.join(", ")}
                 </p>
-              )}
-              {hypothesis && (
-                <div className="mt-1 break-words">
-                  <p><strong>Leading hypothesis</strong>{" "}
-                    {proseText(hypothesis.summary, hypothesis.summary_ko, language)}
-                  </p>
-                  {leadingServices.length === 0 && <EntityRefLabel entity={hypothesis.entity} />}
-                </div>
               )}
             </>
           ) : (

@@ -38,6 +38,7 @@ import type {
   ServiceChange,
 } from "@/lib/types";
 import { deriveDiagnosis, outcomeFromReport } from "@/lib/diagnosis";
+import { reportHypothesisGroups } from "@/lib/report-refs";
 import {
   hasKoreanProse,
   proseItems,
@@ -104,6 +105,7 @@ export function ReportTab({
   }
 
   const report = bundle.report;
+  const { hypotheses, observations, notes } = reportHypothesisGroups(report);
   // Korean is the default reading language, but only where the Report has it.
   const bilingual = hasKoreanProse(report);
   const language: ProseLanguage = bilingual ? languagePreference ?? chosenLanguage : "en";
@@ -196,6 +198,37 @@ export function ReportTab({
             </section>
           )}
 
+          <section>
+            <h3 className="mb-1.5 text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+              Ranked causal hypotheses ({hypotheses.length})
+            </h3>
+            {hypotheses.length > 1 && (
+              <div className="mb-2 rounded border border-border p-2">
+                <HypothesisChart hypotheses={hypotheses} />
+              </div>
+            )}
+            {hypotheses.length > 0 ? (
+              <ol className="flex flex-col gap-2">
+                {hypotheses.map((hypothesis) => (
+                  <li key={hypothesis.rank} value={hypothesis.rank}>
+                    <HypothesisCard
+                      hypothesis={hypothesis}
+                      language={language}
+                      onFocusEvidence={onFocusEvidence}
+                    />
+                  </li>
+                ))}
+              </ol>
+            ) : (
+              <p className="text-sm text-muted-foreground">No causal hypothesis recorded.</p>
+            )}
+            {notes.map((note) => (
+              <div key={note.rank} className="mt-2">
+                <HypothesisCard hypothesis={note} language={language} onFocusEvidence={onFocusEvidence} kind="Analysis note" />
+              </div>
+            ))}
+          </section>
+
           {report.symptom && (
             <SymptomSection
               symptom={report.symptom}
@@ -207,6 +240,15 @@ export function ReportTab({
           {report.sli_assessment && (
             <section className="rounded border border-border px-3 py-2.5">
               <h3 className="text-sm font-semibold">SLI evidence and coverage</h3>
+              {observations.length > 0 && (
+                <ul className="mt-2 flex flex-col gap-2">
+                  {observations.map((observation) => (
+                    <li key={observation.rank}>
+                      <HypothesisCard hypothesis={observation} language={language} onFocusEvidence={onFocusEvidence} kind="SLI observation" />
+                    </li>
+                  ))}
+                </ul>
+              )}
               <EvidenceIdList
                 label="Assessment Evidence"
                 ids={report.sli_assessment.evidence_ids}
@@ -235,30 +277,6 @@ export function ReportTab({
             incomplete={report.sli_assessment?.incomplete_changes ?? []}
             onFocusEvidence={onFocusEvidence}
           />
-
-          <section>
-            <h3 className="mb-1.5 text-xs font-semibold uppercase tracking-wide text-muted-foreground">
-              Ranked hypotheses ({report.hypotheses.length})
-            </h3>
-            {report.hypotheses.length > 1 && (
-              <div className="mb-2 rounded border border-border p-2">
-                <HypothesisChart hypotheses={report.hypotheses} />
-              </div>
-            )}
-            <ol className="flex flex-col gap-2">
-              {[...report.hypotheses]
-                .sort((left, right) => left.rank - right.rank)
-                .map((hypothesis) => (
-                  <li key={hypothesis.rank}>
-                    <HypothesisCard
-                      hypothesis={hypothesis}
-                      language={language}
-                      onFocusEvidence={onFocusEvidence}
-                    />
-                  </li>
-                ))}
-            </ol>
-          </section>
 
           <div className="grid gap-2 md:grid-cols-2">
             <section className="rounded border border-border px-3 py-2.5">
@@ -527,40 +545,45 @@ function HypothesisCard({
   hypothesis,
   language,
   onFocusEvidence,
+  kind,
 }: {
   hypothesis: RcaHypothesis;
   language: ProseLanguage;
   onFocusEvidence: (evidenceId: string) => void;
+  kind?: "SLI observation" | "Analysis note";
 }) {
   return (
     <div className="rounded border border-border px-3 py-2.5">
       <div className="flex flex-wrap items-center gap-2">
         <span className="tabular text-xs font-semibold">#{hypothesis.rank}</span>
-        <Badge tone={HYPOTHESIS_TONE[hypothesis.status]}>{hypothesis.status}</Badge>
+        <Badge tone={kind ? "neutral" : HYPOTHESIS_TONE[hypothesis.status]}>{kind ?? hypothesis.status}</Badge>
         {hypothesis.cause_id && (
           <span className="font-mono text-xs text-muted-foreground">
             {hypothesis.cause_id}
           </span>
         )}
-        <span className="tabular text-xs text-muted-foreground">
-          confidence {formatRatio(hypothesis.confidence)}
-        </span>
-        <div
-          className="ml-auto h-1.5 w-24 overflow-hidden rounded-full bg-muted"
-          role="img"
-          aria-label={`Confidence ${formatRatio(hypothesis.confidence)}`}
-        >
-          <div
-            className={cn(
-              "h-full rounded-full",
-              hypothesis.status === "supported" && "bg-status-success",
-              hypothesis.status === "competing" && "bg-status-warning",
-              hypothesis.status === "unresolved" && "bg-status-info",
-              hypothesis.status === "rejected" && "bg-status-neutral",
-            )}
-            style={{ width: `${Math.round(hypothesis.confidence * 100)}%` }}
-          />
-        </div>
+        {!kind && (
+          <>
+            <span className="tabular text-xs text-muted-foreground">
+              confidence {formatRatio(hypothesis.confidence)}
+            </span>
+            <div
+              className="ml-auto h-1.5 w-24 overflow-hidden rounded-full bg-muted"
+              role="img"
+              aria-label={`Confidence ${formatRatio(hypothesis.confidence)}`}
+            >
+              <div
+                className={cn(
+                  "h-full rounded-full",
+                  hypothesis.status === "supported" && "bg-status-success",
+                  hypothesis.status === "competing" && "bg-status-warning",
+                  hypothesis.status === "unresolved" && "bg-status-info",
+                )}
+                style={{ width: `${Math.round(hypothesis.confidence * 100)}%` }}
+              />
+            </div>
+          </>
+        )}
       </div>
 
       <p className="mt-1.5 text-sm leading-relaxed">
@@ -571,10 +594,10 @@ function HypothesisCard({
       </div>
 
       <EvidenceIdList
-        label="Supporting"
+        label={kind === "SLI observation" ? "Evidence" : "Supporting"}
         ids={hypothesis.supporting_evidence_ids}
         onFocus={onFocusEvidence}
-        tone="support"
+        tone={kind === "SLI observation" ? "neutral" : "support"}
       />
       <EvidenceIdList
         label="Contradicting"
@@ -583,7 +606,7 @@ function HypothesisCard({
         tone="contradict"
       />
 
-      {hypothesis.missing_evidence.length > 0 && (
+      {kind !== "SLI observation" && hypothesis.missing_evidence.length > 0 && (
         <div className="mt-1.5">
           <p className="text-xs font-medium text-muted-foreground">Missing Evidence</p>
           <ul className="mt-0.5 flex list-disc flex-col gap-0.5 pl-4 text-sm text-muted-foreground">
