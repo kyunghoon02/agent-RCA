@@ -102,6 +102,53 @@ Neo4j를 쓰던 이전 구성에서 올릴 때는 `docker compose up --detach --
 
 `docker compose down`은 데이터를 남긴다. `--volumes`를 붙이면 Incident와 Report도 지워진다.
 
+## 복구 조치 후 SLI 확인
+
+오류율과 p95 지연을 정의한 v1.1 서비스 어댑터에서 사용한다. 기본값은 꺼짐이다.
+`.env`에 `AGENT_RCA_RECOVERY_VERIFICATION_ENABLED=true`를 설정하고
+`docker compose up -d --build incident-worker`로 반영한다. pgvector 구성에서는
+아래 과거 장애 검색 절에 나온 두 Compose 파일을 함께 지정한다.
+
+이미 수행한 조치만 기록한다. `INCIDENT_ID`는 기존 장애 ID, `ACTOR`는 수행자,
+`ACTED_AT`은 시간대를 포함한 실제 조치 시각(예: `2026-12-01T18:20:00+09:00`)이다.
+시각은 알림 시작 이후여야 한다. 명령은 서비스를 변경하지 않는다.
+
+```bash
+docker compose exec -T incident-worker python tools/manage_recovery_actions.py record "$INCIDENT_ID" \
+  --at "$ACTED_AT" --by "$ACTOR" --action "직전 버전으로 롤백"
+docker compose exec -T incident-worker python tools/manage_recovery_actions.py show "$INCIDENT_ID"
+```
+
+워커는 새 장애 처리를 우선하고, 여유가 생기면 알림에 연결된 진입 API를 조회한다.
+조치 직후에는 `onset_lead_seconds`와 쿼리의 가장 긴 범위 중 큰 값만큼 기다린다.
+Recording rule 내부의 범위도 `onset_lead_seconds`에 반영한다.
+예시 어댑터라면 5분을 제외한 뒤 10분을 관측하고 수집 지연 1분을 더 기다리므로
+첫 결과는 빨라도 조치 후 약 16분 뒤에 나온다.
+
+`show`의 `verification.checks`에 구간별 결과가 쌓인다. 최종 판정은
+`verification.state`가 `COMPLETED`일 때 `verification.verdict`에서 확인한다.
+
+| 판정 | 의미 |
+|---|---|
+| `RECOVERED` | 충분한 트래픽과 표본에서 오류율과 p95가 모두 기준 구간 대비 악화 임계값 미만이다. |
+| `NOT_RECOVERED` | 하나 이상의 지표에서 지속적인 악화가 관측 구간 끝까지 이어졌다. |
+| `INSUFFICIENT_DATA` | 트래픽 부족, 지표 누락, 불안정한 변화 등으로 판단할 수 없다. 구간별 사유 코드를 확인한다. |
+
+기본 검사 구간은 600초(`AGENT_RCA_RECOVERY_STABLE_SECONDS`), 대기 구간을 제외한
+관측 한도는 3600초(`AGENT_RCA_RECOVERY_MAX_SECONDS`)다. 다음 조치가 있으면 그 시각까지의
+완전한 구간만 사용한다. 복구 판정은 해당 구간에만 유효하며 SLO 충족이나 조치의
+인과관계를 보증하지 않는다. 복구 판정 이후의 재발은 이 검사에서 추적하지 않는다.
+
+잘못 기록한 조치는 `show`에서 확인한 `ACTION_ID`로 철회한다. `export`는 철회하지 않은
+조치만 [과거 장애 사례](../../knowledge/README.md)의 `actions` 초안으로 출력한다.
+운영자가 검토 후 각 `result`를 `succeeded`, `partial`, `failed` 중 하나로 채워서 등록한다.
+
+```bash
+docker compose exec -T incident-worker python tools/manage_recovery_actions.py retract "$ACTION_ID" \
+  --by "$ACTOR" --reason "시각 입력 오류"
+docker compose exec -T incident-worker python tools/manage_recovery_actions.py export "$INCIDENT_ID"
+```
+
 ## 과거 장애 검색
 
 `.env`에 `AGENT_RCA_INCIDENT_MEMORY_ENABLED=true`를 설정한다.

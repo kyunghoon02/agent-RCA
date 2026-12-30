@@ -30,6 +30,17 @@ from .prometheus import (
 
 
 _LABEL_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_RANGE = re.compile(r"\[((?:[0-9]+(?:ms|[smhdwy]))+)(?::[^\]]*)?\]")
+_DURATION = re.compile(r"([0-9]+)(ms|[smhdwy])")
+_DURATION_SECONDS = {
+    "ms": 0.001,
+    "s": 1,
+    "m": 60,
+    "h": 3600,
+    "d": 86400,
+    "w": 604800,
+    "y": 31536000,
+}
 
 
 @dataclass(frozen=True)
@@ -134,6 +145,25 @@ class PrometheusAPIFeatureQuerySpec:
             }[metric]
         except KeyError as error:
             raise ValueError(f"unsupported KRCA metric: {metric}") from error
+
+    @property
+    def longest_range_seconds(self) -> float:
+        """How far back a current sample looks, as far as the queries say.
+
+        A recording rule hides its own range.
+        """
+
+        return max(
+            (
+                sum(
+                    int(amount) * _DURATION_SECONDS[unit]
+                    for amount, unit in _DURATION.findall(duration)
+                )
+                for metric in ("failure_rate", "latency", "qps")
+                for duration in _RANGE.findall(self.template_for(metric))
+            ),
+            default=0,
+        )
 
 
 @dataclass(frozen=True)
@@ -258,6 +288,20 @@ class PrometheusAPIFeatureProvider:
             drafts.append(draft)
             partial_reasons.extend(edge_partial)
         return self._batch(drafts, partial_reasons, cache)
+
+    def read_api(
+        self, api: APIRef, request: CollectionRequest
+    ) -> Dict[str, _SeriesObservation]:
+        """Read the SLIs and the traffic of one API, checked like any other series."""
+
+        if api.service not in request.scope.resource_names:
+            raise PermanentProviderError("the API is outside the requested scope")
+        deadline = time.monotonic() + request.timeout_seconds
+        cache: Dict[Tuple[str, APIRef], _SeriesObservation] = {}
+        return {
+            metric: self._query(metric, api, request, deadline, cache)
+            for metric in (*SLI_KINDS, "qps")
+        }
 
     def _collect_entrypoint(
         self, sli: SLIAssessmentRequest, request: CollectionRequest

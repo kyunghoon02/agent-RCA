@@ -1,0 +1,52 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:agent-rca:schema:recovery-action",
+  "title": "Recovery action an operator performed",
+  "description": "A statement by the operator. Agent-RCA never performs the action itself.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "action_id",
+    "incident_id",
+    "performed_at",
+    "performed_by",
+    "description"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "1.0.0"
+    },
+    "action_id": {
+      "type": "string",
+      "pattern": "^act-[a-f0-9]{24}$"
+    },
+    "incident_id": {
+      "type": "string",
+      "pattern": "^inc-[a-z0-9][a-z0-9-]{7,63}$"
+    },
+    "performed_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "performed_by": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 200,
+      "pattern": "\\S"
+    },
+    "description": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 500,
+      "pattern": "\\S"
+    },
+    "detail": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 250,
+      "pattern": "\\S",
+      "description": "Shorter than in a past case, where the observed SLIs are added to it."
+    }
+  }
+}

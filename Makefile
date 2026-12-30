@@ -22,7 +22,7 @@ NATIVE_ALERT_NAME ?= OnlineBoutiqueCheckoutHighFailureRate
 
 .PHONY: bootstrap-dev validate-docs validate-phase0 test-core validate-core test-sli-duplicate-analysis test-network-policy-rca validate-alert-rules deploy-workload-alerts smoke-agent-rca \
 	smoke-live-krca smoke-live-stategraph \
-	sync-knowledge-vectors sync-incident-memory-vectors test-incident-memory evaluate-knowledge-retrieval evaluate-rca gcp-readiness \
+	sync-knowledge-vectors sync-incident-memory-vectors test-incident-memory test-recovery evaluate-knowledge-retrieval evaluate-rca gcp-readiness \
 	render-online-boutique build-online-boutique-otel-images terraform-fmt terraform-validate \
 	render-incident-platform build-incident-platform-image \
 	bootstrap-ansible ansible-syntax ansible-ping bootstrap-kubernetes \
@@ -92,6 +92,10 @@ sync-incident-memory-vectors:
 # Set PGVECTOR_TEST_DSN to a disposable database that has the vector extension.
 test-incident-memory:
 	PYTHONPATH=src $(CORE_PYTHON) -m unittest tests.test_incident_memory tests.test_embeddings tests.test_vector_knowledge tests.test_knowledge_retrieval -v
+
+# Set POSTGRES_TEST_DSN to a disposable database to include its integration tests.
+test-recovery:
+	PYTHONPATH=src $(CORE_PYTHON) -m unittest tests.test_recovery -v
 
 evaluate-knowledge-retrieval:
 	PYTHONPATH=src .venv/bin/python tools/evaluate_knowledge_retrieval.py
