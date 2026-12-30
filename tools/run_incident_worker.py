@@ -21,6 +21,8 @@ from incident_platform.collectors import (
     CollectorSpec,
     IncidentCollectionService,
 )
+from incident_platform.discovery import DiscoveryRepository, DiscoveryScope
+from incident_platform.discovery_krca import KRCADiscovery
 from incident_platform.errors import WorkLeaseLost
 from incident_platform.evidence import EvidenceWindow, ResourceScope, format_time, parse_time
 from incident_platform.incident_work import (
@@ -166,6 +168,7 @@ class IncidentWorkerRuntimeConfig:
     # Reads the SLIs again after an operator recorded a recovery action.
     recovery_verification_enabled: bool = False
     recovery_policy: RecoveryPolicy = RecoveryPolicy()
+    discovery_environment: str = ""
 
     def __post_init__(self) -> None:
         validate_claim_request(
@@ -211,6 +214,11 @@ class IncidentWorkerRuntimeConfig:
         )
         return cls(
             kubernetes_enabled=kubernetes_enabled,
+            discovery_environment=(
+                _required_environment("DISCOVERY_ENVIRONMENT")
+                if _boolean_environment("INCIDENT_WORKER_DISCOVERY_ENABLED", False)
+                else ""
+            ),
             recovery_verification_enabled=_boolean_environment(
                 "INCIDENT_WORKER_RECOVERY_VERIFICATION_ENABLED", False
             ),
@@ -483,6 +491,7 @@ class ProfileAwareIncidentCollectionService:
         *,
         loki_client: LokiHTTPAPI | None = None,
         provider_timeout_seconds: float = 20.0,
+        discovery: KRCADiscovery | None = None,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
         if krca_config.logs is not None and loki_client is None:
@@ -494,6 +503,7 @@ class ProfileAwareIncidentCollectionService:
         self._base_specs = base_specs
         self._prometheus_client = prometheus_client
         self._krca_config = krca_config
+        self._discovery = discovery
 
     def collect_claimed_incident(
         self,
@@ -506,7 +516,13 @@ class ProfileAwareIncidentCollectionService:
         incident = self._repository.get(claim.incident_id)
         profile = _selected_krca_profile(incident, self._krca_config)
         specs = list(self._rooted_specs(scope))
-        if profile is not None:
+        if profile is not None and self._discovery is not None:
+            profile = self._discovery.profile(
+                incident, profile, cutoff=observed_at or self._clock()
+            )
+        if profile is not None and (
+            profile.dependencies or self._krca_config.is_service_adapter
+        ):
             sli = self._krca_config.sli_request(profile, incident)
             specs.append(
                 CollectorSpec(
@@ -604,6 +620,8 @@ class ProfileAwareIncidentCollectionService:
     ) -> CollectionRun:
         incident = self._repository.get(request.incident_id)
         profile = _selected_krca_profile(incident, self._krca_config)
+        if profile is not None and self._discovery is not None:
+            profile = self._discovery.profile(incident, profile)
         if (
             incident["status"] != "LOCALIZING"
             or profile is None
@@ -754,6 +772,8 @@ def build_collection_service(
     config: IncidentWorkerRuntimeConfig,
     incident_repository: PostgreSQLIncidentRepository,
     krca_config: KRCARuntimeConfig,
+    *,
+    discovery: KRCADiscovery | None = None,
 ) -> ProfileAwareIncidentCollectionService:
     prometheus_client = PrometheusHTTPAPI(config.prometheus_base_url)
     specs = {
@@ -793,6 +813,7 @@ def build_collection_service(
             else None
         ),
         provider_timeout_seconds=config.provider_timeout_seconds,
+        discovery=discovery,
     )
 
 
@@ -808,8 +829,9 @@ class IncidentWorker:
         krca_config: KRCARuntimeConfig | None = None,
         krca_localization_service: KRCAGuidedIncidentLocalizationService | None = None,
         *,
-        register_services: Callable[[str], None] | None = None,
+        register_services: Callable[..., None] | None = None,
         recovery_verifier: RecoveryVerifier | None = None,
+        discovery: KRCADiscovery | None = None,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
         self._config = config
@@ -830,6 +852,7 @@ class IncidentWorker:
         self._krca_localization = krca_localization_service
         self._register_services = register_services
         self._recovery = recovery_verifier
+        self._discovery = discovery
         self._clock = clock
 
     def process_one(self) -> Mapping[str, Any]:
@@ -982,15 +1005,23 @@ class IncidentWorker:
                 ),
                 max_candidates=self._config.localization_max_candidates,
             )
-            if self._register_services is not None:
-                self._register_services(claim.incident_id)
             profile = (
                 _selected_krca_profile(incident, self._krca_config)
                 if self._krca_config is not None
                 else None
             )
+            if profile is not None and self._discovery is not None:
+                profile = self._discovery.profile(incident, profile)
+            if self._register_services is not None:
+                if profile is not None and self._discovery is not None:
+                    services = sorted(set(self._krca_config.service_names) | set(profile.resource_names))
+                    self._register_services(claim.incident_id, service_names=services)
+                else:
+                    self._register_services(claim.incident_id)
             krca_run = None
-            if profile is not None:
+            if profile is not None and (
+                profile.dependencies or self._krca_config.is_service_adapter
+            ):
                 assert self._krca_localization is not None
                 plan = self._krca_localization.plan(
                     resolution_request,
@@ -1172,17 +1203,32 @@ def build_worker(config: IncidentWorkerRuntimeConfig) -> IncidentWorker:
     localization_work_repository = PostgreSQLIncidentLocalizationWorkRepository(
         connection_factory
     )
-    krca_config = load_krca_runtime_config(Path(config.krca_config_path))
+    krca_config = load_krca_runtime_config(
+        Path(config.krca_config_path),
+        allow_empty_propagation=bool(config.discovery_environment),
+    )
     if krca_config.cluster_id != config.cluster_id:
         raise ValueError("KRCA config cluster_id does not match the worker")
     if krca_config.namespace != config.target_namespace:
         raise ValueError("KRCA config namespace does not match the worker")
     if krca_config.collection.timeout_seconds > config.lease_seconds / 2:
         raise ValueError("KRCA collection timeout does not fit inside the work lease")
+    discovery = None
+    if config.discovery_environment:
+        discovery = KRCADiscovery(
+            DiscoveryRepository(connection_factory),
+            DiscoveryScope(
+                config.discovery_environment, config.cluster_id, config.target_namespace
+            ),
+            krca_config,
+            max_depth=config.localization_max_depth,
+            max_services=config.localization_max_candidates,
+        )
     collection_service = build_collection_service(
         config,
         incident_repository,
         krca_config,
+        discovery=discovery,
     )
     graph_repository = PostgreSQLStateGraphRepository(connection_factory)
     resolver = ServiceToEntityResolver(
@@ -1213,7 +1259,8 @@ def build_worker(config: IncidentWorkerRuntimeConfig) -> IncidentWorker:
         incident_localization_service,
     )
     krca_localization_service = KRCAGuidedIncidentLocalizationService(
-        resolver,
+        # Discovery candidates can seed KRCA only through validated feature evidence.
+        ServiceToEntityResolver(graph_repository) if discovery is not None else resolver,
         incident_localization_service,
     )
     return IncidentWorker(
@@ -1235,6 +1282,7 @@ def build_worker(config: IncidentWorkerRuntimeConfig) -> IncidentWorker:
                 service_names=krca_config.service_names,
             )
         ),
+        discovery=discovery,
         recovery_verifier=(
             RecoveryVerifier(
                 PostgreSQLRecoveryRepository(connection_factory),
