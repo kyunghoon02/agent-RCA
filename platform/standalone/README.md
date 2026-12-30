@@ -101,3 +101,52 @@ Neo4j를 쓰던 이전 구성에서 올릴 때는 `docker compose up --detach --
 지운다.
 
 `docker compose down`은 데이터를 남긴다. `--volumes`를 붙이면 Incident와 Report도 지워진다.
+
+## 로컬 MCP 연결
+
+로컬에서 프로세스를 실행할 수 있는 MCP 클라이언트로 장애를 조회한다.
+클라이언트가 Go 서버를 시작하고 표준 입출력(stdio)으로 통신한다.
+서버는 Compose 내부의 Viewer API만 호출하며 별도 포트를 열지 않는다.
+기존 Python 워커가 분석을 담당한다.
+
+앞에서 `.env`를 설정한 뒤 `platform/standalone`에서 실행한다.
+
+```bash
+docker compose up -d --wait viewer-api
+docker compose --profile mcp build mcp
+```
+
+이미 전체 서비스를 실행했다면 두 번째 명령만 필요하다. Viewer API만 시작하면 저장된
+기록을 읽을 수 있다. 새 알림을 분석하려면 위 실행 절차대로 워커도 실행한다.
+
+`mcpServers` 형식을 쓰는 클라이언트의 설정 예시다. 아래 경로를 이 저장소의
+`compose.yaml` 절대 경로로 바꾼다. Windows에서도 `C:/Github/agent-RCA/platform/standalone/compose.yaml`
+처럼 쓸 수 있다.
+
+```json
+{
+  "mcpServers": {
+    "agent-rca": {
+      "command": "docker",
+      "args": [
+        "compose", "-f", "/path/to/agent-RCA/platform/standalone/compose.yaml",
+        "--profile", "mcp", "run", "--rm", "-T", "--no-deps", "mcp"
+      ]
+    }
+  }
+}
+```
+
+클라이언트를 다시 연결하고 “최근 장애 목록을 보고 첫 번째 장애의 상세 정보와
+분석 진행 상태를 확인해 줘”라고 요청한다. `list_incidents`로 받은 ID를
+`get_incident`, `get_incident_work`에 사용한다. 아직 알림이 없으면 목록이 비어 있다.
+분석 재실행이나 서비스 변경 도구는 제공하지 않는다.
+
+Viewer 토큰은 Compose가 `.env`에서 읽으므로 클라이언트 설정에 복사하지 않는다.
+MCP는 공백 없는 ASCII 문자 16자 이상의 `VIEWER_BEARER_TOKEN`을 요구한다.
+연결한 클라이언트는 이 토큰으로 조회 가능한 장애 기록을 읽을 수 있다.
+외부 모델로 장애 정보가 전송될 수 있으므로 해당 데이터를 처리해도 되는 클라이언트에만 연결한다.
+
+상세 응답은 최대 8 MiB다. 클라이언트가 긴 결과를 생략하면 Viewer에서 해당 장애를 확인한다.
+Go 모듈을 변경했다면 저장소의 `mcp` 디렉터리에서 Go 1.27로 `go vet ./...`와
+`go test -race ./...`를 실행한 뒤 이미지를 다시 빌드하고 클라이언트를 재연결한다.

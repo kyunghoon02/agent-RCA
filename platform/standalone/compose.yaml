@@ -164,5 +164,21 @@ services:
       viewer-api:
         condition: service_healthy
 
+  # A local stdio MCP server, started on demand by the MCP client:
+  # docker compose --profile mcp run --rm -T --no-deps mcp
+  mcp:
+    <<: *hardening
+    profiles: ["mcp"]
+    image: agent-rca-mcp:local
+    build:
+      context: ../../mcp
+    restart: "no"
+    environment:
+      VIEWER_API_ORIGIN: http://viewer-api:8080
+      VIEWER_BEARER_TOKEN: ${VIEWER_BEARER_TOKEN:?set VIEWER_BEARER_TOKEN in .env}
+    depends_on:
+      viewer-api:
+        condition: service_healthy
+
 volumes:
   postgresql-data:

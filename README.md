@@ -468,6 +468,7 @@ evaluation/          preregistration, scenario와 Ground Truth isolation policy
 frontend/viewer/     read-only Incident/RCA Viewer
 infra/terraform/     GCP VPC, IAM과 Compute Engine provisioning
 knowledge/           versioned operational reference와 retrieval index
+mcp/                 Go 기반 로컬 stdio MCP 서버 (Viewer API 읽기 전용)
 platform/            Kubernetes manifest와 Kustomize base, standalone Compose
 src/                 Incident, Evidence, StateGraph와 Agent RCA core
 tests/               deterministic fixture와 contract test
@@ -487,6 +488,7 @@ truth이고, 하위 README는 해당 컴포넌트의 설치·실행 명령만 �
 - [KRCA-style API Drilldown](contracts/krca-drilldown.md)
 - [Service Adapter Onboarding](config/examples/README.md)
 - [Standalone Runtime](platform/standalone/README.md)
+- [로컬 MCP 연결](platform/standalone/README.md#로컬-mcp-연결)
 - [Temporal StateGraph Model](contracts/graph/stategraph-model.yaml)
 - [Viewer Contract](contracts/viewer.md)
 - [Agent RCA Runtime Scope](config/project-scope.yaml)
