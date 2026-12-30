@@ -32,6 +32,7 @@ SIGNAL_UNITS: Tuple[str, ...] = (
 )
 LOG_UNIT = "per_minute"
 NO_BASELINE_LOGS = "NO_BASELINE_LOG_LINES"
+SERIES_LOST = "SERIES_LOST_BEFORE_END"
 MAXIMUM_REPORTED_CHANGES = 20
 # A collector, the Evidence it yields per service, and what a report calls that.
 _CHANGE_COLLECTORS = {
@@ -248,6 +249,17 @@ def compare_signal(
         policy.minimum_samples,
         window.step_seconds,
     )
+    if not breaches and ends_early(
+        [time for time in samples if time < window.boundary],
+        evaluated[-1][0],
+        start=window.start,
+        end=window.end,
+        step_seconds=window.step_seconds,
+        minimum_samples=policy.minimum_samples,
+    ):
+        # What was seen before the series stopped does not describe the rest.
+        result["reason_codes"].append(SERIES_LOST)
+        return result
     values = dict(evaluated)
     result.update(
         status="CHANGED" if breaches else "UNCHANGED",
@@ -363,6 +375,37 @@ def _sustained(
     return sustained
 
 
+def longest_gap(times: Sequence[float], step_seconds: int) -> int:
+    """How many consecutive steps are missing at most between two samples."""
+
+    ordered = sorted(times)
+    return max(
+        (round((b - a) / step_seconds) - 1 for a, b in zip(ordered, ordered[1:])),
+        default=0,
+    )
+
+
+def ends_early(
+    baseline_times: Sequence[float],
+    last: float,
+    *,
+    start: float,
+    end: float,
+    step_seconds: int,
+    minimum_samples: int,
+) -> bool:
+    """Whether a series stopped before the window did.
+
+    One missing step is ordinary scrape timing. A series that also had gaps in its
+    baseline may miss as many again, but never enough to hide a sustained change.
+    """
+
+    expected = start + math.floor((end - start) / step_seconds + 1e-9) * step_seconds
+    usual = longest_gap(baseline_times, step_seconds)
+    allowed = max(1, min(usual, minimum_samples - 1))
+    return round((expected - last) / step_seconds) > allowed
+
+
 def _text(value: float) -> str:
     return format_time(datetime.fromtimestamp(value, tz=timezone.utc))
 
@@ -376,12 +419,16 @@ def incomplete_changes(
     incident: Mapping[str, Any],
     evidence: Sequence[Mapping[str, Any]],
     downstream: Optional[Mapping[str, Any]] = None,
+    *,
+    associated: Sequence[str] = (),
 ) -> List[str]:
     """Name every comparison that could not be made, or lacks part of its data.
 
     ``downstream`` is the stored record of the later collection from the suspected
     services. A failed collector leaves no Evidence, so the services it was asked
     about are checked against what arrived, separately for both collections.
+    ``associated`` are the services the report ranks. One that no collection was
+    asked about is named too, so that its silence is not read as "nothing changed".
     """
 
     compared = [item for item in evidence if is_change_evidence(item)]
@@ -409,6 +456,16 @@ def incomplete_changes(
             for feature_set, name in (_CHANGE_COLLECTORS[collector],)
             for service in services
             if (feature_set, service) not in arrived
+        ),
+        *(
+            f"A comparison of {_CHANGE_COLLECTORS[collector][1]} for {service}: "
+            "the service was not selected for detailed collection"
+            for service in dict.fromkeys(associated)
+            if not any(service in services for services, _ in asked)
+            for collector in dict.fromkeys(
+                item["collector"] for _, statuses in asked for item in statuses
+            )
+            if collector in _CHANGE_COLLECTORS
         ),
     ]
 
