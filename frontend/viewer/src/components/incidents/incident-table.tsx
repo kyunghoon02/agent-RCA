@@ -21,44 +21,42 @@ import {
 } from "@/lib/incident-list";
 import { Badge } from "@/components/ui/badge";
 import * as React from "react";
-import { entityNamespace } from "@/lib/lifecycle";
-import type { IncidentSummary } from "@/lib/types";
+import { SEVERITIES, type IncidentSummary } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
-const COLUMNS = [
-  "Severity",
-  "Pipeline",
-  "RCA Report",
-  "Alert",
-  "Source entity",
-  "Namespace",
-  "Updated",
-  "Collector problems",
-];
+const COLUMNS = ["Alert / source", "Severity", "Analysis stage", "RCA report", "Updated", "Collector issues"];
 
 export function IncidentTable({
   items,
   selectedId,
   onSelect,
   collapseRepeats = true,
+  order = "recent",
 }: {
   items: IncidentSummary[];
   selectedId: string | null;
   onSelect: (incidentId: string) => void;
   collapseRepeats?: boolean;
+  order?: "recent" | "severity";
 }) {
-  const rows = React.useMemo(
-    () =>
-      collapseRepeats
-        ? groupRepeatedIncidents(items)
-        : items.map((item) => ({ kind: "single" as const, key: item.incident_id, item })),
-    [items, collapseRepeats],
-  );
+  const rows = React.useMemo(() => {
+    const grouped = collapseRepeats
+      ? groupRepeatedIncidents(items)
+      : items.map((item) => ({ kind: "single" as const, key: item.incident_id, item }));
+    if (order === "recent") return grouped;
+
+    // Sort after grouping so distinct runs cannot merge under a different order.
+    const severityRank = (row: (typeof grouped)[number]) =>
+      SEVERITIES.indexOf((row.kind === "single" ? row.item : row.latest).severity);
+    return grouped.sort((left, right) => severityRank(right) - severityRank(left));
+  }, [items, collapseRepeats, order]);
 
   return (
-    <Table>
+    <Table className="incident-table" role="table">
       <caption className="sr-only">
-        Incidents ordered by last update, most recent first.
+        {order === "recent"
+          ? "Incidents ordered by last update, most recent first."
+          : "Incidents on this page ordered by severity, highest first."}
       </caption>
       <TableHeader>
         <TableRow>
@@ -69,7 +67,7 @@ export function IncidentTable({
           ))}
         </TableRow>
       </TableHeader>
-      <TableBody>
+      <TableBody role="rowgroup">
         {rows.map((row) =>
           row.kind === "single" ? (
             <IncidentRow
@@ -107,16 +105,33 @@ function RepeatGroup({
 }) {
   const [open, setOpen] = React.useState(false);
   const latest = items[0];
-  const namespace = entityNamespace(latest.source_entity);
   const summary = summariseRepeatGroup(items);
 
   return (
     <>
-      <TableRow className="bg-surface-sunken/60">
-        <TableCell>
+      <TableRow role="row" className="bg-surface-sunken/60">
+        <TableCell role="cell">
+          <button
+            type="button"
+            aria-expanded={open}
+            onClick={() => setOpen((current) => !current)}
+            className="flex items-center gap-1.5 text-left font-medium hover:underline"
+          >
+            <ChevronRight
+              aria-hidden="true"
+              className={cn("size-3 shrink-0 transition-transform", open && "rotate-90")}
+            />
+            <span className="min-w-0 break-words">{latest.alert_name}</span>
+          </button>
+          <span className="text-xs text-muted-foreground">
+            {items.length} repeated runs on this entity
+          </span>
+          <EntityRefLabel entity={latest.source_entity} className="incident-source" />
+        </TableCell>
+        <TableCell role="cell">
           <SeverityBadge severity={latest.severity} />
         </TableCell>
-        <TableCell>
+        <TableCell role="cell">
           {/*
            * A run can span several lifecycle statuses at once, so the newest
            * member's badge would misrepresent the group.
@@ -127,9 +142,9 @@ function RepeatGroup({
             <IncidentStatusBadge status={latest.status} />
           )}
         </TableCell>
-        <TableCell>
+        <TableCell role="cell">
           {summary.isMixed ? (
-            <span className="tabular whitespace-nowrap text-[11px]">
+            <span className="tabular text-xs">
               <span
                 className={
                   summary.reportAvailableCount > 0
@@ -146,31 +161,10 @@ function RepeatGroup({
             <ReportCell status={latest.status} />
           )}
         </TableCell>
-        <TableCell className="max-w-[22rem]">
-          <button
-            type="button"
-            aria-expanded={open}
-            onClick={() => setOpen((current) => !current)}
-            className="flex items-center gap-1.5 text-left font-medium hover:underline"
-          >
-            <ChevronRight
-              aria-hidden="true"
-              className={cn("size-3 shrink-0 transition-transform", open && "rotate-90")}
-            />
-            <span className="truncate">{latest.alert_name}</span>
-          </button>
-          <span className="text-[11px] text-muted-foreground">
-            {items.length} repeated runs on this entity
-          </span>
-        </TableCell>
-        <TableCell className="max-w-[18rem] truncate">
-          <EntityRefLabel entity={latest.source_entity} showNamespace={false} />
-        </TableCell>
-        <TableCell className="text-xs text-muted-foreground">{namespace ?? "—"}</TableCell>
-        <TableCell className="tabular text-xs">
+        <TableCell role="cell" className="tabular text-xs">
           {formatTimestamp(latest.updated_at)}
         </TableCell>
-        <TableCell className="tabular">
+        <TableCell role="cell" className="tabular">
           {/* The total across the run, matching how a single row reads. */}
           <CollectorProblemCell count={summary.collectorProblemTotal} />
         </TableCell>
@@ -198,7 +192,7 @@ function MixedStatusCell({
   return (
     <div className="flex flex-col gap-0.5">
       <Badge tone="neutral">Mixed</Badge>
-      <span className="tabular text-[10px] leading-tight text-muted-foreground">
+      <span className="tabular text-xs leading-tight text-muted-foreground">
         {summary.statusCounts
           .map((entry) => `${entry.count} ${entry.status}`)
           .join(" · ")}
@@ -223,7 +217,7 @@ function CollectorProblemCell({ count }: { count: number }) {
 function ReportCell({ status }: { status: IncidentSummary["status"] }) {
   const availability = reportAvailability(status);
   if (availability === "AVAILABLE") {
-    return <Badge tone="success">Report</Badge>;
+    return <Badge tone="success">Available</Badge>;
   }
   if (availability === "NOT_AVAILABLE") {
     return <Badge tone="outline">None</Badge>;
@@ -246,42 +240,38 @@ function IncidentRow({
   onSelect: (incidentId: string) => void;
   nested?: boolean;
 }) {
-  const namespace = entityNamespace(item.source_entity);
   return (
     <TableRow
+      role="row"
       data-selected={selected}
       // Selection survives a refresh: rows are keyed by Incident ID, so a poll
       // that inserts new Incidents does not reset the choice.
       onClick={() => onSelect(item.incident_id)}
-      className={cn(selected && "bg-accent")}
     >
-      <TableCell className={cn(nested && "pl-6")}>
-        <SeverityBadge severity={item.severity} />
-      </TableCell>
-      <TableCell>
-        <IncidentStatusBadge status={item.status} />
-      </TableCell>
-      <TableCell>
-        <ReportCell status={item.status} />
-      </TableCell>
-      <TableCell className="max-w-[22rem]">
+      <TableCell role="cell" className={cn(nested && "sm:pl-6")}>
         <Link
           href={`/incidents/${item.incident_id}`}
-          className="block truncate font-medium hover:underline"
+          className="block break-words font-semibold hover:underline"
           onClick={() => onSelect(item.incident_id)}
         >
           {item.alert_name}
         </Link>
-        <span className="font-mono text-[11px] text-muted-foreground">
+        <span className="sr-only">
           {item.incident_id}
         </span>
+        <EntityRefLabel entity={item.source_entity} className="incident-source" />
       </TableCell>
-      <TableCell className="max-w-[18rem] truncate">
-        <EntityRefLabel entity={item.source_entity} showNamespace={false} />
+      <TableCell role="cell">
+        <SeverityBadge severity={item.severity} />
       </TableCell>
-      <TableCell className="text-xs text-muted-foreground">{namespace ?? "—"}</TableCell>
-      <TableCell className="tabular text-xs">{formatTimestamp(item.updated_at)}</TableCell>
-      <TableCell className="tabular">
+      <TableCell role="cell">
+        <IncidentStatusBadge status={item.status} />
+      </TableCell>
+      <TableCell role="cell">
+        <ReportCell status={item.status} />
+      </TableCell>
+      <TableCell role="cell" className="tabular text-xs">{formatTimestamp(item.updated_at)}</TableCell>
+      <TableCell role="cell" className="tabular">
         <CollectorProblemCell count={item.collector_problem_count} />
       </TableCell>
     </TableRow>
@@ -290,7 +280,7 @@ function IncidentRow({
 
 export function IncidentTableSkeleton({ rows = 8 }: { rows?: number }) {
   return (
-    <Table>
+    <Table className="incident-table" aria-label="Loading incidents" aria-busy="true">
       <TableHeader>
         <TableRow>
           {COLUMNS.map((column) => (
@@ -300,11 +290,11 @@ export function IncidentTableSkeleton({ rows = 8 }: { rows?: number }) {
           ))}
         </TableRow>
       </TableHeader>
-      <TableBody>
+      <TableBody role="rowgroup">
         {Array.from({ length: rows }, (_, index) => (
-          <TableRow key={index}>
+          <TableRow key={index} className="incident-skeleton-row">
             {COLUMNS.map((column) => (
-              <TableCell key={column}>
+              <TableCell role="cell" key={column}>
                 <Skeleton className="h-4 w-full" />
               </TableCell>
             ))}

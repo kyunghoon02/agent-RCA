@@ -15,15 +15,15 @@ export function EntityRefLabel({
   const namespace = entityNamespace(entity);
   return (
     <span className={cn("inline-flex items-baseline gap-1.5", className)}>
-      <span className="text-[11px] uppercase tracking-wide text-muted-foreground">
+      <span className="text-xs uppercase tracking-wide text-muted-foreground">
         {entityKind(entity)}
       </span>
       <span className="font-mono text-xs">{entity.name}</span>
       {showNamespace && namespace && (
-        <span className="text-[11px] text-muted-foreground">in {namespace}</span>
+        <span className="text-xs text-muted-foreground">in {namespace}</span>
       )}
       {!entity.exists && (
-        <span className="text-[11px] font-medium text-status-critical">not found</span>
+        <span className="text-xs font-medium text-status-critical">not found</span>
       )}
     </span>
   );

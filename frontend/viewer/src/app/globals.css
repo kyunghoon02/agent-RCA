@@ -39,15 +39,15 @@
   --chrome-border: #2f343c;
   --chrome-active: #2f343c;
 
-  --status-critical: #cd4246;
+  --status-critical: #a32934;
   --status-critical-surface: #fbe9e9;
-  --status-warning: #c87619;
+  --status-warning: #854600;
   --status-warning-surface: #fbf0e1;
-  --status-info: #2d72d2;
+  --status-info: #1859ad;
   --status-info-surface: #e8f1fc;
-  --status-success: #238551;
+  --status-success: #17663d;
   --status-success-surface: #e4f2ea;
-  --status-running: #147eb3;
+  --status-running: #126389;
   --status-running-surface: #e3f0f7;
   --status-neutral: #5f6b7c;
   --status-neutral-surface: #edeff2;
@@ -72,7 +72,7 @@
   --secondary: #2f343c;
   --secondary-foreground: #e5e8eb;
   --muted: #2f343c;
-  --muted-foreground: #8f99a8;
+  --muted-foreground: #a7b2c1;
   --accent: #2f343c;
   --accent-foreground: #e5e8eb;
   --destructive: #e76a6e;
@@ -93,11 +93,11 @@
   --status-warning-surface: #3a2e1c;
   --status-info: #4c90f0;
   --status-info-surface: #1e2e42;
-  --status-success: #32a467;
+  --status-success: #63c991;
   --status-success-surface: #1c3327;
   --status-running: #3fa6da;
   --status-running-surface: #152b38;
-  --status-neutral: #8f99a8;
+  --status-neutral: #a7b2c1;
   --status-neutral-surface: #2f343c;
 
   --stage-detection: #9179f2;
@@ -168,15 +168,15 @@
     border-color: var(--border);
   }
 
-  /*
-   * Tailwind spacing and type are rem-based, so the root size sets overall
-   * density. Blueprint runs tighter than a browser default.
-   */
   html {
-    font-size: 14px;
+    font-size: 16px;
   }
 
+  :root { color-scheme: light; }
+  .dark { color-scheme: dark; }
+
   body {
+    font-size: 0.875rem;
     background-color: var(--background);
     color: var(--foreground);
     font-feature-settings: "cv02", "cv03", "cv04", "cv11";
@@ -190,7 +190,8 @@
   }
 
   ::selection {
-    background-color: color-mix(in srgb, var(--ring) 30%, transparent);
+    background-color: color-mix(in srgb, var(--ring) 25%, var(--background));
+    color: var(--foreground);
   }
 }
 
@@ -203,5 +204,89 @@
   .scroll-x {
     overflow-x: auto;
     scrollbar-width: thin;
+  }
+}
+
+.incident-table {
+  table-layout: fixed;
+}
+
+.incident-table th:first-child { width: 34%; }
+.incident-table th:nth-child(2) { width: 12%; }
+.incident-table th:nth-child(3) { width: 16%; }
+.incident-table th:nth-child(4) { width: 13%; }
+.incident-table th:nth-child(5) { width: 15%; }
+
+.incident-table th {
+  background: var(--surface-sunken);
+  padding-block: 0.5rem;
+  overflow-wrap: anywhere;
+}
+
+.incident-table td {
+  padding-block: 0.55rem;
+  overflow-wrap: anywhere;
+}
+
+.incident-table tr[data-selected="true"],
+.incident-table tbody tr:focus-within {
+  background-color: color-mix(in srgb, var(--ring) 12%, var(--card));
+}
+
+.incident-source {
+  display: flex;
+  flex-wrap: wrap;
+  column-gap: 0.375rem;
+  row-gap: 0;
+  color: var(--muted-foreground);
+}
+
+@media (width < 48rem) {
+  .incident-table,
+  .incident-table tbody {
+    display: block;
+  }
+
+  .incident-table thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    clip-path: inset(50%);
+    overflow: hidden;
+    white-space: nowrap;
+  }
+
+  .incident-table tbody tr {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 0.2rem 0.6rem;
+    padding: 0.45rem 0.65rem;
+  }
+
+  .incident-table td {
+    padding: 0;
+    min-width: 0;
+  }
+
+  .incident-table .incident-skeleton-row td {
+    flex: 1 1 24%;
+  }
+
+  .incident-table .incident-skeleton-row td:first-child,
+  .incident-table td:first-child {
+    flex: 0 0 100%;
+  }
+
+  .incident-table td:nth-child(4)::before {
+    content: "Report ";
+    color: var(--muted-foreground);
+    font-size: 0.75rem;
+  }
+
+  .incident-table td:nth-child(6)::after {
+    content: " collector issues";
+    color: var(--muted-foreground);
+    font-size: 0.75rem;
   }
 }
