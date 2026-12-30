@@ -23,6 +23,11 @@ prometheus:
     latency_baseline: >-
       1000 * histogram_quantile(0.95, sum by (namespace, service, operation, le)
       (rate(app_operation_duration_seconds_bucket{{scope}}[10m] offset 1h))) >= 0
+    # Optional, for recovery checks: is traffic still arriving at the end? By default
+    # the ranges in `qps` are narrowed to 45s (60s for a 30s scrape). Declare it when
+    # qps uses a recording rule, an offset or a subquery, or when scrapes are more than
+    # 30s apart. Use raw counters and the shortest range that holds two samples.
+    # recent_traffic: sum by (namespace, service, operation) (rate(app_operation_duration_seconds_count{{scope}}[45s]))
   # Optional. Metrics that hint at why the service slowed down, up to ten. Each query
   # returns one series per service and is compared with the same baseline as above.
   # These two come with the official Prometheus client libraries.
