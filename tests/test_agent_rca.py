@@ -701,6 +701,43 @@ class AgentRCAServiceTests(unittest.TestCase):
             ('{"status":"UNKNOWN_TOOL"}', True),
         )
 
+    def test_evidence_batch_preserves_unicode_audit_and_budget(self) -> None:
+        evidence_id = "ev-candidate-0001"
+        summary = "체크아웃 컨테이너 종료"
+        runtime = AgentToolRuntime(
+            context_evidence_ids=frozenset({evidence_id}),
+            evidence_by_id={
+                evidence_id: {"evidence_id": evidence_id, "summary": summary},
+            },
+            reference_by_id={},
+            max_tool_calls=2,
+            evidence_id_by_candidate_ref={"E1": evidence_id},
+        )
+
+        response, is_error = _run_agent_tool(
+            runtime, "inspect_evidence", {"candidate_refs": ["E1", "E2", "E1"]}
+        )
+
+        self.assertFalse(is_error)
+        self.assertIn(summary, response)
+        success, denied, exhausted = json.loads(response)["results"]
+        self.assertEqual(success["status"], "SUCCEEDED")
+        self.assertEqual(success["result"]["evidence_id"], evidence_id)
+        self.assertEqual(success["result"]["summary"], summary)
+        self.assertEqual(denied, {"status": "DENIED", "result": {}})
+        self.assertEqual(exhausted, {"status": "BUDGET_EXHAUSTED"})
+        self.assertEqual(runtime.attempted_tool_calls, 3)
+        self.assertEqual(runtime.inspected_evidence_ids, {evidence_id})
+        self.assertEqual(
+            [event["requested_id"] for event in runtime.tool_events], ["E1", "E2"]
+        )
+        for result, event in zip((success, denied), runtime.tool_events, strict=True):
+            canonical = json.dumps(
+                result, sort_keys=True, separators=(",", ":"), ensure_ascii=True
+            )
+            digest = hashlib.sha256(canonical.encode("ascii")).hexdigest()
+            self.assertEqual(event["result_hash"], f"sha256:{digest}")
+
     def test_real_agent_boundary_persists_a_gated_report_and_audit(self) -> None:
         repository, incident_id, context_id = prepared_repository()
 
