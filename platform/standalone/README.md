@@ -73,6 +73,21 @@ python tools/import_discovery.py routes routes.json --service catalog --version 
 cluster와 namespace다. 명령에 `--send --observed-at <RFC3339 시각>`을 추가한다.
 재시도할 때 파일 내용과 관측 시각을 유지해야 같은 배치 ID가 생성된다.
 
+아래 명령은 특정 시점의 API와 호출 관계를 보거나 두 시점의 차이를 확인한다.
+예시 시각은 실제 조사 구간에 맞게 바꾼다.
+
+```sh
+docker compose -f compose.yaml -f compose.discovery.yaml exec discovery-api \
+  python -m tools.run_discovery as-of 2026-12-30T16:34:00Z
+docker compose -f compose.yaml -f compose.discovery.yaml exec discovery-api \
+  python -m tools.run_discovery diff 2026-12-30T15:00:00Z 2026-12-30T16:34:00Z
+```
+
+마지막 관측 후 한 시간이 지나면 `STALE`로 표시한다. 모든 활성 버전의 전체 라우트
+목록에서 빠졌을 때만 `RETIRED`로 바꾼다. 장애 조사에서는 어댑터에 명시한 경로를
+유지하고, 같은 환경과 조사 시간대에 관측된 경로 중 조회 한도에 들어오는 후보를
+추가한다. 재시도할 때도 같은 후보를 사용한다. 호출 기록만으로 원인을 확정하지 않는다.
+
 ## 지표와 Alert 준비
 
 [standalone-adapter.yaml](../../config/examples/standalone-adapter.yaml)은 작업별 histogram 하나를
