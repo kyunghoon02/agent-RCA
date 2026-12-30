@@ -424,6 +424,31 @@ class DownstreamCollectionTests(unittest.TestCase):
             self.incidents.get_localization_collection(self.incident_id), saved
         )
 
+    def test_checkpoint_of_an_earlier_ranking_is_kept_but_other_inputs_are_not(self):
+        self.worker._collect_krca_candidates(
+            self.claim(), self.plan(), krca_config().profiles[0]
+        )
+        saved = self.incidents.get_localization_collection(self.incident_id)
+        self.now += timedelta(seconds=121)
+        claim = self.claim()
+        for field, value, accepted in (
+            ("services", ["paymentservice"], True),
+            ("feature_evidence_ids", ["ev-other-evidence"], False),
+            ("profile_id", "another-profile", False),
+        ):
+            stored = copy.deepcopy(saved)
+            stored["selection"][field] = value
+            with self.subTest(field), patch.object(
+                self.incidents, "get_localization_collection", lambda _: stored
+            ):
+                arguments = claim, self.plan(), krca_config().profiles[0]
+                if accepted:
+                    self.worker._collect_krca_candidates(*arguments)
+                else:
+                    with self.assertRaisesRegex(ValueError, "selection changed"):
+                        self.worker._collect_krca_candidates(*arguments)
+        self.assertEqual(len(self.kubernetes.requests), 1)
+
     def test_unresolved_top_service_falls_back_without_extra_reads(self):
         self.guided._top_scope_resolver._resolver = ServiceToEntityResolver(
             InMemoryStateGraphRepository()

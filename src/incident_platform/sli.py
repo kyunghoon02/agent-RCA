@@ -14,7 +14,7 @@ import math
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from statistics import median
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 from .errors import ContractViolation
 from .evidence import format_time, parse_time
@@ -26,7 +26,13 @@ from .krca import (
     KRCADrilldownPolicy,
 )
 from .repository import context_evidence_ids
-from .service_changes import incomplete_changes, reported_changes
+from .service_changes import (
+    SERIES_LOST,
+    ends_early,
+    incomplete_changes,
+    longest_gap,
+    reported_changes,
+)
 
 
 SLI_ASSESSMENT_VERSION = "sli-edge-v1"
@@ -36,6 +42,16 @@ SLI_KINDS: Tuple[str, ...] = ("failure_rate", "latency")
 SLI_UNITS: Mapping[str, str] = {"failure_rate": "ratio", "latency": "milliseconds"}
 # Hops that regressed together with the entrypoint, in the order they are reported.
 RANKED_HOP_STATUSES: Tuple[str, ...] = ("ASSOCIATED", "PROPAGATING")
+SERIES_INTERRUPTED = "SERIES_INTERRUPTED"
+TRAFFIC_LOST = "TRAFFIC_LOST_BEFORE_END"
+# Why a series without a visible regression still does not show normal behaviour.
+UNOBSERVED_REASONS: Mapping[str, str] = {
+    SERIES_LOST: "its samples stop before the end of the window",
+    SERIES_INTERRUPTED: "its samples are interrupted during the incident",
+    TRAFFIC_LOST: "its traffic drops away before the end of the window",
+}
+# A rate query averages over its range, so a cut shows as a fall, not at once as zero.
+TRAFFIC_LOST_RATIO = 0.5
 # The Alertmanager normalizer fixes the investigation baseline at 30 minutes.
 MAXIMUM_LOOKBACK_SECONDS = 1800
 
@@ -128,12 +144,17 @@ def compare_sli(
     step_seconds: int,
     policy: SLIAssessmentPolicy,
     truncated: bool = False,
+    available_until: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Compare one API series with its own pre-incident baseline.
 
     Alertmanager's startsAt follows the alert's ``for`` duration, so the samples
     in ``onset_lead_seconds`` before it are never used as baseline. Only sustained
     breaches form the incident quantity, so recovered samples cannot dilute it.
+
+    Only a series observed to the end can be normal. ``available_until`` is the
+    latest sample of any series in the same collection: a short delay that all of
+    them share is late ingestion, not a loss of this one.
     """
 
     boundary = incident_start - policy.onset_lead_seconds
@@ -200,6 +221,24 @@ def compare_sli(
     )
     if min(baseline_rate, incident_rate) < policy.minimum_request_rate:
         reasons.append("LOW_TRAFFIC")
+    unobserved = (
+        []
+        if breaches
+        else _unobserved_reasons(
+            baseline_times,
+            evaluated_times,
+            request_rate,
+            start=start,
+            boundary=boundary,
+            end=_available_end(end, available_until, step_seconds, policy),
+            step_seconds=step_seconds,
+            minimum_samples=policy.minimum_incident_samples,
+        )
+    )
+    if unobserved:
+        reasons.extend(unobserved)
+        # The remaining samples precede the loss and do not describe the incident.
+        result.update(incident_value=None, incident_request_rate=None, incident_samples=0)
     if reasons:
         return result
     if not breaches:
@@ -212,6 +251,56 @@ def compare_sli(
     result["onset_at"] = _timestamp_text(breaches[0])
     result["last_breach_at"] = _timestamp_text(breaches[-1])
     return result
+
+
+def _available_end(
+    end: float,
+    available_until: Optional[float],
+    step_seconds: int,
+    policy: SLIAssessmentPolicy,
+) -> float:
+    """Excuse a shared delay, but never one that could hide a sustained breach."""
+
+    if available_until is None:
+        return end
+    longest_delay = (policy.minimum_incident_samples - 1) * step_seconds
+    return min(end, max(available_until, end - longest_delay))
+
+
+def _unobserved_reasons(
+    baseline_times: Sequence[float],
+    evaluated_times: Sequence[float],
+    request_rate: Mapping[float, float],
+    *,
+    start: float,
+    boundary: float,
+    end: float,
+    step_seconds: int,
+    minimum_samples: int,
+) -> List[str]:
+    """Say why the absence of a breach does not show that the API was normal."""
+
+    reasons = []
+    if ends_early(
+        baseline_times,
+        evaluated_times[-1],
+        start=start,
+        end=end,
+        step_seconds=step_seconds,
+        minimum_samples=minimum_samples,
+    ):
+        reasons.append(SERIES_LOST)
+    # A shorter gap could not have hidden a sustained breach.
+    if longest_gap([baseline_times[-1], *evaluated_times], step_seconds) > max(
+        minimum_samples - 1, longest_gap(baseline_times, step_seconds)
+    ):
+        reasons.append(SERIES_INTERRUPTED)
+    usual = [rate for time, rate in request_rate.items() if time < boundary]
+    latest = request_rate[max(request_rate)]
+    # Below every baseline sample too, so that uneven traffic is not taken for a cut.
+    if latest < min(usual) and latest <= median(usual) * TRAFFIC_LOST_RATIO:
+        reasons.append(TRAFFIC_LOST)
+    return reasons
 
 
 def _expected_samples(start: float, end: float, step: int, *, closed: bool) -> int:
@@ -300,13 +389,8 @@ def assess_sli(
     impact = copy.deepcopy(dict(first["source"]["comparison"]))
     degraded = impact["status"] == "DEGRADED"
     # NOT_DEGRADED or insufficient sources never rank a hop, whatever children show.
-    candidates = _associated_candidates(source, edges, policy) if degraded else ()
-    # Only hops that precede another candidate on its selected path forward the
-    # regression. Other edges between candidates, such as cycles, give no order.
-    propagating = {api for candidate in candidates for api in candidate.path[1:-1]}
-    ordered = sorted(
-        candidates,
-        key=lambda item: (item.api in propagating, -item.score, item.api.key),
+    ordered, propagating = (
+        _ranked_candidates(source, edges, policy) if degraded else ([], set())
     )
     hops = []
     seen = set()
@@ -368,7 +452,12 @@ def assess_sli(
         "causality_verified": False,
         "changes": changes,
         # Kept apart from missing_evidence, which only unproven hypotheses repeat.
-        "incomplete_changes": incomplete_changes(incident, compared, downstream),
+        "incomplete_changes": incomplete_changes(
+            incident,
+            compared,
+            downstream,
+            associated=[item.api.service for item in ordered],
+        ),
     }
 
 
@@ -441,6 +530,52 @@ def _best_association(item: Mapping[str, Any]) -> Optional[Tuple[str, Mapping[st
     if not associated:
         return None
     return sorted(associated, key=lambda pair: (-pair[1]["correlation"], pair[0]))[0]
+
+
+def associated_services(evidence: Sequence[Mapping[str, Any]]) -> Tuple[str, ...]:
+    """Name the services the report will rank, in its order, before it is written.
+
+    This reads stored Evidence only, so a retry selects the same services. An
+    Incident end that arrives later can still withdraw a comparison.
+    """
+
+    edges = sorted(
+        (
+            item
+            for item in evidence
+            if isinstance(item["facts"].get("sli_assessment"), Mapping)
+            and item["facts"]["sli_assessment"].get("version") == SLI_ASSESSMENT_VERSION
+            and "child" in item["facts"]
+        ),
+        key=lambda item: str(item["facts"].get("edge_id")),
+    )
+    if not edges:
+        return ()
+    facts = edges[0]["facts"]["sli_assessment"]
+    if facts["source"]["comparison"]["status"] != "DEGRADED":
+        return ()
+    ordered, _ = _ranked_candidates(
+        _api(facts["source"]), edges, SLIAssessmentPolicy(**facts["policy"])
+    )
+    return tuple(dict.fromkeys(item.api.service for item in ordered))
+
+
+def _ranked_candidates(
+    source: APIRef,
+    edges: Sequence[Mapping[str, Any]],
+    policy: SLIAssessmentPolicy,
+) -> Tuple[List[KRCACandidate], Set[APIRef]]:
+    """Order the associated hops and tell which of them only pass it on."""
+
+    candidates = _associated_candidates(source, edges, policy)
+    # Only hops that precede another candidate on its selected path forward the
+    # regression. Other edges between candidates, such as cycles, give no order.
+    propagating = {api for candidate in candidates for api in candidate.path[1:-1]}
+    ordered = sorted(
+        candidates,
+        key=lambda item: (item.api in propagating, -item.score, item.api.key),
+    )
+    return ordered, propagating
 
 
 def _associated_candidates(
@@ -539,6 +674,7 @@ def _missing_evidence(
         missing.append(
             "Entrypoint SLI comparison is unusable: "
             + ", ".join(impact["reason_codes"])
+            + _unobserved_text(impact)
         )
     if outcome in {"ASSOCIATED_HOP", "TIED_HOPS"}:
         missing.append(
@@ -556,6 +692,7 @@ def _missing_evidence(
         missing.extend(
             f"Usable telemetry for {hop['service']} {hop['operation']}: "
             + ", ".join(hop["signal"]["reason_codes"])
+            + _unobserved_text(hop["signal"])
             for hop in hops
             if hop["status"] == "INSUFFICIENT_DATA"
         )
@@ -569,6 +706,17 @@ def format_sli_value(value: Optional[float], unit: str) -> str:
     if value is None:
         return "unavailable"
     return f"{value * 100:.2f}%" if unit == "ratio" else f"{value:.1f} ms"
+
+
+def _unobserved_text(signal: Mapping[str, Any]) -> str:
+    """Explain a loss of telemetry, or return nothing when there was none."""
+
+    texts = [
+        text
+        for code, text in UNOBSERVED_REASONS.items()
+        if code in signal["reason_codes"]
+    ]
+    return f" ({'; '.join(texts)}; neither normal nor faulty)" if texts else ""
 
 
 def describe_impact(assessment: Mapping[str, Any]) -> str:
@@ -612,7 +760,7 @@ def describe_hop(hop: Mapping[str, Any]) -> str:
             if offset == 0
             else f", onset {abs(offset):.0f}s {'after' if offset > 0 else 'before'} it"
         )
-    return text
+    return text + _unobserved_text(signal)
 
 
 def sli_hypotheses(
@@ -653,9 +801,18 @@ def sli_hypotheses(
             )
         )
     if not hypotheses:
+        unjudged = [
+            f"{hop['service']} {hop['operation']}"
+            for hop in assessment["hops"]
+            if hop["status"] == "INSUFFICIENT_DATA"
+        ]
         conclusion = {
             "NO_ASSOCIATED_HOP": (
-                "No configured downstream hop regressed in step with it, so the "
+                "No configured downstream hop was seen to regress in step with it, "
+                f"but {', '.join(unjudged)} could not be judged. That dependency, "
+                "the entrypoint service or an undeclared dependency remains possible."
+                if unjudged
+                else "No configured downstream hop regressed in step with it, so the "
                 "entrypoint service or an undeclared dependency remains possible."
             ),
             "NO_SLI_REGRESSION": (
