@@ -46,7 +46,9 @@ docker compose -f compose.yaml -f compose.discovery.yaml up -d --build
 수집기는 메모리에 데이터를 보관하므로 재시작하면 전송 전 관측과 중복 제거 이력이 사라진다.
 HTTP 서버에는 `service.name`, 요청 메서드와 `http.route`를 기록하고 서비스 사이에
 trace context를 전파한다. 모놀리스에서 내부 작업을 구분하려면 해당 구간의
-`INTERNAL` span에 `discovery.operation`을 지정한다.
+`INTERNAL` span에 `discovery.operation=func.orders.load`처럼 고정된 이름을 붙인다.
+그 함수에서 DB를 조회하면 하위 `CLIENT` span에 `db.orders.select`를 지정한다.
+함수별 오류율과 지연 시간을 비교하려면 같은 작업 이름으로 Prometheus 지표도 수집한다.
 요청 URL이나 사용자 식별자를 작업 이름으로 쓰지 않는다.
 
 예를 들어 상품 조회가 결제 요청에서 실제로 호출됐는지는 trace로 확인한다.
@@ -87,6 +89,10 @@ docker compose -f compose.yaml -f compose.discovery.yaml exec discovery-api \
 목록에서 빠졌을 때만 `RETIRED`로 바꾼다. 장애 조사에서는 어댑터에 명시한 경로를
 유지하고, 같은 환경과 조사 시간대에 관측된 경로 중 조회 한도에 들어오는 후보를
 추가한다. 재시도할 때도 같은 후보를 사용한다. 호출 기록만으로 원인을 확정하지 않는다.
+
+시점 조회를 위해 환경·클러스터·네임스페이스별로 256개 배치마다 그래프 상태를 저장한다.
+이전 데이터를 마이그레이션한 뒤에는 해당 범위의 다음 배치가 들어올 때 기존 이력도 처리한다.
+과거 시각의 배치가 뒤늦게 도착하면 이후 상태를 다시 계산하므로 쓰기 시간이 늘어날 수 있다.
 
 ## 지표와 Alert 준비
 
@@ -290,3 +296,27 @@ MCP는 공백 없는 ASCII 문자 16자 이상의 `VIEWER_BEARER_TOKEN`을 요�
 상세 응답은 최대 8 MiB다. 클라이언트가 긴 결과를 생략하면 Viewer에서 해당 장애를 확인한다.
 Go 모듈을 변경했다면 저장소의 `mcp` 디렉터리에서 Go 1.27로 `go vet ./...`와
 `go test -race ./...`를 실행한 뒤 이미지를 다시 빌드하고 클라이언트를 재연결한다.
+
+## MCP로 장애 조사하기
+
+예를 들어 결제 지연 알림을 받으면 먼저 장애 시각과 영향을 받은 서비스를 확인한다.
+그 시각에 관측된 호출 경로를 평소와 비교하고, 비슷한 장애가 있었는지 찾는다.
+조치 이후에는 새 요청이 들어오는 상태에서 응답 시간이 정상으로 돌아왔는지 확인한다.
+
+| 확인할 내용 | 도구 | 입력 |
+|---|---|---|
+| 최근 장애 목록 | `list_incidents` | 필요하면 상태, 심각도, 네임스페이스 등으로 필터 |
+| 이번 장애의 증거와 보고서 | `get_incident` | `incident_id` |
+| 조사 진행 상황 | `get_incident_work` | `incident_id` |
+| 검토를 마친 과거 장애 | `search_incident_memory` | `cluster_id`, `namespace`, `service`, `query`, 선택 사항 `limit` |
+| 특정 시점의 호출 경로 | `get_discovery_graph` | `environment`, `cluster_id`, `namespace`, `as_of`, 선택 사항 `service` |
+| 두 시점 사이에 달라진 경로 | `diff_discovery_graph` | 같은 환경 정보와 `start`, `end`, 선택 사항 `service` |
+| 조치 이력과 복구 판정 | `get_recovery_verification` | `incident_id` |
+
+시각은 `2026-12-30T16:34:00Z`처럼 시간대를 포함한 RFC 3339 형식으로 전달한다.
+그래프를 조회할 때는 수집기에 지정한 환경, 클러스터, 네임스페이스를 사용한다.
+같은 이름의 서비스가 여러 환경에 있다면 장애가 발생한 환경을 먼저 확인한다.
+
+과거에 비슷한 증상이 있었다는 사실만으로 이번 장애의 원인을 확정할 수 없다.
+호출 기록도 샘플링이나 수집 중단으로 빠질 수 있다. 복구 결과가 비어 있으면
+조치가 기록됐는지, 복구 검증을 켰는지부터 확인한다.

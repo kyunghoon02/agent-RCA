@@ -69,15 +69,20 @@ idle traffic from a broken upstream pipeline.
   discovery.cluster_id and discovery.namespace.
 - SERVER spans identify APIs through http.request.method (or legacy http.method)
   and http.route. An INTERNAL span can explicitly declare discovery.operation
-  with the value GET /orders/{id}. Mark only the INTERNAL spans intended to count
-  as API observations.
+  with the value GET /orders/{id}. For a single-process service, mark selected
+  INTERNAL and CLIENT spans with stable dotted operation labels. For example,
+  a SERVER span for GET /orders/{id} can have an INTERNAL child labeled
+  `func.orders.load` and a CLIENT grandchild labeled `db.orders.select`.
+  This records two dependencies within the same service. Use a fixed label
+  such as `external.pay.authorize` for an outbound call. Never include SQL,
+  customer identifiers, or request-specific values in labels.
 - Supply route templates from trusted instrumentation and replace user-specific
   segments with named placeholders. The agent ignores span names, URL and path
   fields, query strings, and arbitrary attributes. It validates route shape and
   rejects common raw path forms. Static segments in http.route and
   discovery.operation are trusted instrumentation labels, so instrumentation
   must keep personal data out of those attributes and service.name.
-- Dependencies use the downstream SERVER's parent CLIENT and the nearest
+- Cross-service dependencies use the downstream SERVER's parent CLIENT and the nearest
   qualifying source API in that client's ancestry, confined to the client
   service. Missing or ambiguous API metadata can leave an API observation
   without a dependency. Distinct downstream SERVER spans count as distinct
