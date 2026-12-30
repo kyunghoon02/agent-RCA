@@ -712,6 +712,7 @@ class MigrationTests(PostgreSQLStateGraphTestCase):
                 "008_stategraph.sql",
                 "009_incident_memory.sql",
                 "010_recovery_actions.sql",
+                "011_discovery.sql",
             ],
         )
         with connect() as connection:
