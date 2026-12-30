@@ -57,7 +57,9 @@ jobs:
         uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
         with:
           go-version: "1.27.5"
-          cache-dependency-path: mcp/go.sum
+          cache-dependency-path: |
+            mcp/go.sum
+            discovery/go.sum
 
       - name: Validate documentation, contracts and PostgreSQL integration tests
         env:
@@ -68,21 +70,33 @@ jobs:
         working-directory: mcp
         run: CGO_ENABLED=0 go build -trimpath -o "${RUNNER_TEMP}/agent-rca-mcp" .
 
-      - name: Run MCP operations wire tests against PostgreSQL
+      - name: Build the discovery collector for the wire tests
+        working-directory: discovery
+        run: CGO_ENABLED=0 go build -trimpath -o "${RUNNER_TEMP}/agent-rca-discovery" .
+
+      - name: Run MCP operations and monolith wire tests against PostgreSQL
         shell: bash
         env:
           POSTGRES_TEST_DSN: *postgres-test-dsn
           RUN_MCP_OPS_WIRE: "1"
           MCP_TEST_BINARY: ${{ runner.temp }}/agent-rca-mcp
-          PYTHONPATH: src
+          RUN_MONOLITH_WIRE: "1"
+          DISCOVERY_TEST_BINARY: ${{ runner.temp }}/agent-rca-discovery
+          PYTHONPATH: "src:."
         run: |
-          test -f tests/test_mcp_ops_wire.py
-          log="${RUNNER_TEMP}/mcp-ops-wire-tests.log"
-          python -m unittest discover -s tests -p test_mcp_ops_wire.py -v 2>&1 | tee "${log}"
-          if ! grep --quiet '\.\.\. ok$' "${log}" || grep --quiet --fixed-strings '... skipped ' "${log}"; then
-            echo "::error::MCP operations wire tests must run without skips"
-            exit 1
-          fi
+          for pattern in test_mcp_ops_wire.py test_monolith_wire.py; do
+            .venv/bin/python - "${pattern}" <<'PY'
+          import sys
+          import unittest
+
+          pattern = sys.argv[1]
+          suite = unittest.defaultTestLoader.discover("tests", pattern=pattern)
+          result = unittest.TextTestRunner(verbosity=2).run(suite)
+          if not result.testsRun or result.skipped:
+              sys.exit(f"::error::{pattern} must run at least one test without skips")
+          sys.exit(0 if result.wasSuccessful() else 1)
+          PY
+          done
 
       - name: Test alert rules with the pinned PromQL evaluator and isolated samples
         run: make validate-alert-rules
