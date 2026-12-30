@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -121,12 +122,28 @@ func (transport remoteTestTransport) RoundTrip(request *http.Request) (*http.Res
 }
 
 func TestRemoteSDK(t *testing.T) {
+	const recoveryResponse = `{"status":"verified"}`
 	entered := make(chan struct{}, remoteParallelism)
 	release := make(chan struct{}, remoteParallelism)
 	viewer := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != incidentsPath || r.Header.Get("Authorization") != "Bearer "+testToken {
-			t.Error("Viewer received an unexpected path or credential")
+		if r.Header.Get("Authorization") != "Bearer "+testToken {
+			t.Error("Viewer received an unexpected credential")
 			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		switch r.URL.RequestURI() {
+		case incidentsPath + "/" + testIncidentID + "/recovery":
+			if r.Method != http.MethodGet {
+				t.Errorf("Viewer recovery request method = %s, want GET", r.Method)
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return
+			}
+			io.WriteString(w, recoveryResponse)
+			return
+		case incidentsPath:
+		default:
+			t.Errorf("Viewer received an unexpected URI: %s", r.URL.RequestURI())
+			w.WriteHeader(http.StatusNotFound)
 			return
 		}
 		entered <- struct{}{}
@@ -160,9 +177,29 @@ func TestRemoteSDK(t *testing.T) {
 	defer close(release)
 
 	tools, err := session.ListTools(t.Context(), nil)
-	if err != nil || len(tools.Tools) != 3 {
-		t.Fatalf("expected three tools after initialization: %v", err)
+	if err != nil {
+		t.Fatal(err)
 	}
+	var names []string
+	for _, tool := range tools.Tools {
+		names = append(names, tool.Name)
+		if tool.Annotations == nil || !tool.Annotations.ReadOnlyHint {
+			t.Errorf("%s is not marked read-only", tool.Name)
+		}
+	}
+	slices.Sort(names)
+	wantNames := []string{
+		"diff_discovery_graph", "get_discovery_graph", "get_incident", "get_incident_work",
+		"get_recovery_verification", "list_incidents", "search_incident_memory",
+	}
+	if !slices.Equal(names, wantNames) {
+		t.Fatalf("tools = %v, want %v", names, wantNames)
+	}
+	got, isError := call(t, session, "get_recovery_verification", map[string]any{"incident_id": testIncidentID})
+	if isError || got != recoveryResponse {
+		t.Fatalf("get_recovery_verification = %q, error %v", got, isError)
+	}
+
 	results := make(chan error, remoteParallelism)
 	for range remoteParallelism {
 		go func() {
