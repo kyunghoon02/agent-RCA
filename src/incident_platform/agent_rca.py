@@ -9,6 +9,7 @@ import logging
 import math
 import os
 import re
+import sys
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
@@ -770,7 +771,11 @@ _AGENT_TOOLS: Tuple[Dict[str, Any], ...] = (
 
 
 def _run_agent_tool(
-    runtime: AgentToolRuntime, name: str, tool_input: Any
+    runtime: AgentToolRuntime,
+    name: str,
+    tool_input: Any,
+    *,
+    compact_evidence_batch: bool = False,
 ) -> Tuple[str, bool]:
     """Run one tool call and return ``(result, is_error)``.
 
@@ -782,7 +787,10 @@ def _run_agent_tool(
         if name == "inspect_evidence":
             refs = _InspectEvidenceInput.model_validate(tool_input).candidate_refs
             results = [runtime._inspect_candidate(ref) for ref in refs]
-            return _model_json({"results": results}), False
+            original = _model_json({"results": results})
+            if compact_evidence_batch:
+                return _compact_evidence_batch(results, original), False
+            return original, False
         if name == "inspect_reference":
             reference_id = _InspectReferenceInput.model_validate(
                 tool_input
@@ -791,6 +799,48 @@ def _run_agent_tool(
     except ValidationError:
         return _canonical_json({"status": "INVALID_INPUT"}), True
     return _canonical_json({"status": "UNKNOWN_TOOL"}), True
+
+
+def _compact_evidence_batch(results: List[Dict[str, Any]], original: str) -> str:
+    if len(results) < 2 or any(item["status"] != "SUCCEEDED" for item in results):
+        return original
+    payloads = [item["result"] for item in results]
+    scope_keys = ("incident_id", "subject", "window", "source")
+    scope = {key: payloads[0].get(key) for key in scope_keys}
+    if (
+        not isinstance(scope["subject"], dict) or not scope["subject"]
+        or not isinstance(scope["window"], dict) or not scope["window"]
+        or not isinstance(scope["source"], str) or not scope["source"]
+        or not isinstance(scope["incident_id"], str) or not scope["incident_id"]
+        or any(
+            not isinstance(payload.get("evidence_id"), str) or not payload["evidence_id"]
+            or not isinstance(payload.get("facts"), dict)
+            or any(
+                _canonical_json(payload.get(key)) != _canonical_json(value)
+                for key, value in scope.items()
+            )
+            for payload in payloads
+        )
+    ):
+        return original
+    shared = dict(scope)
+    for key in ("schema_version", "kind", "observed_at"):
+        if key in payloads[0] and all(
+            key in payload and _canonical_json(payload[key]) == _canonical_json(payloads[0][key])
+            for payload in payloads[1:]
+        ):
+            shared[key] = payloads[0][key]
+    candidate = _model_json({
+        "shared_evidence_fields": shared,
+        "instructions": "Apply shared_evidence_fields to each results[i].result in this batch.",
+        "results": [
+            {**item, "result": {key: value for key, value in payload.items() if key not in shared}}
+            for item, payload in zip(results, payloads, strict=True)
+        ],
+    })
+    if len(candidate.encode("utf-8")) < len(original.encode("utf-8")):
+        return candidate
+    return original
 
 
 def _korean_text(source: Mapping[str, Any], field_name: str) -> Dict[str, str]:
@@ -955,6 +1005,8 @@ class ClaudeMessagesRunner:
             {"role": "user", "content": _agent_input(invocation)}
         ]
         llm_calls = input_tokens = output_tokens = 0
+        compact_evidence_batch = os.getenv("AGENT_RCA_COMPACT_EVIDENCE_BATCH") == "1"
+        emit_token_usage = os.getenv("AGENT_RCA_LOG_TOKEN_USAGE") == "1"
 
         def model_run(draft: Mapping[str, Any]) -> AgentModelRun:
             return AgentModelRun(
@@ -988,18 +1040,19 @@ class ClaudeMessagesRunner:
             input_tokens += uncached + cache_creation + cache_read
             output_tokens += turn_output
             usage_logger = logging.getLogger(__name__ + ".token_usage")
-            if usage_logger.isEnabledFor(logging.INFO):
-                usage_logger.info(
-                    "%s",
-                    _canonical_json({
+            if emit_token_usage or usage_logger.isEnabledFor(logging.INFO):
+                event = _canonical_json({
                         "event": "agent_rca_token_usage",
                         "turn": llm_calls,
                         "uncached_input_tokens": uncached,
                         "cache_creation_input_tokens": cache_creation,
                         "cache_read_input_tokens": cache_read,
                         "output_tokens": turn_output,
-                    }),
-                )
+                })
+                if emit_token_usage:
+                    print(event, file=sys.stderr, flush=True)
+                else:
+                    usage_logger.info("%s", event)
 
             if response.stop_reason == "refusal":
                 raise AgentModelRefused("The model declined the request")
@@ -1016,7 +1069,8 @@ class ClaudeMessagesRunner:
                 results = []
                 for call in tool_calls:
                     content, is_error = _run_agent_tool(
-                        invocation.tool_runtime, call.name, call.input
+                        invocation.tool_runtime, call.name, call.input,
+                        compact_evidence_batch=compact_evidence_batch,
                     )
                     result = {
                         "type": "tool_result",
