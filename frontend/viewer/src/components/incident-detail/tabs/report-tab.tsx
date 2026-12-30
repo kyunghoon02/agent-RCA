@@ -15,12 +15,14 @@ import {
   XCircle,
 } from "lucide-react";
 import { useState } from "react";
+import dynamic from "next/dynamic";
 import { EmptyState } from "@/components/empty-state";
 import { EntityRefLabel } from "@/components/entity-ref";
 import { Notice } from "@/components/notices";
 import { AgentRunStatusBadge, RcaOutcomeBadge } from "@/components/status";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Skeleton } from "@/components/ui/skeleton";
 import {
   formatChangeValue,
   formatMillis,
@@ -47,7 +49,11 @@ import {
 } from "@/lib/report-language";
 import { isWaitingForAgentRuntime } from "@/lib/work";
 import { cn } from "@/lib/utils";
-import { HypothesisChart } from "./hypothesis-chart";
+
+const HypothesisChart = dynamic(
+  () => import("./hypothesis-chart").then((mod) => mod.HypothesisChart),
+  { loading: () => <Skeleton className="h-48 w-full" role="status" aria-label="Loading hypothesis chart" /> },
+);
 
 const SLI_LABEL: Record<NonNullable<ReportBundle["report"]["symptom"]>["sli"], string> = {
   latency: "Latency",

@@ -18,6 +18,8 @@ export function RefreshControls({
   onPollingChange,
   intervalMs,
   onIntervalChange,
+  automatic = false,
+  onAutomaticInterval,
   onRefresh,
   isFetching,
 }: {
@@ -25,6 +27,8 @@ export function RefreshControls({
   onPollingChange: (next: boolean) => void;
   intervalMs: number;
   onIntervalChange: (next: number) => void;
+  automatic?: boolean;
+  onAutomaticInterval?: () => void;
   onRefresh: () => void;
   isFetching: boolean;
 }) {
@@ -59,14 +63,18 @@ export function RefreshControls({
       </Button>
 
       <Select
-        value={String(intervalMs)}
-        onValueChange={(value) => onIntervalChange(Number(value))}
+        value={automatic ? "auto" : String(intervalMs)}
+        onValueChange={(value) => {
+          if (value === "auto") onAutomaticInterval?.();
+          else onIntervalChange(Number(value));
+        }}
         disabled={!polling}
       >
         <SelectTrigger className="h-8 w-auto min-w-24" aria-label="Auto-refresh interval">
-          <SelectValue />
+          <SelectValue>{automatic ? `Auto (every ${intervalMs / 1000}s)` : undefined}</SelectValue>
         </SelectTrigger>
         <SelectContent>
+          {onAutomaticInterval && <SelectItem value="auto">Auto</SelectItem>}
           {POLL_INTERVAL_OPTIONS.map((option) => (
             <SelectItem key={option.value} value={String(option.value)}>
               every {option.label}

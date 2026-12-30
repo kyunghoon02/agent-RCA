@@ -8,5 +8,5 @@ export default async function IncidentDetailPage({
   params: Promise<{ incidentId: string }>;
 }) {
   const { incidentId } = await params;
-  return <IncidentDetailView incidentId={incidentId} />;
+  return <IncidentDetailView key={incidentId} incidentId={incidentId} />;
 }
