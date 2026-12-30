@@ -19,6 +19,9 @@
     "context_id": {"type": "string", "pattern": "^ctx-[a-z0-9][a-z0-9-]{7,63}$"},
     "knowledge_audit_id": {"type": "string", "pattern": "^kaud-[a-z0-9][a-z0-9-]{7,63}$"},
     "knowledge_status": {"enum": ["SUCCEEDED", "NO_MATCH", "STALE_ONLY", "FAILED", "TIMED_OUT"]},
+    "knowledge_degraded_reasons": {
+      "$ref": "urn:agent-rca:schema:knowledge-retrieval-audit#/properties/degraded_reasons"
+    },
     "model": {"type": "string", "minLength": 1, "maxLength": 100},
     "status": {"enum": ["SUCCEEDED", "GATE_REJECTED", "MODEL_FAILED", "BUDGET_EXHAUSTED"]},
     "reason_code": {
@@ -78,7 +81,13 @@
         "error_count"
       ],
       "properties": {
-        "schema_name": {"const": "agent-rca-draft.schema.json"},
+        "schema_name": {
+          "enum": [
+            "agent-rca-draft.schema.json",
+            "agent-rca-draft-v1.2.schema.json",
+            "agent-rca-draft-v1.3.schema.json"
+          ]
+        },
         "instance_pointer": {"type": "string", "maxLength": 512},
         "schema_pointer": {"type": "string", "maxLength": 1024},
         "keyword": {

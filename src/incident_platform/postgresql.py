@@ -75,6 +75,33 @@ _MIGRATION_LOCK_KEY = 7_203_118_441
 DEFAULT_MIGRATIONS_DIR = Path(__file__).resolve().parents[2] / "db" / "migrations"
 
 
+def connection_factory_from_environment(
+    environment: Mapping[str, str], *, application_name: str
+) -> ConnectionFactory:
+    """Connect an operator tool by POSTGRES_DSN or by the workers' settings."""
+
+    dsn = environment.get("POSTGRES_DSN", "").strip()
+    settings: Dict[str, Any] = {"application_name": application_name}
+    if not dsn:
+        for name, key in (
+            ("POSTGRES_HOST", "host"),
+            ("POSTGRES_DATABASE", "dbname"),
+            ("POSTGRES_USERNAME", "user"),
+            ("POSTGRES_PASSWORD", "password"),
+        ):
+            settings[key] = environment.get(name, "")
+            if not settings[key].strip():
+                raise ValueError(f"POSTGRES_DSN or {name} is required")
+        settings["port"] = int(environment.get("POSTGRES_PORT", "5432"))
+
+    def connect() -> Any:
+        import psycopg
+
+        return psycopg.connect(dsn, connect_timeout=5, **settings)
+
+    return connect
+
+
 def _json(value: Mapping[str, Any]) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"))
 

@@ -166,11 +166,18 @@ from .viewer_http import (
     IncidentViewerWSGI,
     ViewerHTTPConfig,
 )
+from .incident_memory import PostgreSQLIncidentMemoryRepository
+from .embeddings import (
+    EmbeddingProvider,
+    OfflineHashEmbeddingProvider,
+    OllamaEmbeddingProvider,
+    OpenAIEmbeddingProvider,
+)
 from .vector_knowledge import (
     KnowledgeVectorPolicy,
     KnowledgeVectorSyncResult,
-    OpenAIEmbeddingProvider,
     PostgreSQLVectorKnowledgeIndex,
+    QueryEmbeddingCache,
     apply_vector_migrations,
     chunk_markdown,
 )
@@ -286,8 +293,13 @@ __all__ = [
     "PostgreSQLIncidentWorkRepository",
     "PostgreSQLIncidentRepository",
     "PostgreSQLStateGraphObservationRepository",
+    "PostgreSQLIncidentMemoryRepository",
     "PostgreSQLVectorKnowledgeIndex",
+    "QueryEmbeddingCache",
     "ClaudeMessagesRunner",
+    "EmbeddingProvider",
+    "OfflineHashEmbeddingProvider",
+    "OllamaEmbeddingProvider",
     "OpenAIEmbeddingProvider",
     "PrometheusHTTPAPI",
     "PrometheusMetricEvidenceProjector",

@@ -1,7 +1,7 @@
 # Operational Knowledge와 Incident Memory Retrieval Contract
 
 > 상태: Git index, lexical baseline, pgvector adapter, Hybrid Retriever와 Agent
-> reference tool 연결 구현. live pgvector/embedding benchmark는 미검증
+> reference tool 연결 구현. 검토된 장애 사례 검색은 선택 기능이다.
 >
 > 목적: Agent가 참고 지식과 runtime Evidence를 혼동하지 않도록 입력, retrieval과
 > citation 경계를 고정한다.
@@ -12,7 +12,7 @@
 |---|---|---|
 | Graph Knowledge | Entity, 상태·관계 시간 구간, Event 집계와 Evidence reference | PostgreSQL repository와 local fixture 구현 |
 | Operational Knowledge | architecture, service catalog, runbook, SLO와 tool guide | Git source, lexical baseline와 opt-in pgvector 구현 |
-| Incident Memory | 검증된 과거 Incident/RCA와 일반화된 진단 경험 | 후속 단계 |
+| Incident Memory | 검토된 과거 장애 원인, 조치와 결과 | PostgreSQL 이력 관리와 범위 제한 검색 |
 
 Graph Knowledge는 Evidence에서 projection된 조사 인덱스다. Operational Knowledge는
 다음 조사를 선택하기 위한 reference다. 둘 다 그 자체만으로 현재 Incident의 원인을
@@ -137,6 +137,25 @@ KRCA의 계층형 memory 개념을 다음처럼 제한적으로 적용한다.
 Factual/Experiential Memory는 실제 Agent runtime과 평가 baseline이 안정된 뒤
 활성화한다. 미검증 Agent 출력의 자동 self-ingestion은 금지한다.
 
+Factual Memory는 `incident-memory` schema로 구현했고 기본값은 꺼짐이다
+(`AGENT_RCA_INCIDENT_MEMORY_ENABLED`). 다음을 지킨다.
+
+- 운영자가 `tools/manage_incident_memory.py`로 기록·수정·철회한다. 모든 버전은
+  `incident_memory_revisions`에 남는다.
+- 검색 전에 SQL과 Retriever가 각각 `approved`, 같은 cluster·namespace·service,
+  현재 Incident보다 먼저 발생, Context freeze 이전 검토, 현재 Incident 제외를 확인한다.
+  service는 alert의 `service` label과 localization이 고른 source Service다.
+- 범위 안의 전체 사례를 lexical/vector 관련도로 순위 매긴 뒤 최대 100개를 읽는다.
+  최신순으로 먼저 자르지 않으며 결과에는 최대 3건만 포함한다.
+- Report에는 `past_incidents`(`is_evidence: false`)로만 나타난다. Evidence ID가 아니므로
+  Evidence Gate는 이를 지지 근거로 인용한 draft를 거부한다.
+- worker에서 vector 검색이 실패하면 lexical 결과를 쓰고 audit의 `degraded_reasons`에
+  남긴다. 평가 도구는 종전처럼 실패로 처리한다.
+
+Embedding은 이 장비의 Ollama(`qwen3-embedding:0.6b`, 1024차원)가 기본이다.
+`KNOWLEDGE_EMBEDDING_PROVIDER=openai`를 지정할 때만 외부로 전송하며, 로컬 실패가 외부
+호출로 이어지지 않는다. index는 model과 차원으로 분리한다.
+
 ## 격리와 금지 입력
 
 다음 데이터는 Retriever와 Agent가 접근할 수 없다.
@@ -158,7 +177,7 @@ hash-pinned Git corpus, `GitReferenceDocumentRepository`, `BoundedKnowledgeRetri
 파생하며 caller가 Entity key를 직접 주입할 수 없다. approved/type/entity/time/hash
 조건과 Top-K, character, timeout, query-term, index-scan budget을 적용하고 성공, no match,
 stale only, timeout, repository failure를 구분한다. 기존 lexical baseline에 더해 opt-in
-PostgreSQL/pgvector chunk index, OpenAI embedding adapter, vector-only와 RRF Hybrid ranking,
+PostgreSQL/pgvector chunk index, Ollama와 OpenAI embedding adapter, vector-only와 RRF Hybrid ranking,
 동기화 도구와 평가 지표를 구현했다.
 
 RetrievedReference는 `evidence_id`를 가지지 않으며 현재 Incident에 관한 사실을 새로
@@ -167,10 +186,8 @@ RetrievedReference는 `evidence_id`를 가지지 않으며 현재 Incident에 �
 Reference만 별도 `reference_document_ids`로 인용하게 하고, Reference를 runtime Evidence
 수나 distinct Evidence channel 수에 포함하지 않는다. 여기서 channel은 정규화된
 `source + kind` 조합이다. Agent message/tool loop와 Gate는 controlled OOM에서 live
-model 호출과 Report 저장까지 검증했다. pgvector live sync와 embedding benchmark는
-아직 실행하지 않았으며 초기
-2문서 pilot 결과는 portfolio claim으로 간주하지 않는다. Factual/Experiential Memory와
-runtime evaluation도 아직 보류한다.
+model 호출과 Report 저장까지 검증했다. 초기 2문서 pilot으로 운영 검색 정확도를
+추정하지 않는다. [사례 관리와 색인 방법](../knowledge/README.md)을 참고한다.
 
 ## Reference
 

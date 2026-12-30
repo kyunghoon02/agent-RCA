@@ -17,6 +17,7 @@ import yaml
 from dotenv import load_dotenv
 
 from incident_platform.contracts import validate_contract
+from incident_platform.embeddings import embedding_provider_from_environment
 from incident_platform.knowledge import (
     BoundedKnowledgeRetriever,
     GitReferenceDocumentRepository,
@@ -27,7 +28,6 @@ from incident_platform.retrieval_evaluation import (
 )
 from incident_platform.stategraph import stable_graph_id
 from incident_platform.vector_knowledge import (
-    OpenAIEmbeddingProvider,
     PostgreSQLVectorKnowledgeIndex,
     apply_vector_migrations,
 )
@@ -94,6 +94,7 @@ def _benchmark_fingerprint(
     digest.update(str(embedding_dimensions).encode("ascii"))
     digest.update((ROOT / "src" / "incident_platform" / "knowledge.py").read_bytes())
     digest.update((ROOT / "src" / "incident_platform" / "vector_knowledge.py").read_bytes())
+    digest.update((ROOT / "src" / "incident_platform" / "embeddings.py").read_bytes())
     for document in sorted(
         documents,
         key=lambda item: item.metadata["reference_document_id"],
@@ -130,12 +131,8 @@ def main() -> int:
     )
     repository = GitReferenceDocumentRepository()
     documents = repository.list_documents(limit=500)
-    embedding_provider = OpenAIEmbeddingProvider(
-        model_name=os.environ.get(
-            "KNOWLEDGE_EMBEDDING_MODEL",
-            "text-embedding-3-small",
-        )
-    )
+    # The local model unless KNOWLEDGE_EMBEDDING_PROVIDER names openai.
+    embedding_provider = embedding_provider_from_environment(os.environ)
     vector_index = PostgreSQLVectorKnowledgeIndex(
         connection_factory,
         embedding_provider,

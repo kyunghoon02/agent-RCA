@@ -930,6 +930,34 @@ class AgentRCAServiceTests(unittest.TestCase):
         self.assertNotIn("1.25", serialized)
         self.assertNotIn("greater than the maximum", serialized)
 
+    def test_an_invalid_draft_of_a_later_contract_keeps_its_audit(self) -> None:
+        class LaterContractRunner(InvalidConfidenceFakeRunner):
+            def run(self, invocation: AgentInvocation) -> AgentModelRun:
+                run = super().run(invocation)
+                run.draft["schema_version"] = version  # type: ignore[index]
+                return run
+
+        for version, schema_name in (
+            ("1.2.0", "agent-rca-draft-v1.2.schema.json"),
+            ("1.3.0", "agent-rca-draft-v1.3.schema.json"),
+        ):
+            with self.subTest(version=version):
+                repository, incident_id, context_id = prepared_repository()
+                with self.assertRaisesRegex(
+                    ContractViolation, "frozen output contract"
+                ):
+                    service(repository, LaterContractRunner()).run(
+                        incident_id, context_id=context_id, generated_at=NOW
+                    )
+                (audit,) = repository.query_agent_runs(incident_id, limit=2)
+                self.assertEqual(
+                    audit["reason_code"], "GATE_DRAFT_CONTRACT_INVALID"
+                )
+                self.assertEqual(
+                    audit["contract_failure"]["schema_name"], schema_name
+                )
+                self.assertNotIn("1.25", json.dumps(audit["contract_failure"]))
+
     def test_structurally_invalid_draft_still_persists_failure_audit(self) -> None:
         repository, incident_id, context_id = prepared_repository()
 

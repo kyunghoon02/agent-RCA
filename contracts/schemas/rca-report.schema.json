@@ -251,6 +251,9 @@
         "type": "string"
       }
     },
+    "past_incidents": {
+      "$ref": "urn:agent-rca:schema:incident-memory#/$defs/reportedPastIncidents"
+    },
     "sli_assessment": {"$ref": "#/$defs/sliAssessment"}
   },
   "$defs": {
