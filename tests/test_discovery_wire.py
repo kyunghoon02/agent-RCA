@@ -19,8 +19,7 @@ ROUTE = "/items/{id}"
 RAW_IDS = ("private-item-one", "private-item-two")
 
 
-def otlp_request(trace_number, raw_id):
-    now = time.time_ns()
+def otlp_request(trace_number, raw_id, now):
     attributes = {
         "http.request.method": "GET",
         "http.route": ROUTE,
@@ -120,12 +119,14 @@ class DiscoveryWireTests(unittest.TestCase):
         self.addCleanup(self.stop_process, process)
         self.wait_for_listener(process, port, log_path)
 
-        original = otlp_request(1, RAW_IDS[0])
-        distinct = otlp_request(2, RAW_IDS[1])
+        now = time.time_ns()
+        original = otlp_request(1, RAW_IDS[0], now)
+        distinct = otlp_request(2, RAW_IDS[1], now)
+        headers = {"Content-Type": "application/json", "Authorization": f"Bearer {TOKEN}"}
         for body in (original, original, distinct):
             connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
             try:
-                connection.request("POST", "/v1/traces", body, {"Content-Type": "application/json"})
+                connection.request("POST", "/v1/traces", body, headers)
                 response = connection.getresponse()
                 payload = response.read()
                 self.assertEqual(response.status, 200, payload)
