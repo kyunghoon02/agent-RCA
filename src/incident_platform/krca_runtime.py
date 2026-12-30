@@ -181,7 +181,9 @@ class KRCARuntimeConfig:
         )
 
 
-def load_krca_runtime_config(path: Path) -> KRCARuntimeConfig:
+def load_krca_runtime_config(
+    path: Path, *, allow_empty_propagation: bool = False,
+) -> KRCARuntimeConfig:
     """Load schema-valid profiles without accepting endpoint or credential data."""
 
     with path.open(encoding="utf-8") as handle:
@@ -225,6 +227,10 @@ def load_krca_runtime_config(path: Path) -> KRCARuntimeConfig:
     if len(profile_ids) != len(set(profile_ids)):
         raise ContractViolation("KRCA runtime profile_id values must be unique")
     for profile in profiles:
+        if not is_adapter and not allow_empty_propagation and not profile.dependencies:
+            raise ContractViolation(
+                f"KRCA propagation profile {profile.profile_id} requires dependencies"
+            )
         _validate_profile(profile, collection)
     sli_policy = _sli_policy(raw, collection, query_spec) if is_adapter else None
     workload_raw = prometheus.get("workload_queries")
