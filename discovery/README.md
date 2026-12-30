@@ -36,6 +36,29 @@ the backend is across an untrusted network. Set the Collector's resource
 attributes to the intended scope, especially when one Collector handles multiple
 environments.
 
+## Monitoring
+
+`GET /healthz` checks that the receiver responds. It does not verify backend delivery.
+Scrape `GET /metrics` on the same port using the receiver's bearer token. Mount a
+file containing only the token into Prometheus and restrict access to that file.
+
+```yaml
+scrape_configs:
+  - job_name: discovery
+    authorization:
+      credentials_file: /run/secrets/discovery_token
+    static_configs:
+      - targets: ["discovery:4318"]
+```
+
+Use the Compose service name above only from the same network. Load the
+[discovery alert rules](../config/examples/discovery-alerts.yaml) in Prometheus.
+The rules cover scrape failure, dropped batches, stalled delivery and rejected
+requests. Check the application's request rate alongside the receiver counters.
+If the application is busy but accepted spans stop increasing, inspect sampling,
+instrumentation and the exporter. A quiet receiver alone cannot distinguish
+idle traffic from a broken upstream pipeline.
+
 ## Instrumentation and aggregation
 
 - Each resource needs a stable service.name. Use ASCII letters, digits, periods,
