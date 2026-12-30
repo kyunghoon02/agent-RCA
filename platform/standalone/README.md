@@ -96,6 +96,12 @@ docker compose -f compose.yaml -f compose.discovery.yaml exec discovery-api \
 
 ## 지표와 Alert 준비
 
+요일과 시간대에 따라 부하가 크게 달라지면 어댑터의 `sli`에 `seasonal_weeks: 5`를
+설정할 수 있다. 같은 UTC 요일과 시간대의 유효한 이력이 3주 이상일 때만 주간 기준을
+적용한다. 과거 조회에 필요한 예산이나 표본이 부족하면 기존 직전 구간을 사용한다.
+기본값은 꺼짐이다. [주간 SLI 설정과 알림 예시](../../config/examples/standalone-seasonal-sli.md)에서
+분석과 알림이 서로 다른 시간 구간을 사용하는 이유와 조회 비용을 확인할 수 있다.
+
 [standalone-adapter.yaml](../../config/examples/standalone-adapter.yaml)은 작업별 histogram 하나를
 전제로 한다. 다른 지표를 쓰면 PromQL만 바꾼다.
 
@@ -360,3 +366,23 @@ MCP에서는 이 기록을 변경할 수 없다.
 이전 검토 내역을 사용한다. 최근 90일에 비교 가능한 검토가 5건 이상이고 그중 80% 이상에서
 아래 후보가 원인으로 확인됐을 때 인접한 한 쌍의 순위를 한 번 바꾼다. 동점은 유지한다.
 보고서에서 기존 순위와 보정 근거를 확인할 수 있다. 원인 확정에 필요한 증거 기준은 그대로다.
+
+## 배포 전 변경 사항 검토
+
+[변경 예시](../../contracts/examples/change-risk.example.json)의 환경, 서비스, 작업 이름과
+변경 요약을 실제 배포에 맞게 채운다. 예를 들어 DB 연결 풀을 줄이기 전에 같은 서비스에서
+연결 부족으로 지연이 발생한 적이 있는지, 어느 호출자가 영향을 받을 수 있는지 확인한다.
+저장소 루트에서 읽기 전용으로 접근 가능한 DB의 `POSTGRES_DSN`을 환경에 설정하고 실행한다.
+
+```sh
+PYTHONPATH=src python tools/check_change_risk.py contracts/examples/change-risk.example.json
+```
+
+호출 경로는 환경·클러스터·네임스페이스별로 구분한다. 과거 장애는 클러스터·네임스페이스와
+서비스가 같은 승인 기록에서 검색한다. 여러 환경의 장애 기록을 분리하려면 환경마다
+다른 클러스터 ID나 네임스페이스를 사용한다.
+
+기본 실행은 검토할 사항을 JSON으로 출력한다. `no_signal_found`는 조회한 자료에서
+관련 신호를 찾지 못했다는 뜻이다. 배포 여부를 결정하기 전에 `evidence_gaps`도 확인한다.
+CI에서 `--fail-on-risk`를 쓰면 검토 권장 시 종료 코드 3을, `--fail-on-incomplete`를
+쓰면 근거 부족 시 4를 반환한다. 입력이나 DB 오류의 종료 코드는 2다.
