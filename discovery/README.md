@@ -1,0 +1,78 @@
+# OTLP Discovery Agent
+
+The agent receives OTLP HTTP traces at POST /v1/traces and posts aggregated
+API and dependency observations to POST /v1/discovery/batches on the configured
+backend origin. Both directions use the same Bearer token.
+
+From the repository root, build and run the container:
+
+    docker build -t agent-rca-discovery ./discovery
+    docker run --rm --env-file discovery.env -p 127.0.0.1:4318:4318 agent-rca-discovery
+
+Provide an environment file with these values:
+
+| Variable | Value |
+| --- | --- |
+| DISCOVERY_ENVIRONMENT | Required, for example production |
+| DISCOVERY_CLUSTER_ID | Required, for example single-host |
+| DISCOVERY_NAMESPACE | Required, for example app |
+| DISCOVERY_TOKEN | Required, 32 to 4096 printable ASCII characters without spaces |
+| DISCOVERY_BACKEND_URL | Required HTTP or HTTPS origin reachable from the container, for example http://host.docker.internal:8080 on Docker Desktop |
+| DISCOVERY_LISTEN | Defaults to :4318 |
+| DISCOVERY_FLUSH_SECONDS | Defaults to 30. Accepted range is 1 to 300 seconds. |
+
+For a Collector on the host, configure this exporter and add discovery to the
+traces pipeline exporters. For a Collector sharing a Docker network, use the
+agent container's hostname in traces_endpoint.
+
+    exporters:
+      otlphttp/discovery:
+        traces_endpoint: http://127.0.0.1:4318/v1/traces
+        headers:
+          Authorization: "Bearer ${env:DISCOVERY_TOKEN}"
+
+Use TLS termination for ingress across hosts and an HTTPS backend origin when
+the backend is across an untrusted network. Set the Collector's resource
+attributes to the intended scope, especially when one Collector handles multiple
+environments.
+
+## Instrumentation and aggregation
+
+- Each resource needs a stable service.name. Use ASCII letters, digits, periods,
+  underscores or hyphens, starting with a letter or digit. Scope identifiers have
+  the same format. Scope attributes, when supplied, must match the configured
+  values. Accepted keys are deployment.environment.name, deployment.environment,
+  k8s.cluster.name, k8s.namespace.name, discovery.environment,
+  discovery.cluster_id and discovery.namespace.
+- SERVER spans identify APIs through http.request.method (or legacy http.method)
+  and http.route. An INTERNAL span can explicitly declare discovery.operation
+  with the value GET /orders/{id}. Mark only the INTERNAL spans intended to count
+  as API observations.
+- Supply route templates from trusted instrumentation and replace user-specific
+  segments with named placeholders. The agent ignores span names, URL and path
+  fields, query strings, and arbitrary attributes. It validates route shape and
+  rejects common raw path forms. Static segments in http.route and
+  discovery.operation are trusted instrumentation labels, so instrumentation
+  must keep personal data out of those attributes and service.name.
+- Dependencies use the downstream SERVER's parent CLIENT and the nearest
+  qualifying source API in that client's ancestry, confined to the client
+  service. Missing or ambiguous API metadata can leave an API observation
+  without a dependency. Distinct downstream SERVER spans count as distinct
+  attempts. Duplicate deliveries of a trace ID and span ID count once.
+- observed_at is the UTC start of the observation window containing the span's
+  start time. Windows close after one full additional interval. An edge belongs
+  to the downstream span's window. Each batch includes both endpoints and
+  counts each distinct API observation present in the batch. A source span may
+  appear in multiple batches if its calls cross windows or the row limit splits
+  a window. trace_count is the number of distinct trace IDs for the edge within
+  that batch.
+- Each batch holds up to 1,000 API rows and 1,000 edge rows. There are at most
+  50,000 retained spans, expiring after the larger of five minutes and three
+  flush intervals. The receiver allows four concurrent requests, 4 MiB bodies
+  before and after gzip decompression, and 10,000 spans per request. Late
+  observations for closed windows cannot be published.
+- The agent holds up to 32 queued outgoing batches and one batch being sent.
+  Timeouts, HTTP 408, 429 and 5xx retry up to four times with the same body and
+  batch ID. Other non-2xx responses drop the batch and log the status. Queue
+  overflows and rejected spans are logged. State lives in memory and is lost
+  on restart.
