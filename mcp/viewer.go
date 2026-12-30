@@ -193,7 +193,7 @@ func (c *viewerClient) statusError(response *http.Response) error {
 		return errors.New("Viewer API rejected the query" + c.invalidQueryDetail(response.Body))
 	case status == http.StatusUnauthorized:
 		return errors.New("Viewer API rejected the bearer token; check VIEWER_BEARER_TOKEN")
-	case status == http.StatusNotFound:
+	case status == http.StatusNotFound && strings.HasPrefix(response.Request.URL.Path, incidentsPath):
 		return errors.New("Incident was not found")
 	case status == http.StatusRequestEntityTooLarge:
 		return errors.New("Viewer API response exceeds the size limit")

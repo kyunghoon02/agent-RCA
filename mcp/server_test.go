@@ -115,7 +115,7 @@ func TestStdioServerCallsViewerAPI(t *testing.T) {
 		}
 	}
 	slices.Sort(names)
-	if want := []string{"get_incident", "get_incident_work", "list_incidents"}; !slices.Equal(names, want) {
+	if want := []string{"diff_discovery_graph", "get_discovery_graph", "get_incident", "get_incident_work", "get_recovery_verification", "list_incidents", "search_incident_memory"}; !slices.Equal(names, want) {
 		t.Fatalf("tools = %v, want %v", names, want)
 	}
 
@@ -132,6 +132,20 @@ func TestStdioServerCallsViewerAPI(t *testing.T) {
 		}, "/api/v1/incidents?cursor=abc_-1&limit=5&namespace=app&search=a%26limit%3D1&severity=critical&status=REPORTED&status=PARTIAL"},
 		{"get_incident", map[string]any{"incident_id": testIncidentID}, "/api/v1/incidents/" + testIncidentID},
 		{"get_incident_work", map[string]any{"incident_id": testIncidentID}, "/api/v1/incidents/" + testIncidentID + "/work"},
+		{"get_recovery_verification", map[string]any{"incident_id": testIncidentID}, "/api/v1/incidents/" + testIncidentID + "/recovery"},
+		{"search_incident_memory", map[string]any{
+			"cluster_id": "east", "namespace": "app", "service": "api", "query": "a&limit=1",
+		}, "/api/v1/memory/search?cluster_id=east&limit=5&namespace=app&query=a%26limit%3D1&service=api"},
+		{"search_incident_memory", map[string]any{
+			"cluster_id": "east", "namespace": "app", "service": "api", "query": "a", "limit": 20,
+		}, "/api/v1/memory/search?cluster_id=east&limit=20&namespace=app&query=a&service=api"},
+		{"get_discovery_graph", map[string]any{
+			"environment": "prod", "cluster_id": "east", "namespace": "app", "as_of": "2026-12-31T09:00:00+09:00",
+		}, "/api/v1/discovery/graph?as_of=2026-12-31T09%3A00%3A00%2B09%3A00&cluster_id=east&environment=prod&namespace=app"},
+		{"diff_discovery_graph", map[string]any{
+			"environment": "prod", "cluster_id": "east", "namespace": "app", "service": "api&start=x",
+			"start": "2026-12-31T00:00:00Z", "end": "2026-12-31T01:00:00Z",
+		}, "/api/v1/discovery/diff?cluster_id=east&end=2026-12-31T01%3A00%3A00Z&environment=prod&namespace=app&service=api%26start%3Dx&start=2026-12-31T00%3A00%3A00Z"},
 	} {
 		text, isError := call(t, session, test.tool, test.arguments)
 		if isError || text != `{"text":"한글 <b>","value":1.0}` {
@@ -173,6 +187,19 @@ func TestInvalidArgumentsNeverReachViewerAPI(t *testing.T) {
 		{"list_incidents", map[string]any{"search": strings.Repeat("a", 101)}},
 		{"list_incidents", map[string]any{"cursor": "a b"}},
 		{"list_incidents", map[string]any{"offset": 1}},
+		{"get_recovery_verification", map[string]any{"incident_id": testIncidentID + "/../work"}},
+		{"get_recovery_verification", map[string]any{"incident_id": testIncidentID, "limit": 1}},
+		{"search_incident_memory", map[string]any{"cluster_id": "east", "namespace": "app", "query": "x"}},
+		{"search_incident_memory", map[string]any{"cluster_id": "east", "namespace": "app", "service": "api", "query": ""}},
+		{"search_incident_memory", map[string]any{"cluster_id": "east", "namespace": "app", "service": "api", "query": strings.Repeat("x", 257)}},
+		{"search_incident_memory", map[string]any{"cluster_id": "east", "namespace": "app", "service": "api", "query": "x", "limit": 0}},
+		{"search_incident_memory", map[string]any{"cluster_id": "east", "namespace": "app", "service": "api", "query": "x", "limit": 21}},
+		{"get_discovery_graph", map[string]any{"environment": "prod", "cluster_id": "east", "namespace": "app"}},
+		{"get_discovery_graph", map[string]any{"environment": "prod", "cluster_id": "east", "namespace": "app", "as_of": "2026-12-31"}},
+		{"diff_discovery_graph", map[string]any{
+			"environment": "prod", "cluster_id": "east", "namespace": "app",
+			"start": "2026-12-31T00:00:00Z", "end": "2026-12-31T01:00:00",
+		}},
 	} {
 		if text, isError := call(t, session, test.tool, test.arguments); !isError {
 			t.Errorf("%s accepted %v: %s", test.tool, test.arguments, text)
@@ -224,6 +251,30 @@ func TestUpstreamFailures(t *testing.T) {
 				t.Errorf("got %q (error %v), want %q", text, isError, test.want)
 			}
 		})
+	}
+}
+
+func TestDiscoveryUpstreamFailures(t *testing.T) {
+	for _, test := range []struct {
+		status int
+		body   string
+		want   string
+	}{
+		{http.StatusNotFound, testToken, "Viewer API returned HTTP 404"},
+		{http.StatusOK, "[]", "Viewer API returned an invalid JSON response"},
+		{http.StatusOK, `{"graph":"` + strings.Repeat("x", 1024) + `"}`, "Viewer API response exceeds the size limit"},
+	} {
+		client := newTestClient(t, func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(test.status)
+			io.WriteString(w, test.body)
+		})
+		client.maxResponseBytes = 1024
+		text, isError := call(t, connectInMemory(t, client), "get_discovery_graph", map[string]any{
+			"environment": "prod", "cluster_id": "east", "namespace": "app", "as_of": "2026-12-31T00:00:00Z",
+		})
+		if !isError || text != test.want {
+			t.Errorf("got %q (error %v), want %q", text, isError, test.want)
+		}
 	}
 }
 

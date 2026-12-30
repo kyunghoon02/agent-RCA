@@ -1,0 +1,125 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"net/url"
+	"strconv"
+	"time"
+
+	"github.com/google/jsonschema-go/jsonschema"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+)
+
+type memorySearchInput struct {
+	ClusterID string `json:"cluster_id" jsonschema:"Cluster ID"`
+	Namespace string `json:"namespace" jsonschema:"Namespace"`
+	Service   string `json:"service" jsonschema:"Service name"`
+	Query     string `json:"query" jsonschema:"Search text (1 to 256 characters)"`
+	Limit     int    `json:"limit,omitempty" jsonschema:"Maximum results (1 to 20, default 5)"`
+}
+
+type discoveryScope struct {
+	Environment string `json:"environment" jsonschema:"Environment"`
+	ClusterID   string `json:"cluster_id" jsonschema:"Cluster ID"`
+	Namespace   string `json:"namespace" jsonschema:"Namespace"`
+	Service     string `json:"service,omitempty" jsonschema:"Filter to paths adjacent to this service"`
+}
+
+type graphInput struct {
+	discoveryScope
+	AsOf string `json:"as_of" jsonschema:"Snapshot time in RFC3339"`
+}
+
+type graphDiffInput struct {
+	discoveryScope
+	Start string `json:"start" jsonschema:"Start time in RFC3339"`
+	End   string `json:"end" jsonschema:"End time in RFC3339"`
+}
+
+func addReadOnlyTools(server *mcp.Server, client *viewerClient, idSchema *jsonschema.Schema) error {
+	memorySchema, err := jsonschema.For[memorySearchInput](nil)
+	if err != nil {
+		return err
+	}
+	graphSchema, err := jsonschema.For[graphInput](nil)
+	if err != nil {
+		return err
+	}
+	diffSchema, err := jsonschema.For[graphDiffInput](nil)
+	if err != nil {
+		return err
+	}
+	for _, schema := range []*jsonschema.Schema{memorySchema, graphSchema, diffSchema} {
+		for _, name := range []string{"cluster_id", "namespace", "service", "environment", "query"} {
+			if property := schema.Properties[name]; property != nil {
+				property.Pattern = `\S`
+			}
+		}
+	}
+	memorySchema.Properties["query"].MinLength = jsonschema.Ptr(1)
+	memorySchema.Properties["query"].MaxLength = jsonschema.Ptr(256)
+	memorySchema.Properties["limit"].Minimum = jsonschema.Ptr(1.0)
+	memorySchema.Properties["limit"].Maximum = jsonschema.Ptr(20.0)
+	graphSchema.Properties["as_of"].Format = "date-time"
+	diffSchema.Properties["start"].Format = "date-time"
+	diffSchema.Properties["end"].Format = "date-time"
+
+	mcp.AddTool(server, readOnlyTool("search_incident_memory",
+		"Search approved past cases for a service. Use results as reference only, never as evidence for the current incident.",
+		memorySchema), func(ctx context.Context, _ *mcp.CallToolRequest, input memorySearchInput) (*mcp.CallToolResult, any, error) {
+		limit := input.Limit
+		if limit == 0 {
+			limit = 5
+		}
+		return textResult(client.get(ctx, "/api/v1/memory/search?"+url.Values{
+			"cluster_id": {input.ClusterID},
+			"namespace":  {input.Namespace},
+			"service":    {input.Service},
+			"query":      {input.Query},
+			"limit":      {strconv.Itoa(limit)},
+		}.Encode()))
+	})
+	mcp.AddTool(server, readOnlyTool("get_discovery_graph",
+		"Get the discovery graph at a point in time, optionally filtered to paths adjacent to a service.",
+		graphSchema), func(ctx context.Context, _ *mcp.CallToolRequest, input graphInput) (*mcp.CallToolResult, any, error) {
+		values := input.discoveryScope.values()
+		values.Set("as_of", input.AsOf)
+		return textResult(client.getDiscovery(ctx, "/api/v1/discovery/graph", values, "as_of"))
+	})
+	mcp.AddTool(server, readOnlyTool("diff_discovery_graph",
+		"Compare the discovery graph between two times, optionally filtered to paths adjacent to a service.",
+		diffSchema), func(ctx context.Context, _ *mcp.CallToolRequest, input graphDiffInput) (*mcp.CallToolResult, any, error) {
+		values := input.discoveryScope.values()
+		values.Set("start", input.Start)
+		values.Set("end", input.End)
+		return textResult(client.getDiscovery(ctx, "/api/v1/discovery/diff", values, "start", "end"))
+	})
+	mcp.AddTool(server, readOnlyTool("get_recovery_verification",
+		"Get the recorded recovery verification for an incident.",
+		idSchema), func(ctx context.Context, _ *mcp.CallToolRequest, input incidentInput) (*mcp.CallToolResult, any, error) {
+		return textResult(client.getIncident(ctx, input.IncidentID, "/recovery"))
+	})
+	return nil
+}
+
+func (scope discoveryScope) values() url.Values {
+	values := url.Values{
+		"environment": {scope.Environment},
+		"cluster_id":  {scope.ClusterID},
+		"namespace":   {scope.Namespace},
+	}
+	if scope.Service != "" {
+		values.Set("service", scope.Service)
+	}
+	return values
+}
+
+func (c *viewerClient) getDiscovery(ctx context.Context, path string, values url.Values, timeFields ...string) (string, error) {
+	for _, name := range timeFields {
+		if _, err := time.Parse(time.RFC3339, values.Get(name)); err != nil {
+			return "", errors.New(name + " must be an RFC3339 timestamp")
+		}
+	}
+	return c.get(ctx, path+"?"+values.Encode())
+}

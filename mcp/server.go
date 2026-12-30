@@ -58,6 +58,9 @@ func newServer(client *viewerClient) (*mcp.Server, error) {
 	), func(ctx context.Context, _ *mcp.CallToolRequest, input incidentInput) (*mcp.CallToolResult, any, error) {
 		return textResult(client.incidentWork(ctx, input.IncidentID))
 	})
+	if err := addReadOnlyTools(server, client, idSchema); err != nil {
+		return nil, err
+	}
 	return server, nil
 }
 
