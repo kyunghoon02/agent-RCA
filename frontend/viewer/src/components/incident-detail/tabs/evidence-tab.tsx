@@ -238,7 +238,7 @@ export function EvidenceTab({
               icon={LayoutGrid} label="Raw cards" />
           </div>
         </div>
-        <p className="mt-1.5 text-[11px] text-muted-foreground">
+        <p className="mt-1.5 text-xs text-muted-foreground">
           {view === "investigation"
             ? `${groups.length} subject${groups.length === 1 ? "" : "s"} · ${filtered.length} of ${evidence.length} Evidence items`
             : `Showing ${filtered.length} of ${evidence.length} Evidence items`}
@@ -360,14 +360,14 @@ function EvidenceSummaryBar({
       <dl className="grid grid-cols-2 divide-border sm:grid-cols-3 lg:grid-cols-6 lg:divide-x">
         {cells.map((cell) => (
           <div key={cell.label} className="px-3 py-2">
-            <dt className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
+            <dt className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
               {cell.label}
             </dt>
             <dd className={cn("tabular text-lg font-semibold leading-tight", cell.tone)}>
               {cell.value}
             </dd>
             {cell.hint && (
-              <p className="text-[10px] text-muted-foreground">{cell.hint}</p>
+              <p className="text-xs text-muted-foreground">{cell.hint}</p>
             )}
           </div>
         ))}
@@ -432,12 +432,12 @@ function SubjectGroupRow({
           className={cn("mt-1 size-3.5 shrink-0 transition-transform", open && "rotate-90")} />
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-1.5">
-            <span className="text-[10px] uppercase tracking-wide text-muted-foreground">
+            <span className="text-xs uppercase tracking-wide text-muted-foreground">
               {identity.kind}
             </span>
             <span className="font-mono text-xs font-medium">{identity.name}</span>
             {identity.namespace && (
-              <span className="text-[11px] text-muted-foreground">in {identity.namespace}</span>
+              <span className="text-xs text-muted-foreground">in {identity.namespace}</span>
             )}
             {!identity.exists && (
               <Badge tone="critical">not found</Badge>
@@ -469,12 +469,12 @@ function SubjectGroupRow({
             ))}
           </div>
           {identity.uid && (
-            <p className="mt-1 font-mono text-[10px] text-muted-foreground">
+            <p className="mt-1 font-mono text-xs text-muted-foreground">
               uid {identity.uid}
             </p>
           )}
         </div>
-        <span className="tabular shrink-0 text-[11px] text-muted-foreground">
+        <span className="tabular shrink-0 text-xs text-muted-foreground">
           {formatTimestamp(group.lastObservedAt)}
         </span>
       </button>
@@ -487,12 +487,12 @@ function SubjectGroupRow({
                 className={cn("scroll-mt-32 px-3 py-2",
                   item.evidence_id === focusedEvidenceId && "bg-accent")}>
                 <div className="flex flex-wrap items-center gap-1.5">
-                  <span className="font-mono text-[11px]">{item.evidence_id}</span>
+                  <span className="font-mono text-xs">{item.evidence_id}</span>
                   <Badge tone="outline">{item.source}</Badge>
                   <Badge tone="outline">{item.kind}</Badge>
                   <ResultBadge item={item} />
                   <RelevanceBadges id={item.evidence_id} index={index} />
-                  <span className="tabular ml-auto text-[10px] text-muted-foreground">
+                  <span className="tabular ml-auto text-xs text-muted-foreground">
                     {formatTimestamp(item.observed_at)}
                   </span>
                 </div>
@@ -521,7 +521,7 @@ function InsufficientDataPanel({ item }: { item: EvidenceItem }) {
   return (
     <div
       className={cn(
-        "mt-1.5 rounded border px-2 py-1.5 text-[11px]",
+        "mt-1.5 rounded border px-2 py-1.5 text-xs",
         severe
           ? "border-status-critical/40 bg-status-critical-surface"
           : "border-status-warning/40 bg-status-warning-surface",
@@ -562,7 +562,7 @@ function InsufficientDataPanel({ item }: { item: EvidenceItem }) {
             <dd className="min-w-0">
               <ul className="flex flex-col gap-0.5">
                 {missingSeries.map((series) => (
-                  <li key={series} className="scroll-x font-mono text-[10px]">
+                  <li key={series} className="scroll-x font-mono text-xs">
                     {series}
                   </li>
                 ))}
@@ -583,14 +583,14 @@ function EvidenceDetails({ item }: { item: EvidenceItem }) {
     <div className="mt-1.5">
       <button type="button" aria-expanded={open} aria-controls={id}
         onClick={() => setOpen((v) => !v)}
-        className="inline-flex items-center gap-1 rounded text-[11px] text-muted-foreground hover:text-foreground">
+        className="inline-flex items-center gap-1 rounded text-xs text-muted-foreground hover:text-foreground">
         <ChevronRight aria-hidden="true"
           className={cn("size-3 transition-transform", open && "rotate-90")} />
         {open ? "Hide" : "Facts and provenance"}
       </button>
       {open && (
         <div id={id} className="mt-1.5 flex flex-col gap-1.5">
-          <dl className="grid gap-x-6 gap-y-1 text-[11px] sm:grid-cols-2">
+          <dl className="grid gap-x-6 gap-y-1 text-xs sm:grid-cols-2">
             <Row term="Provider" value={item.provenance.provider} />
             <Row term="Window"
               value={`${formatTimestamp(item.window.start)} → ${formatTimestamp(item.window.end)}`} />
@@ -602,13 +602,13 @@ function EvidenceDetails({ item }: { item: EvidenceItem }) {
           </dl>
           {item.redactions.length > 0 && (
             <div className="rounded border border-border bg-surface-sunken px-2 py-1.5">
-              <p className="flex items-center gap-1.5 text-[11px] font-medium text-muted-foreground">
+              <p className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
                 <ShieldAlert className="size-3" aria-hidden="true" />
                 Redacted before storage — values are not retained and cannot be shown
               </p>
               <ul className="mt-1 flex flex-col gap-0.5">
                 {item.redactions.map((path) => (
-                  <li key={path} className="scroll-x font-mono text-[10px]">{path}</li>
+                  <li key={path} className="scroll-x font-mono text-xs">{path}</li>
                 ))}
               </ul>
             </div>
@@ -654,12 +654,12 @@ function EvidenceCard({
               {item.redactions.length} redacted
             </Badge>
           )}
-          <span className="tabular ml-auto text-[11px] text-muted-foreground">
+          <span className="tabular ml-auto text-xs text-muted-foreground">
             {formatTimestamp(item.observed_at)}
           </span>
         </div>
         <div className="flex flex-wrap items-baseline gap-1.5">
-          <span className="text-[10px] uppercase tracking-wide text-muted-foreground">
+          <span className="text-xs uppercase tracking-wide text-muted-foreground">
             {entityKind(item.subject)}
           </span>
           <span className="font-mono text-xs">{item.subject.name}</span>
@@ -695,20 +695,20 @@ function EvidenceTable({
         {items.map((item) => (
           <TableRow key={item.evidence_id} id={`evidence-${item.evidence_id}`}
             className={cn("scroll-mt-32", item.evidence_id === focusedEvidenceId && "bg-accent")}>
-            <TableCell className="font-mono text-[11px]">{item.evidence_id}</TableCell>
-            <TableCell className="text-[11px]">{item.source}</TableCell>
-            <TableCell className="text-[11px]">{item.kind}</TableCell>
-            <TableCell className="max-w-52 truncate font-mono text-[11px]">
+            <TableCell className="font-mono text-xs">{item.evidence_id}</TableCell>
+            <TableCell className="text-xs">{item.source}</TableCell>
+            <TableCell className="text-xs">{item.kind}</TableCell>
+            <TableCell className="max-w-52 truncate font-mono text-xs">
               {item.subject.name}
             </TableCell>
-            <TableCell className="tabular text-[11px] text-muted-foreground">
+            <TableCell className="tabular text-xs text-muted-foreground">
               {formatTimestamp(item.observed_at)}
             </TableCell>
             <TableCell><ResultBadge item={item} /></TableCell>
             <TableCell className="whitespace-nowrap">
               <RelevanceBadges id={item.evidence_id} index={index} />
             </TableCell>
-            <TableCell className="max-w-96 truncate text-[11px]">{item.summary}</TableCell>
+            <TableCell className="max-w-96 truncate text-xs">{item.summary}</TableCell>
           </TableRow>
         ))}
       </TableBody>

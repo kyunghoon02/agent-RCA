@@ -100,7 +100,7 @@ export function TimelineTab({
   return (
     <div className="flex flex-col gap-3">
       <Card className="flex flex-wrap items-center gap-1.5 p-2.5">
-        <span className="mr-1 text-[11px] font-medium uppercase tracking-wide text-muted-foreground">
+        <span className="mr-1 text-xs font-medium uppercase tracking-wide text-muted-foreground">
           Stage
         </span>
         {TIMELINE_STAGES.map((stage) => {
@@ -120,7 +120,7 @@ export function TimelineTab({
                 )
               }
               className={cn(
-                "inline-flex items-center gap-1.5 rounded border px-2 py-1 text-[11px] transition-colors",
+                "inline-flex items-center gap-1.5 rounded border px-2 py-1 text-xs transition-colors",
                 "disabled:opacity-40",
                 active ? cn(STAGE_STYLE[stage].border, "bg-accent") : "border-border",
               )}
@@ -147,7 +147,7 @@ export function TimelineTab({
             {allExpanded ? "Collapse all" : "Expand all"}
           </Button>
         </div>
-        <p className="w-full text-[11px] text-muted-foreground">
+        <p className="w-full text-xs text-muted-foreground">
           {entries.length} row{entries.length === 1 ? "" : "s"} covering{" "}
           {countGroupedEvents(entries)} event
           {countGroupedEvents(entries) === 1 ? "" : "s"}. Timestamps are when each
@@ -217,7 +217,7 @@ function TimelineGroupRow({
 
       <div className="min-w-0 flex-1 pb-2">
         <div className="flex flex-wrap items-center gap-2">
-          <span className="tabular shrink-0 font-mono text-[11px] text-muted-foreground">
+          <span className="tabular shrink-0 font-mono text-xs text-muted-foreground">
             <span className="text-muted-foreground/70">observed </span>
             {formatTimestamp(entry.startedAt)}
             {spans && ` → ${formatTimestamp(entry.endedAt).slice(11)}`}
@@ -236,7 +236,7 @@ function TimelineGroupRow({
           )}
           {collected && (
             <span
-              className="tabular font-mono text-[10px] text-muted-foreground"
+              className="tabular font-mono text-xs text-muted-foreground"
               title="When the Provider stored this Evidence (provenance.collected_at)"
             >
               collected {formatTimestamp(collected.start)}
@@ -268,7 +268,7 @@ function TimelineGroupRow({
             {entry.events.map((event, index) => (
               <li
                 key={`${event.occurred_at}-${index}`}
-                className="flex flex-wrap items-center gap-2 text-[11px]"
+                className="flex flex-wrap items-center gap-2 text-xs"
               >
                 <span className="tabular font-mono text-muted-foreground">
                   {formatTimestamp(event.occurred_at)}
@@ -320,7 +320,7 @@ function TimelineRow({
 
       <div className="min-w-0 flex-1 pb-2">
         <div className="flex flex-wrap items-center gap-2">
-          <span className="tabular shrink-0 font-mono text-[11px] text-muted-foreground">
+          <span className="tabular shrink-0 font-mono text-xs text-muted-foreground">
             {formatTimestamp(event.occurred_at)}
           </span>
           <Badge tone="outline" className={style.text}>
@@ -328,7 +328,7 @@ function TimelineRow({
           </Badge>
           <span className="font-mono text-xs font-medium">{event.event_type}</span>
           {event.evidence_ids.length > 0 && (
-            <span className="tabular text-[11px] text-muted-foreground">
+            <span className="tabular text-xs text-muted-foreground">
               {event.evidence_ids.length} Evidence
             </span>
           )}
@@ -353,7 +353,7 @@ function TimelineRow({
         {expanded && hasDetail && (
           <div id={contentId} className="mt-1.5 rounded border border-border bg-surface-sunken p-2">
             {detailKeys.length > 0 && (
-              <dl className="grid gap-x-4 gap-y-1 text-[11px] sm:grid-cols-2">
+              <dl className="grid gap-x-4 gap-y-1 text-xs sm:grid-cols-2">
                 {detailKeys.sort().map((key) => (
                   <div key={key} className="flex items-baseline gap-2">
                     <dt className="shrink-0 font-mono text-muted-foreground">{key}</dt>
@@ -366,13 +366,13 @@ function TimelineRow({
             )}
             {event.evidence_ids.length > 0 && (
               <div className="mt-1.5 flex flex-wrap items-center gap-1 border-t border-border pt-1.5">
-                <span className="text-[11px] text-muted-foreground">Evidence:</span>
+                <span className="text-xs text-muted-foreground">Evidence:</span>
                 {event.evidence_ids.map((id) => (
                   <button
                     key={id}
                     type="button"
                     onClick={() => onFocusEvidence(id)}
-                    className="rounded border border-border px-1.5 py-0.5 font-mono text-[11px] hover:bg-accent"
+                    className="rounded border border-border px-1.5 py-0.5 font-mono text-xs hover:bg-accent"
                   >
                     {id}
                   </button>
