@@ -41,6 +41,14 @@ _DURATION_SECONDS = {
     "w": 604800,
     "y": 31536000,
 }
+_QUOTED = re.compile(r"""\"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`[^`]*`""")
+# The rate of one plain selector: no offset, no @ and no subquery.
+_PLAIN_RATE = re.compile(
+    r"\b(?P<function>rate|irate|increase)\s*\(\s*"
+    r"(?P<selector>[A-Za-z_:][A-Za-z0-9_:]*\s*(?:\{(?:[^{}]|\{scope\})*\})?"
+    r"|\{(?:[^{}]|\{scope\})*\})\s*"
+    r"\[[^\]:]+\]\s*\)"
+)
 
 
 @dataclass(frozen=True)
@@ -77,6 +85,8 @@ class PrometheusAPIFeatureQuerySpec:
     maximum_scope_slots: int = 1
     cluster_label: Optional[str] = None
     cluster_id: Optional[str] = None
+    # Traffic of the last moments; derived from the traffic query when not declared.
+    recent_traffic_template: Optional[str] = None
 
     def __post_init__(self) -> None:
         for template in (
@@ -84,7 +94,10 @@ class PrometheusAPIFeatureQuerySpec:
             self.latency_template,
             self.qps_template,
             self.latency_baseline_template,
+            self.recent_traffic_template,
         ):
+            if template is None:
+                continue
             if not 1 <= template.count("{scope}") <= self.maximum_scope_slots:
                 raise ValueError(
                     "each KRCA PromQL template must contain exactly one {scope} slot"
@@ -146,6 +159,11 @@ class PrometheusAPIFeatureQuerySpec:
         except KeyError as error:
             raise ValueError(f"unsupported KRCA metric: {metric}") from error
 
+    def recent_traffic_query(self) -> Optional[str]:
+        """The template of the last traffic, or None when the adapter cannot tell."""
+
+        return self.recent_traffic_template or recent_rate_template(self.qps_template)
+
     @property
     def longest_range_seconds(self) -> float:
         """How far back a current sample looks, as far as the queries say.
@@ -159,11 +177,45 @@ class PrometheusAPIFeatureQuerySpec:
                     int(amount) * _DURATION_SECONDS[unit]
                     for amount, unit in _DURATION.findall(duration)
                 )
-                for metric in ("failure_rate", "latency", "qps")
-                for duration in _RANGE.findall(self.template_for(metric))
+                for template in (
+                    self.failure_rate_template,
+                    self.latency_template,
+                    self.qps_template,
+                    self.recent_traffic_template or "",
+                )
+                for duration in _RANGE.findall(template)
             ),
             default=0,
         )
+
+
+def recent_rate_template(template: str) -> Optional[str]:
+    """Narrow every rate() of a traffic query to the last raw samples.
+
+    rate(...[2m]) stays positive for up to two minutes after the last request, so
+    it cannot show that requests still arrive. 45 seconds hold two samples of a
+    15-second scrape even when one is lost. A 30-second scrape may need 60 seconds,
+    which counts only next to a sample from the last 30: older ones show the past.
+
+    A query that hides a range anywhere, as a recording rule does, is not narrowed.
+    """
+
+    masked = _QUOTED.sub(lambda match: "_" * len(match.group()), template)
+    rates = list(_PLAIN_RATE.finditer(masked))
+    scoped = sum(match["selector"].count("{scope}") for match in rates)
+    if len(rates) != masked.count("[") or scoped != masked.count("{scope}"):
+        return None
+    parts, position = [], 0
+    for match in rates:
+        function = match["function"]
+        selector = template[match.start("selector") : match.end("selector")].strip()
+        parts += [
+            template[position : match.start()],
+            f"({function}({selector}[45s]) or ({function}({selector}[1m])"
+            f" and present_over_time({selector}[30s])))",
+        ]
+        position = match.end()
+    return "".join([*parts, template[position:]])
 
 
 @dataclass(frozen=True)
@@ -302,6 +354,31 @@ class PrometheusAPIFeatureProvider:
             metric: self._query(metric, api, request, deadline, cache)
             for metric in (*SLI_KINDS, "qps")
         }
+
+    def read_recent_traffic(
+        self, api: APIRef, request: CollectionRequest
+    ) -> Optional[_SeriesObservation]:
+        """Read the last traffic at the end of the window, or None without a query."""
+
+        if api.service not in request.scope.resource_names:
+            raise PermanentProviderError("the API is outside the requested scope")
+        template = self._query_spec.recent_traffic_query()
+        if template is None:
+            return None
+        # A single evaluation at the end: it can neither reach past it nor before
+        # the range of the query.
+        at_end = replace(request, window=replace(request.window, start=request.window.end))
+        expression = self._query_spec.scoped_expression(
+            template, request.scope.namespace, api
+        )
+        result = self._client.query_range(
+            expression,
+            start=at_end.window.start,
+            end=at_end.window.end,
+            step_seconds=self._query_spec.step_seconds,
+            timeout_seconds=request.timeout_seconds,
+        )
+        return self._read_series(result, expression, "recent_traffic", api, at_end)
 
     def _collect_entrypoint(
         self, sli: SLIAssessmentRequest, request: CollectionRequest
