@@ -139,6 +139,20 @@ Recording rule 내부의 범위도 `onset_lead_seconds`에 반영한다.
 완전한 구간만 사용한다. 복구 판정은 해당 구간에만 유효하며 SLO 충족이나 조치의
 인과관계를 보증하지 않는다. 복구 판정 이후의 재발은 이 검사에서 추적하지 않는다.
 
+두 SLI가 정상으로 보이면 구간 종료 시점에 요청이 계속 들어왔는지 한 번 더 확인한다.
+2분 평균 요청률은 요청이 끊긴 뒤에도 양수일 수 있기 때문이다. 기본 어댑터는
+원본 카운터의 최근 45초를 확인한다. 표본이 부족할 때는 최근 30초 안에 표본이 있는
+경우에만 60초 구간을 사용한다. 증가량이 0이면 `TRAFFIC_LOST_BEFORE_END`,
+최근 요청을 확인할 수 없으면 `RECENT_TRAFFIC_UNCONFIRMED`로 기록하며 두 경우 모두
+`INSUFFICIENT_DATA`로 판정한다.
+
+수집 간격이 30초를 넘거나 `qps`에 recording rule, offset, 하위 쿼리를 사용하면
+[어댑터 예시](../../config/examples/standalone-adapter.yaml)의 `prometheus.queries.recent_traffic`을
+직접 지정한다. 동일한 서비스와 API의 최근 요청 증가를 확인할 수 있는 짧은 구간을 쓴다.
+기존 2분 평균을 그대로 쓰면 중단을 놓칠 수 있다. 기본 설정도 수집 시각에 따라 짧은 중단을
+놓치거나 드문 요청을 관측하지 못할 수 있다. Docker가 있으면 저장소 루트에서
+`make test-recovery-prometheus`로 합성 데이터에 대한 판정을 재현할 수 있다.
+
 잘못 기록한 조치는 `show`에서 확인한 `ACTION_ID`로 철회한다. `export`는 철회하지 않은
 조치만 [과거 장애 사례](../../knowledge/README.md)의 `actions` 초안으로 출력한다.
 운영자가 검토 후 각 `result`를 `succeeded`, `partial`, `failed` 중 하나로 채워서 등록한다.
