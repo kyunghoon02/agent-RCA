@@ -63,7 +63,7 @@ runtime은 `verify-structured-output-boundary`를 통과할 수 없다. 기존 I
 
 Agent draft v1.3은 v1.2에 한글 문장 필드(`*_ko`)를 더한 계약이며 taxonomy와 Gate 규칙은
 같다. 모델 출력 schema는 v1.3 하나이고, v1.1·v1.2 draft JSON Schema는 변경하지 않아 기존
-저장 artifact와 평가 입력을 계속 읽는다. Agent 출력 한도는 4,000 token으로 올렸다.
+저장 artifact와 평가 입력을 계속 읽는다. Agent 출력 한도 기본값은 8,000 token이다.
 
 Agent 모델 호출은 Claude Messages API(`claude-fable-5-2`)로 바뀌었다. tool 두 개, 초안 계약,
 Evidence Gate 규칙은 그대로이고 모델 호출부(`AgentModelRunner` 구현)만 교체했다. 과거

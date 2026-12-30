@@ -49,7 +49,7 @@ Agent 초안 v1.3은 분석 문장(원인·가설 요약, 부족한 근거, 조�
 한계)을 영어와 한글로 함께 쓴다. 한글은 `*_ko` 필드에 담기는 영어 문장의 번역이며,
 Evidence Gate가 판정하는 것은 영어 필드와 ID·상태뿐이다. 항목 수가 영어와 맞지 않는
 한글 목록은 분석을 실패시키지 않고 Report에서 뺀다. 번역이 원문과 같은 뜻인지는 계약이
-확인하지 못한다. 두 언어를 쓰는 만큼 Agent 출력 한도는 4,000 token이다(이전 2,000).
+확인하지 못한다. 두 언어를 쓰는 만큼 Agent 출력 한도 기본값은 8,000 token, 시간 한도는 120초다.
 Viewer API는 영어 Markdown과 함께 한글 Markdown(`markdown_ko`)을 반환하고, Viewer Report
 탭은 한글 문장이 있는 Report에서 한국어/English를 고를 수 있다. 한글 문장이 없는
 항목과 v1.2 이하 Report는 원문 그대로 보여 준다.
@@ -67,7 +67,7 @@ vector 동기화 도구에만 쓰인다.
 실제 모델 실행은 `make smoke-agent-rca`로 한 번 확인했다(2026-12-15, effort `low`). Evidence
 2개를 가진 fixture Incident 하나에서 모델 호출 2회·tool 호출 2회, 입력 17,038 token·출력
 1,928 token, 21.9초가 걸렸고 한글 문장을 포함한 v1.3 Report가 Evidence Gate를 통과했다.
-한도(출력 4,000 token, 60초) 안이지만 1회·1건의 측정이며, Evidence가 많은 Incident나 더
+측정 당시 한도(출력 4,000 token, 60초) 안이지만 1회·1건의 측정이며, Evidence가 많은 Incident나 더
 높은 effort에서의 여유는 확인하지 않았다. 아래의 과거 runtime 평가 수치는 이전 모델
 (`gpt-5.6-luna`)로 얻은 것이고 Claude로 재평가하지 않았다.
 

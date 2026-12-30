@@ -1,9 +1,14 @@
 from __future__ import annotations
 
+import os
 import unittest
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from unittest import mock
 
-from incident_platform.agent_rca import AgentRCAService
+import yaml
+
+from incident_platform.agent_rca import AgentRCAPolicy, AgentRCAService
 from incident_platform.incident_work import (
     InMemoryIncidentAnalysisWorkRepository,
     IncidentWorkQueueSnapshot,
@@ -25,6 +30,7 @@ from tools.run_agent_worker import (
 
 UTC = timezone.utc
 NOW = datetime(2026, 8, 25, 4, 0, tzinfo=UTC)
+ROOT = Path(__file__).resolve().parents[1]
 
 
 def config(**overrides: object) -> AgentWorkerRuntimeConfig:
@@ -47,8 +53,8 @@ def config(**overrides: object) -> AgentWorkerRuntimeConfig:
         "max_llm_calls": 6,
         "max_tool_calls": 12,
         "max_evidence_candidates": 8,
-        "max_output_tokens": 4000,
-        "max_wall_time_ms": 60_000,
+        "max_output_tokens": 8000,
+        "max_wall_time_ms": 120_000,
         "knowledge_root": "/app/knowledge",
         "knowledge_index_path": "/app/knowledge/index.yaml",
         "postgres_host": "postgresql",
@@ -166,6 +172,70 @@ class AgentWorkerRuntimeTests(unittest.TestCase):
     def test_agent_wall_budget_must_fit_inside_the_work_lease(self) -> None:
         with self.assertRaisesRegex(ValueError, "leave at least 30 seconds"):
             config(lease_seconds=60, max_wall_time_ms=45_000)
+
+    def environment_config(self, **overrides: str) -> AgentWorkerRuntimeConfig:
+        environment = {
+            "AGENT_WORKER_ID": "agent-worker-runtime-test",
+            "AGENT_WORKER_ACTIVATED_AT": "2026-08-22T01:00:00Z",
+            "POSTGRES_HOST": "postgresql",
+            "POSTGRES_DATABASE": "agent_rca",
+            "POSTGRES_USERNAME": "agent_rca",
+            "POSTGRES_PASSWORD": "test-only",
+            # The worker image is Linux; keep the paths valid on any host.
+            "AGENT_RCA_KNOWLEDGE_ROOT": "/app/knowledge",
+            **overrides,
+        }
+        with mock.patch.dict(os.environ, environment, clear=True):
+            return AgentWorkerRuntimeConfig.from_environment()
+
+    def test_default_budget_is_the_same_everywhere(self) -> None:
+        policy = AgentRCAPolicy()
+        self.assertEqual(policy.max_output_tokens, 8000)
+        self.assertEqual(policy.max_wall_time_ms, 120_000)
+        # The worker default also covers installations that set no budget.
+        self.assertEqual(self.environment_config().policy(), policy)
+
+        deployment = next(
+            item
+            for item in yaml.safe_load_all(
+                (ROOT / "platform/incident-platform/agent-worker.yaml").read_text(
+                    encoding="utf-8"
+                )
+            )
+            if item["kind"] == "Deployment"
+        )
+        (container,) = deployment["spec"]["template"]["spec"]["containers"]
+        deployed = {
+            item["name"]: item["value"]
+            for item in container["env"]
+            if item["name"].startswith("AGENT_RCA_MAX_")
+        }
+        self.assertEqual(self.environment_config(**deployed).policy(), policy)
+
+        routing = yaml.safe_load(
+            (ROOT / "config/rca-routing.yaml").read_text(encoding="utf-8")
+        )["agent_runtime"]["budget"]
+        self.assertEqual(routing["max_output_tokens"], policy.max_output_tokens)
+        self.assertEqual(
+            routing["max_wall_time_seconds"] * 1000, policy.max_wall_time_ms
+        )
+
+    def test_explicitly_lower_budget_is_kept(self) -> None:
+        policy = self.environment_config(
+            AGENT_RCA_MAX_OUTPUT_TOKENS="2000",
+            AGENT_RCA_MAX_WALL_TIME_MS="30000",
+        ).policy()
+
+        self.assertEqual(policy.max_output_tokens, 2000)
+        self.assertEqual(policy.max_wall_time_ms, 30_000)
+
+    def test_budget_above_the_hard_cap_is_rejected(self) -> None:
+        for name, value in (
+            ("AGENT_RCA_MAX_OUTPUT_TOKENS", "8001"),
+            ("AGENT_RCA_MAX_WALL_TIME_MS", "180001"),
+        ):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                self.environment_config(**{name: value})
 
     def test_targeted_run_claims_exactly_the_requested_incident(self) -> None:
         worker, incidents, incident_id, context_id = worker_with_runner(
