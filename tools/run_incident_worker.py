@@ -53,6 +53,7 @@ from incident_platform.postgresql import (
     WorkNotificationListener,
     apply_migrations,
 )
+from incident_platform.postgresql_recovery import PostgreSQLRecoveryRepository
 from incident_platform.postgresql_stategraph import PostgreSQLStateGraphRepository
 from incident_platform.projectors import (
     DeploymentChangeEvidenceProjector,
@@ -86,6 +87,7 @@ from incident_platform.providers.prometheus import (
     PrometheusQuerySpec,
     PrometheusWorkloadMetricProvider,
 )
+from incident_platform.recovery import RecoveryPolicy, RecoveryVerifier
 from incident_platform.repository import IncidentRepository
 from incident_platform.resolution import (
     EntityResolutionRequest,
@@ -161,6 +163,9 @@ class IncidentWorkerRuntimeConfig:
     # False runs without a cluster: Kubernetes, deployment, kernel OOM and Hubble
     # collection all need its API, and the adapter's Services replace its inventory.
     kubernetes_enabled: bool = True
+    # Reads the SLIs again after an operator recorded a recovery action.
+    recovery_verification_enabled: bool = False
+    recovery_policy: RecoveryPolicy = RecoveryPolicy()
 
     def __post_init__(self) -> None:
         validate_claim_request(
@@ -206,6 +211,17 @@ class IncidentWorkerRuntimeConfig:
         )
         return cls(
             kubernetes_enabled=kubernetes_enabled,
+            recovery_verification_enabled=_boolean_environment(
+                "INCIDENT_WORKER_RECOVERY_VERIFICATION_ENABLED", False
+            ),
+            recovery_policy=RecoveryPolicy(
+                stable_seconds=int(
+                    os.environ.get("INCIDENT_WORKER_RECOVERY_STABLE_SECONDS", "600")
+                ),
+                maximum_seconds=int(
+                    os.environ.get("INCIDENT_WORKER_RECOVERY_MAX_SECONDS", "3600")
+                ),
+            ),
             worker_id=os.environ.get("INCIDENT_WORKER_ID", os.environ.get("HOSTNAME", "")),
             cluster_id=_required_environment("INCIDENT_WORKER_CLUSTER_ID"),
             target_namespace=_required_environment("INCIDENT_WORKER_TARGET_NAMESPACE"),
@@ -793,6 +809,7 @@ class IncidentWorker:
         krca_localization_service: KRCAGuidedIncidentLocalizationService | None = None,
         *,
         register_services: Callable[[str], None] | None = None,
+        recovery_verifier: RecoveryVerifier | None = None,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
         self._config = config
@@ -812,6 +829,7 @@ class IncidentWorker:
         self._krca_config = krca_config
         self._krca_localization = krca_localization_service
         self._register_services = register_services
+        self._recovery = recovery_verifier
         self._clock = clock
 
     def process_one(self) -> Mapping[str, Any]:
@@ -844,10 +862,10 @@ class IncidentWorker:
             max_attempts=self._config.max_attempts,
         )
         if claim is None:
-            return {
-                "status": "IDLE",
-                "reaped": collection_reaped + localization_reaped,
-            }
+            reaped = collection_reaped + localization_reaped
+            # Its periods are fixed, so new Incidents can always go first.
+            checked = self._recovery.process_one() if self._recovery else None
+            return {**(checked or {"status": "IDLE"}), "reaped": reaped}
 
         incident = claim.incident
         source = incident["source_entity"]
@@ -1216,6 +1234,19 @@ def build_worker(config: IncidentWorkerRuntimeConfig) -> IncidentWorker:
                 namespace=krca_config.namespace,
                 service_names=krca_config.service_names,
             )
+        ),
+        recovery_verifier=(
+            RecoveryVerifier(
+                PostgreSQLRecoveryRepository(connection_factory),
+                PrometheusHTTPAPI(config.prometheus_base_url),
+                krca_config,
+                _selected_krca_profile,
+                worker_id=config.worker_id,
+                lease_duration=timedelta(seconds=config.lease_seconds),
+                policy=config.recovery_policy,
+            )
+            if config.recovery_verification_enabled
+            else None
         ),
     )
 

@@ -707,7 +707,12 @@ class MigrationTests(PostgreSQLStateGraphTestCase):
                 """
             )
         self.assertEqual(
-            apply_migrations(connect), ["008_stategraph.sql", "009_incident_memory.sql"]
+            apply_migrations(connect),
+            [
+                "008_stategraph.sql",
+                "009_incident_memory.sql",
+                "010_recovery_actions.sql",
+            ],
         )
         with connect() as connection:
             (count,) = connection.execute(
