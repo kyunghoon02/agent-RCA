@@ -451,6 +451,11 @@ Go MCP 서버는 `mcp/`에서 `go vet ./...`, `go test -race ./...`와
 표시하지 않는다. 대상이 Kubernetes에 없으면 [Standalone Runtime](platform/standalone/README.md)의
 Docker Compose 구성으로 실행한다.
 
+호출 관계를 수동으로 관리하기 어려우면 [OpenTelemetry 호출 경로 수집](platform/standalone/README.md#opentelemetry-호출-경로-수집)을
+추가한다. API 명세는 어떤 작업을 제공하는지 알려 주고, trace는 실제로 어떤 작업을 호출했는지
+보여준다. 요청이 한동안 없거나 trace가 누락돼도 그 사실만으로 API를 삭제하지 않는다.
+오류율과 지연 시간을 판단할 지표, 조사 범위, Alert 설정은 여전히 필요하다.
+
 GCP foundation 생성은 [GCP Infrastructure](infra/terraform/README.md), kubeadm/Cilium과
 세 failure domain 배포·검증은
 [Kubernetes Bootstrap and Deployment](automation/ansible/README.md)를 따른다. workload와
