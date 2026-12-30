@@ -29,6 +29,8 @@ COPY tools/run_discovery.py /app/tools/run_discovery.py
 COPY tools/import_discovery.py /app/tools/import_discovery.py
 COPY tools/manage_incident_memory.py /app/tools/manage_incident_memory.py
 COPY tools/manage_recovery_actions.py /app/tools/manage_recovery_actions.py
+COPY tools/manage_feedback.py /app/tools/manage_feedback.py
+COPY tools/check_change_risk.py /app/tools/check_change_risk.py
 COPY tools/sync_knowledge_vectors.py /app/tools/sync_knowledge_vectors.py
 
 COPY --from=hubble-cli /usr/bin/hubble /usr/local/bin/hubble

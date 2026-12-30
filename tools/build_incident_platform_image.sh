@@ -38,6 +38,8 @@ runtime_fingerprint="$({
   shasum -a 256 "$repo_root/tools/import_discovery.py"
   shasum -a 256 "$repo_root/tools/manage_incident_memory.py"
   shasum -a 256 "$repo_root/tools/manage_recovery_actions.py"
+  shasum -a 256 "$repo_root/tools/manage_feedback.py"
+  shasum -a 256 "$repo_root/tools/check_change_risk.py"
   shasum -a 256 "$repo_root/tools/sync_knowledge_vectors.py"
 } | shasum -a 256 | cut -c1-12)"
 image_tag="${IMAGE_TAG:-runtime-${runtime_fingerprint}}"
@@ -78,6 +80,10 @@ cp "$repo_root/tools/manage_incident_memory.py" \
   "$build_context/tools/manage_incident_memory.py"
 cp "$repo_root/tools/manage_recovery_actions.py" \
   "$build_context/tools/manage_recovery_actions.py"
+cp "$repo_root/tools/manage_feedback.py" \
+  "$build_context/tools/manage_feedback.py"
+cp "$repo_root/tools/check_change_risk.py" \
+  "$build_context/tools/check_change_risk.py"
 cp "$repo_root/tools/sync_knowledge_vectors.py" \
   "$build_context/tools/sync_knowledge_vectors.py"
 find "$build_context" -type d -name __pycache__ -prune -exec rm -rf {} +
