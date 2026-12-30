@@ -7,9 +7,12 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
+from unittest.mock import patch
 from uuid import uuid4
 
-from incident_platform.discovery import BatchConflict, DiscoveryRepository, DiscoveryScope, parse_batch
+from incident_platform.discovery import (
+    BatchConflict, DiscoveryRepository, DiscoveryScope, _graph, graph_diff, parse_batch,
+)
 from incident_platform.postgresql import apply_migrations
 from tools.run_discovery import DiscoveryApplication
 
@@ -94,6 +97,7 @@ class PostgreSQLDiscoveryTest(unittest.TestCase):
         cls.addClassCleanup(
             cls.admin.execute, sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(schema))
         )
+        cls.schema = schema
         cls.connect = staticmethod(
             lambda: psycopg.connect(dsn, options=f"-c search_path={schema}")
         )
@@ -101,7 +105,7 @@ class PostgreSQLDiscoveryTest(unittest.TestCase):
 
     def setUp(self):
         with self.connect() as connection:
-            connection.execute("TRUNCATE discovery_batches, discovery_incident_selections")
+            connection.execute("TRUNCATE discovery_batches, discovery_incident_selections, discovery_checkpoints")
         self.repository = DiscoveryRepository(self.connect)
         self.app = DiscoveryApplication(self.repository, SCOPE, TOKEN)
 
@@ -189,6 +193,66 @@ class PostgreSQLDiscoveryTest(unittest.TestCase):
         conflict["edges"][0][-1] += 1
         with self.assertRaises(BatchConflict):
             self.repository.ingest(type(first)(first.scope, first.batch_id, first.observed_at, first.kind, conflict))
+
+    @patch("incident_platform.discovery.CHECKPOINT_BATCHES", 4)
+    def test_checkpoints_match_replay_with_legacy_data_and_read_only_role(self):
+        import psycopg
+        from psycopg import sql
+
+        initial = [parse_batch(observation(minute)) for minute in (0, 1, 2, 3, 4, 5, 80, 100, 101)]
+        with self.connect() as connection, connection.cursor() as cursor:
+            cursor.executemany(
+                """INSERT INTO discovery_batches VALUES (%s,%s,%s,%s,%s,%s,%s::jsonb)""",
+                [
+                    (*batch.scope.values, batch.batch_id, batch.observed_at, batch.kind, json.dumps(batch.body))
+                    for batch in initial
+                ],
+            )
+
+        viewer_role = sql.Identifier("discovery_viewer_" + uuid4().hex)
+        schema = sql.Identifier(self.schema)
+        self.admin.execute(sql.SQL("CREATE ROLE {}").format(viewer_role))
+        self.addCleanup(self.admin.execute, sql.SQL("DROP ROLE {}").format(viewer_role))
+        self.addCleanup(self.admin.execute, sql.SQL("DROP OWNED BY {}").format(viewer_role))
+        self.admin.execute(sql.SQL("GRANT USAGE ON SCHEMA {} TO {}").format(schema, viewer_role))
+        self.admin.execute(sql.SQL("GRANT SELECT ON ALL TABLES IN SCHEMA {} TO {}").format(schema, viewer_role))
+
+        def connect_viewer():
+            connection = psycopg.connect(
+                os.environ["POSTGRES_TEST_DSN"],
+                options=f"-c search_path={self.schema} -c default_transaction_read_only=on",
+            )
+            connection.execute(sql.SQL("SET ROLE {}").format(viewer_role))
+            return connection
+
+        viewer = DiscoveryRepository(connect_viewer)
+        self.assertEqual(viewer.graph(SCOPE, at(5))["edges"][0]["observations"], 6)
+        self.repository.backfill_checkpoints(SCOPE)
+        self.repository.backfill_checkpoints(SCOPE)
+        with self.connect() as connection:
+            self.assertEqual(connection.execute("SELECT count(*) FROM discovery_checkpoints").fetchone()[0], 2)
+
+        insertions = [
+            parse_batch(declaration(3, [], True), declared=True),
+            parse_batch(declaration(78, [], True), declared=True),
+            parse_batch(declaration(81, ["POST /pay"], True), declared=True),
+            parse_batch(observation(3)),
+            parse_batch(observation(80)),
+        ]
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            self.assertEqual(sum(pool.map(self.repository.ingest, insertions * 2)), len(insertions))
+
+        with self.connect() as connection, connection.cursor() as cursor:
+            events = self.repository._events(cursor, SCOPE, at(200))
+            self.assertEqual(connection.execute("SELECT count(*) FROM discovery_checkpoints").fetchone()[0], 3)
+
+        self.assertEqual(viewer.graph(SCOPE, at(79))["edges"][0]["state"], "RETIRED")
+        self.assertEqual(viewer.graph(SCOPE, at(80))["edges"][0]["state"], "ACTIVE")
+        for start, end in ((-1, 3), (3, 4), (4, 77), (77, 79), (79, 81), (81, 101), (101, 200)):
+            before, after = _graph(events, at(start)), _graph(events, at(end))
+            self.assertEqual(viewer.graph(SCOPE, at(start)), before)
+            self.assertEqual(viewer.graph(SCOPE, at(end)), after)
+            self.assertEqual(viewer.diff(SCOPE, at(start), at(end)), graph_diff(before, after))
 
     def test_worker_selection_uses_window_and_scope_then_freezes(self):
         incident = "inc-discovery-test"
