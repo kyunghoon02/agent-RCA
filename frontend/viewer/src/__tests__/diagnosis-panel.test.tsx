@@ -70,11 +70,11 @@ describe("Panel with a stored Report", () => {
   it("shows the outcome, root cause and cited/missing counts", async () => {
     await renderPanel("inc-checkout-0001");
     expect(screen.getByText("PROVEN")).toBeInTheDocument();
-    expect(screen.getByText("Root cause")).toBeInTheDocument();
+    expect(screen.getByText("Root cause identified")).toBeInTheDocument();
     expect(screen.getByText(/Deployment revision 8 added an envFrom reference/)).toBeInTheDocument();
     expect(screen.getByText(/Evidence cited/)).toBeInTheDocument();
-    expect(screen.getByText("Selected-cause requirements unavailable")).toBeInTheDocument();
-    expect(screen.getByText("1 hypothesis requirements missing")).toBeInTheDocument();
+    expect(screen.queryByText(/open checks for the recorded cause/)).not.toBeInTheDocument();
+    expect(screen.getByText("1 open check for alternative hypotheses.")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /Open RCA Report/ })).toBeInTheDocument();
   });
 
@@ -88,8 +88,8 @@ describe("Panel with a stored Report", () => {
     report.hypotheses[2].status = "unresolved";
     await renderPanel("inc-checkout-0001", report);
     expect(screen.getByText("PROVEN")).toBeInTheDocument();
-    expect(screen.getByText("0 selected-cause requirements missing")).toBeInTheDocument();
-    expect(screen.getByText("2 alternative-hypothesis requirements missing")).toBeInTheDocument();
+    expect(screen.queryByText(/open checks for the recorded cause/)).not.toBeInTheDocument();
+    expect(screen.getByText("2 open checks for alternative hypotheses.")).toBeInTheDocument();
     expect(screen.queryByText(/Evidence missing/)).not.toBeInTheDocument();
   });
 
@@ -97,7 +97,7 @@ describe("Panel with a stored Report", () => {
     await renderPanel("inc-frontend-0003");
     expect(screen.getByText("ABSTAIN")).toBeInTheDocument();
     expect(screen.getByText("Agent abstained")).toBeInTheDocument();
-    expect(screen.getByText("2 hypothesis requirements missing")).toBeInTheDocument();
+    expect(screen.getByText("2 open checks for hypotheses.")).toBeInTheDocument();
     expect(screen.queryByText(/selected-cause requirements/i)).not.toBeInTheDocument();
     expect(
       screen.getByText("No root cause was recorded for this Incident."),
@@ -110,5 +110,37 @@ describe("Panel for terminal pipelines", () => {
     await renderPanel("inc-payment-0005");
     expect(screen.getByText("Pipeline failed")).toBeInTheDocument();
     expect(screen.getAllByText("Not available").length).toBeGreaterThan(0);
+  });
+});
+
+describe("SLI incident summary", () => {
+  it("shows only the entrypoint comparison, names the missing service and retains abstention", async () => {
+    await renderPanel("inc-frontend-0003");
+    expect(screen.getByText("frontend · POST /cart/checkout")).toBeInTheDocument();
+    expect(screen.getByText("0.20% → 11.00%")).toBeInTheDocument();
+    expect(screen.getByText("SLI onset 2026-07-26 22:38:00Z")).toBeInTheDocument();
+    expect(screen.getByText("Insufficient telemetry").parentElement).toHaveTextContent("cartservice");
+    expect(screen.getByText(/Collect error-rate samples for cartservice/)).toBeInTheDocument();
+    expect(screen.getByText("Leading hypothesis")).toBeInTheDocument();
+    expect(screen.getByText("ABSTAIN")).toBeInTheDocument();
+  });
+
+  it("does not use downstream measurements when the entrance telemetry is insufficient", async () => {
+    const detail = await adapter.getIncidentDetail("inc-frontend-0003");
+    const report = detail.reports[0].report;
+    const assessment = report.sli_assessment!;
+    const [hop] = assessment.hops;
+    assessment.outcome = "INSUFFICIENT_TELEMETRY";
+    assessment.impact = { ...hop.signal };
+    assessment.hops = [{
+      ...hop,
+      status: "NOT_ASSOCIATED",
+      signal: { ...hop.signal, status: "DEGRADED", baseline_value: 0.01, incident_value: 0.75 },
+    }];
+
+    await renderPanel("inc-frontend-0003", report);
+    expect(screen.getByText("Insufficient telemetry to compare")).toBeInTheDocument();
+    expect(screen.getByText("Insufficient telemetry").parentElement).toHaveTextContent("frontend");
+    expect(screen.queryByText(/75\.00%/)).not.toBeInTheDocument();
   });
 });

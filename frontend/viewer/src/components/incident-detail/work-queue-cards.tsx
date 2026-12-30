@@ -20,8 +20,8 @@ import { cn } from "@/lib/utils";
 function Field({ label, value }: { label: string; value: React.ReactNode }) {
   return (
     <div className="flex items-baseline justify-between gap-2">
-      <dt className="shrink-0 text-[11px] text-muted-foreground">{label}</dt>
-      <dd className="truncate font-mono text-[11px]">{value}</dd>
+      <dt className="shrink-0 text-xs text-muted-foreground">{label}</dt>
+      <dd className="truncate font-mono text-xs">{value}</dd>
     </div>
   );
 }
@@ -41,7 +41,7 @@ function ExecutionDetails({ item }: { item: WorkQueueState }) {
         aria-expanded={open}
         aria-controls={id}
         onClick={() => setOpen((current) => !current)}
-        className="inline-flex items-center gap-1 rounded text-[11px] text-muted-foreground hover:text-foreground"
+        className="inline-flex items-center gap-1 rounded text-xs text-muted-foreground hover:text-foreground"
       >
         <ChevronRight
           aria-hidden="true"
@@ -87,7 +87,7 @@ function WorkCard({
         {item ? (
           <WorkStateBadge state={item.state} />
         ) : (
-          <span className="text-[11px] text-muted-foreground">not enqueued</span>
+          <span className="text-xs text-muted-foreground">not enqueued</span>
         )}
       </CardHeader>
       <CardContent className="pt-0">
@@ -126,7 +126,7 @@ function WorkCard({
             )}
 
             {item.state === "READY" && !waitingForAgent && (
-              <p className="mt-2 flex items-center gap-1.5 text-[11px] text-muted-foreground">
+              <p className="mt-2 flex items-center gap-1.5 text-xs text-muted-foreground">
                 <Hourglass className="size-3" aria-hidden="true" />
                 Queued since {formatTimestamp(item.available_at)}
               </p>

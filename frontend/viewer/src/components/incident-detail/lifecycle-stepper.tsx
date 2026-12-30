@@ -61,7 +61,7 @@ export function LifecycleStepper({ steps }: { steps: LifecycleStep[] }) {
         <h2 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
           Lifecycle
         </h2>
-        <span className="tabular text-[11px] text-muted-foreground">
+        <span className="tabular text-xs text-muted-foreground">
           {completed} of {steps.length} steps completed
         </span>
       </div>
@@ -89,7 +89,7 @@ export function LifecycleStepper({ steps }: { steps: LifecycleStep[] }) {
                 >
                   <Icon className="size-3" strokeWidth={3} aria-hidden="true" />
                 </span>
-                <span className={cn("text-center text-[11px] leading-tight", presentation.text)}>
+                <span className={cn("text-center text-xs leading-tight", presentation.text)}>
                   {step.status}
                 </span>
                 <span className="sr-only">{presentation.srLabel}</span>

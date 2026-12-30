@@ -49,28 +49,22 @@ import { cn } from "@/lib/utils";
 import { HypothesisChart } from "./hypothesis-chart";
 
 const SLI_LABEL: Record<NonNullable<ReportBundle["report"]["symptom"]>["sli"], string> = {
-  latency: "지연 시간",
-  "error-rate": "오류율",
-  unspecified: "알림에 명시되지 않음",
+  latency: "Latency",
+  "error-rate": "Error rate",
+  unspecified: "Unspecified",
 };
 
 const LOCALIZATION_EMPTY: Record<FaultLocalization["status"], string> = {
-  TOP_N_READY: "순위에 오른 하위 서비스가 없습니다.",
-  NO_SUSPICIOUS_DOWNSTREAM:
-    "두드러진 하위 호출이 없어, 이 순위는 알림이 발생한 서비스보다 아래를 가리키지 않습니다.",
-  DRILLDOWN_BUDGET_EXHAUSTED:
-    "서비스 순위를 내기 전에 탐색 한도에 도달했습니다.",
-  NO_SLI_REGRESSION:
-    "수집한 지표에서는 알림이 가리킨 지표가 장애 전보다 나빠진 구간을 확인하지 못했습니다.",
-  INSUFFICIENT_TELEMETRY:
-    "알림이 발생한 API의 지표가 부족해 장애 전과 비교하지 못했습니다.",
+  TOP_N_READY: "No additional locations were ranked.",
+  NO_SUSPICIOUS_DOWNSTREAM: "No instrumented downstream call was ranked.",
+  DRILLDOWN_BUDGET_EXHAUSTED: "The drilldown reached its limit before ranking a location.",
+  NO_SLI_REGRESSION: "The collected samples did not show a sustained regression in the alerted indicator.",
+  INSUFFICIENT_TELEMETRY: "The alerting API had insufficient telemetry for a baseline comparison.",
 };
 
 const LOCALIZATION_METHOD: Record<FaultLocalization["method"], string> = {
-  "krca-api-propagation":
-    "알림이 발생한 API와 오류·지연이 얼마나 함께 움직였는지로 서비스 순위를 매겼습니다.",
-  "sli-association":
-    "장애 전보다 나빠졌고 알림이 발생한 API와 함께 움직인 서비스만 순위에 올렸습니다.",
+  "krca-api-propagation": "Ranked by propagation of errors and latency from the alerting API.",
+  "sli-association": "Ranked by how closely the service regression tracked the alerting API.",
 };
 
 const HYPOTHESIS_TONE: Record<
@@ -88,12 +82,16 @@ export function ReportTab({
   reports,
   agentRuns,
   work,
+  languagePreference,
+  onLanguageChange,
   onFocusEvidence,
 }: {
   incident: Incident;
   reports: ReportBundle[];
   agentRuns: AgentRunAudit[];
   work: IncidentWorkState | null;
+  languagePreference?: ProseLanguage;
+  onLanguageChange?: (language: ProseLanguage) => void;
   onFocusEvidence: (evidenceId: string) => void;
 }) {
   const bundle = reports.at(0);
@@ -108,7 +106,7 @@ export function ReportTab({
   const report = bundle.report;
   // Korean is the default reading language, but only where the Report has it.
   const bilingual = hasKoreanProse(report);
-  const language: ProseLanguage = bilingual ? chosenLanguage : "en";
+  const language: ProseLanguage = bilingual ? languagePreference ?? chosenLanguage : "en";
   const run = agentRuns.find((item) => item.context_id === report.context_id) ?? agentRuns.at(0);
   const outcome = outcomeFromReport(bundle);
   const isAbstain = outcome === "ABSTAIN";
@@ -118,9 +116,8 @@ export function ReportTab({
       <Card>
         <CardHeader className="gap-1.5 pb-2">
           <div className="flex flex-wrap items-center gap-2">
-            <CardTitle className="font-mono">{report.report_id}</CardTitle>
+            <CardTitle>RCA Report</CardTitle>
             <RcaOutcomeBadge outcome={outcome} />
-            <Badge tone="outline">{report.path} path</Badge>
             <Badge tone="neutral" title="This Viewer and this Report take no action.">
               <Lock aria-hidden="true" />
               read-only
@@ -136,9 +133,9 @@ export function ReportTab({
                     key={option}
                     type="button"
                     aria-pressed={language === option}
-                    onClick={() => setChosenLanguage(option)}
+                    onClick={() => (onLanguageChange ?? setChosenLanguage)(option)}
                     className={cn(
-                      "rounded border px-1.5 py-0.5 text-[11px]",
+                      "rounded border px-1.5 py-0.5 text-xs",
                       language === option
                         ? "border-foreground/40 bg-accent text-foreground"
                         : "border-border text-muted-foreground hover:bg-accent",
@@ -149,17 +146,7 @@ export function ReportTab({
                 ))}
               </div>
             )}
-            <span className="tabular ml-auto text-[11px] text-muted-foreground">
-              generated {formatTimestamp(report.generated_at)}
-            </span>
           </div>
-          {/* Pipeline status and RCA outcome are distinct facts; show both. */}
-          <p className="text-xs text-muted-foreground">
-            Pipeline <span className="font-mono text-foreground">{incident.status}</span> ·
-            RCA outcome <span className="font-mono text-foreground">{outcome}</span> ·
-            recorded status{" "}
-            <span className="font-mono text-foreground">{report.status}</span>
-          </p>
         </CardHeader>
 
         <CardContent className="flex flex-col gap-3 pt-0">
@@ -174,16 +161,16 @@ export function ReportTab({
           )}
 
           {report.root_cause ? (
-            <section className="rounded border border-status-success/40 bg-status-success-surface px-3 py-2.5">
-              <h3 className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wide text-status-success">
-                <CheckCircle2 className="size-3" aria-hidden="true" />
-                Root cause
+            <section className="rounded border border-border px-3 py-2.5">
+              <h3 className="flex items-center gap-1.5 text-xs font-semibold tracking-wide">
+                {outcome === "PROVEN" && <CheckCircle2 className="size-3 text-status-success" aria-hidden="true" />}
+                {outcome === "PROVEN" ? "Root cause" : "Recorded cause candidate"}
               </h3>
               <p className="mt-1 text-sm leading-relaxed">
                 {proseText(report.root_cause.summary, report.root_cause.summary_ko, language)}
               </p>
               {report.root_cause.cause_id && (
-                <p className="mt-1 font-mono text-[11px] text-status-success">
+                <p className="mt-1 font-mono text-xs text-status-success">
                   {report.root_cause.cause_id}
                 </p>
               )}
@@ -194,12 +181,12 @@ export function ReportTab({
                 label="Supporting Evidence"
                 ids={report.root_cause.supporting_evidence_ids}
                 onFocus={onFocusEvidence}
-                tone="support"
+                tone={outcome === "PROVEN" ? "support" : "neutral"}
               />
             </section>
           ) : (
             <section className="rounded border border-border bg-surface-sunken px-3 py-2.5">
-              <h3 className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
+              <h3 className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wide text-muted-foreground">
                 <CircleSlash className="size-3" aria-hidden="true" />
                 Root cause
               </h3>
@@ -217,6 +204,32 @@ export function ReportTab({
             />
           )}
 
+          {report.sli_assessment && (
+            <section className="rounded border border-border px-3 py-2.5">
+              <h3 className="text-sm font-semibold">SLI evidence and coverage</h3>
+              <EvidenceIdList
+                label="Assessment Evidence"
+                ids={report.sli_assessment.evidence_ids}
+                onFocus={onFocusEvidence}
+                tone="neutral"
+              />
+              {report.sli_assessment.hops.filter((hop) => hop.status === "INSUFFICIENT_DATA").map((hop) => (
+                <div key={`${hop.service}:${hop.operation}`} className="mt-2 break-words">
+                  <p className="text-sm">{hop.service} · {hop.operation}</p>
+                  <p className="text-xs text-muted-foreground">
+                    {hop.signal.reason_codes.map((code) => code.replaceAll("_", " ").toLowerCase()).join(", ") || "Insufficient telemetry"}
+                  </p>
+                  <EvidenceIdList label="Evidence" ids={hop.evidence_ids} onFocus={onFocusEvidence} tone="neutral" />
+                </div>
+              ))}
+              {outcome !== "PROVEN" && report.sli_assessment.missing_evidence.length > 0 && (
+                <ul className="mt-2 list-disc space-y-1 pl-4 text-sm">
+                  {report.sli_assessment.missing_evidence.map((item) => <li key={item}>{item}</li>)}
+                </ul>
+              )}
+            </section>
+          )}
+
           <ChangesSection
             changes={report.sli_assessment?.changes ?? []}
             incomplete={report.sli_assessment?.incomplete_changes ?? []}
@@ -224,7 +237,7 @@ export function ReportTab({
           />
 
           <section>
-            <h3 className="mb-1.5 text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
+            <h3 className="mb-1.5 text-xs font-semibold uppercase tracking-wide text-muted-foreground">
               Ranked hypotheses ({report.hypotheses.length})
             </h3>
             {report.hypotheses.length > 1 && (
@@ -249,17 +262,17 @@ export function ReportTab({
 
           <div className="grid gap-2 md:grid-cols-2">
             <section className="rounded border border-border px-3 py-2.5">
-              <h3 className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
+              <h3 className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wide text-muted-foreground">
                 <Lightbulb className="size-3" aria-hidden="true" />
                 Remediation suggestions
               </h3>
-              <p className="mt-1 text-[11px] text-muted-foreground">
+              <p className="mt-1 text-xs text-muted-foreground">
                 Suggestions only. This Viewer cannot apply any of them.
               </p>
               {report.remediation.suggestions.length === 0 ? (
                 <p className="mt-1.5 text-xs text-muted-foreground">None proposed.</p>
               ) : (
-                <ul className="mt-1.5 flex list-disc flex-col gap-1 pl-4 text-xs">
+                <ul className="mt-1.5 flex list-disc flex-col gap-1 pl-4 text-sm">
                   {proseItems(
                     report.remediation.suggestions,
                     report.remediation.suggestions_ko,
@@ -272,10 +285,10 @@ export function ReportTab({
             </section>
 
             <section className="rounded border border-border px-3 py-2.5">
-              <h3 className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
+              <h3 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
                 Verification conditions
               </h3>
-              <ul className="mt-1.5 flex list-disc flex-col gap-1 pl-4 text-xs">
+              <ul className="mt-1.5 flex list-disc flex-col gap-1 pl-4 text-sm">
                 {proseItems(
                   report.remediation.verification_conditions,
                   report.remediation.verification_conditions_ko,
@@ -289,11 +302,11 @@ export function ReportTab({
 
           {report.limitations.length > 0 && (
             <section className="rounded border border-border bg-surface-sunken px-3 py-2.5">
-              <h3 className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
+              <h3 className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wide text-muted-foreground">
                 <Info className="size-3" aria-hidden="true" />
                 Limitations
               </h3>
-              <ul className="mt-1.5 flex list-disc flex-col gap-1 pl-4 text-xs">
+              <ul className="mt-1.5 flex list-disc flex-col gap-1 pl-4 text-sm">
                 {proseItems(report.limitations, report.limitations_ko, language).map((limitation, index) => (
                   <li key={`${index}:${limitation}`}>{limitation}</li>
                 ))}
@@ -303,7 +316,14 @@ export function ReportTab({
         </CardContent>
       </Card>
 
-      <BudgetCard report={report} run={run} />
+      <details className="rounded-lg border border-border p-3">
+        <summary className="cursor-pointer text-sm font-semibold">Report execution details</summary>
+        <p className="my-2 break-words text-xs text-muted-foreground">
+          {report.report_id} · {report.path} path · {report.status} · Pipeline {incident.status} ·
+          Generated {formatTimestamp(report.generated_at)}
+        </p>
+        <BudgetCard report={report} run={run} />
+      </details>
     </div>
   );
 }
@@ -322,20 +342,19 @@ function SymptomSection({
   onFocusEvidence: (evidenceId: string) => void;
 }) {
   return (
-    // The page is declared English; this section's wording is Korean.
-    <section lang="ko" className="rounded border border-border px-3 py-2.5">
-      <h3 className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
+    <section className="rounded border border-border px-3 py-2.5">
+      <h3 className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wide text-muted-foreground">
         <MapPin className="size-3" aria-hidden="true" />
-        어디를 볼 것인가
+        Investigation locations
       </h3>
       <dl className="mt-1.5 flex flex-wrap gap-x-6 gap-y-1 text-xs">
         <div>
-          <dt className="text-[11px] text-muted-foreground">위반된 지표</dt>
+          <dt className="text-xs text-muted-foreground">Alerted indicator</dt>
           <dd>{SLI_LABEL[symptom.sli]}</dd>
         </div>
         {localization && (
           <div>
-            <dt className="text-[11px] text-muted-foreground">알림이 발생한 API</dt>
+            <dt className="text-xs text-muted-foreground">Alerting API</dt>
             <dd className="font-mono">
               {localization.alerting_api.service} · {localization.alerting_api.operation}
             </dd>
@@ -345,19 +364,17 @@ function SymptomSection({
 
       {localization === null ? (
         <p className="mt-1.5 text-xs text-muted-foreground">
-          순위를 낼 수 없습니다. Frozen Context에 이 알림에 사용할 호출 경로 지표가
-          없습니다.
+          No ranking is available. The Frozen Context has no call-path metrics for this alert.
         </p>
       ) : (
         <>
-          <p className="mt-1.5 text-[11px] text-muted-foreground">
-            {LOCALIZATION_METHOD[localization.method]} 순위에 오른 서비스는 조사할 위치이며
-            증명된 원인이 아닙니다.
+          <p className="mt-1.5 text-xs text-muted-foreground">
+            {LOCALIZATION_METHOD[localization.method]} The rankings guide investigation. Causal confirmation requires direct Evidence.
           </p>
           {localization.status === "DRILLDOWN_BUDGET_EXHAUSTED" &&
             localization.candidates.length > 0 && (
-              <p className="mt-1 text-[11px] text-status-warning">
-                탐색 한도에 도달해 더 아래 서비스는 평가하지 못했습니다.
+              <p className="mt-1 text-xs text-status-warning">
+                The drilldown limit left deeper services unevaluated.
               </p>
             )}
           {localization.candidates.length === 0 ? (
@@ -372,27 +389,27 @@ function SymptomSection({
                   <div className="flex flex-wrap items-center gap-2">
                     <span className="tabular text-xs font-semibold">
                       #{candidate.rank}
-                      {isTied(candidate, localization.candidates) && " (동률)"}
+                      {isTied(candidate, localization.candidates) && " (tied)"}
                     </span>
                     <span className="font-mono text-xs">{candidate.api.service}</span>
-                    <span className="tabular text-[11px] text-muted-foreground">
+                    <span className="tabular text-xs text-muted-foreground">
                       {localizationScore(candidate)}
                     </span>
                   </div>
-                  <p className="mt-1 break-words font-mono text-[11px] text-muted-foreground">
+                  <p className="mt-1 break-words font-mono text-xs text-muted-foreground">
                     {candidate.path.join(" → ")}
                   </p>
                   <div className="mt-1">
                     {candidate.entity ? (
                       <EntityRefLabel entity={candidate.entity} />
                     ) : (
-                      <span className="text-[11px] text-muted-foreground">
-                        Frozen Context에 이 서비스의 Entity가 없습니다.
+                      <span className="text-xs text-muted-foreground">
+                        No Entity for this service in the Frozen Context.
                       </span>
                     )}
                   </div>
                   <EvidenceIdList
-                    label="순위 근거"
+                    label="Ranking Evidence"
                     ids={candidate.evidence_ids}
                     onFocus={onFocusEvidence}
                     tone="neutral"
@@ -419,15 +436,15 @@ function ChangesSection({
 }) {
   if (changes.length === 0 && incomplete.length === 0) return null;
   return (
-    <section lang="ko" className="rounded border border-border px-3 py-2.5">
-      <h3 className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
+    <section className="rounded border border-border px-3 py-2.5">
+      <h3 className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wide text-muted-foreground">
         <History className="size-3" aria-hidden="true" />
-        함께 바뀐 것
+        Changes around the regression
       </h3>
-      <p className="mt-1.5 text-[11px] text-muted-foreground">
+      <p className="mt-1.5 text-xs text-muted-foreground">
         {changes.length > 0
-          ? "악화 직전에 바뀐 순서입니다. 시점만 비교한 것이며 증명된 원인이 아닙니다."
-          : "비교한 항목 중에는 바뀐 것이 없습니다."}
+          ? "Ordered by change timing. Causal confirmation requires direct Evidence."
+          : "No change was detected in the comparisons completed."}
       </p>
       <ul className="mt-1.5 flex flex-col gap-1.5">
         {changes.map((change) => (
@@ -444,19 +461,19 @@ function ChangesSection({
                 {formatChangeValue(change.incident_value, change.unit)}
               </span>
               <span
-                className="tabular text-[11px] text-muted-foreground"
+                className="tabular text-xs text-muted-foreground"
                 title={formatTimestamp(change.onset_at)}
               >
                 {changeTiming(change)}
               </span>
               {change.reason_codes.includes("NO_BASELINE_LOG_LINES") && (
-                <span className="text-[11px] text-status-warning">
-                  기준 구간에 log 없음
+                <span className="text-xs text-status-warning">
+                  No logs in baseline window
                 </span>
               )}
             </div>
             <EvidenceIdList
-              label="근거"
+              label="Evidence"
               ids={[change.evidence_id]}
               onFocus={onFocusEvidence}
               tone="neutral"
@@ -466,10 +483,10 @@ function ChangesSection({
       </ul>
       {incomplete.length > 0 && (
         <div className="mt-2">
-          <h4 className="text-[11px] text-status-warning">
-            비교하지 못했거나 자료가 부족한 항목
+          <h4 className="text-xs text-status-warning">
+            Incomplete comparisons
           </h4>
-          <ul lang="en" className="mt-1 flex list-disc flex-col gap-1 pl-4 text-xs">
+          <ul lang="en" className="mt-1 flex list-disc flex-col gap-1 pl-4 text-sm">
             {incomplete.map((item) => (
               <li key={item} className="break-words">
                 {item}
@@ -483,9 +500,9 @@ function ChangesSection({
 }
 
 function changeTiming({ onset_offset_seconds: offset, onset_at: onset }: ServiceChange): string {
-  if (offset === null) return `${formatTimestamp(onset)}부터`;
-  if (offset === 0) return "악화와 동시에";
-  return `악화 ${Math.abs(offset)}초 ${offset < 0 ? "전" : "뒤"}부터`;
+  if (offset === null) return `From ${formatTimestamp(onset)}`;
+  if (offset === 0) return "At SLI onset";
+  return `${Math.abs(offset)}s ${offset < 0 ? "before" : "after"} SLI onset`;
 }
 
 function isTied(
@@ -502,8 +519,8 @@ function localizationScore({
 }: FaultLocalizationCandidate): string {
   // Only the propagation method splits its score by indicator.
   return failureRate === undefined || latency === undefined
-    ? `상관계수 ${score.toFixed(2)}`
-    : `점수 ${score.toFixed(2)} · 오류율 ${failureRate.toFixed(2)} · 지연 ${latency.toFixed(2)}`;
+    ? `Correlation ${score.toFixed(2)}`
+    : `Score ${score.toFixed(2)} · error rate ${failureRate.toFixed(2)} · latency ${latency.toFixed(2)}`;
 }
 
 function HypothesisCard({
@@ -521,11 +538,11 @@ function HypothesisCard({
         <span className="tabular text-xs font-semibold">#{hypothesis.rank}</span>
         <Badge tone={HYPOTHESIS_TONE[hypothesis.status]}>{hypothesis.status}</Badge>
         {hypothesis.cause_id && (
-          <span className="font-mono text-[10px] text-muted-foreground">
+          <span className="font-mono text-xs text-muted-foreground">
             {hypothesis.cause_id}
           </span>
         )}
-        <span className="tabular text-[11px] text-muted-foreground">
+        <span className="tabular text-xs text-muted-foreground">
           confidence {formatRatio(hypothesis.confidence)}
         </span>
         <div
@@ -568,8 +585,8 @@ function HypothesisCard({
 
       {hypothesis.missing_evidence.length > 0 && (
         <div className="mt-1.5">
-          <p className="text-[11px] font-medium text-muted-foreground">Missing Evidence</p>
-          <ul className="mt-0.5 flex list-disc flex-col gap-0.5 pl-4 text-[11px] text-muted-foreground">
+          <p className="text-xs font-medium text-muted-foreground">Missing Evidence</p>
+          <ul className="mt-0.5 flex list-disc flex-col gap-0.5 pl-4 text-sm text-muted-foreground">
             {proseItems(
               hypothesis.missing_evidence,
               hypothesis.missing_evidence_ko,
@@ -598,7 +615,7 @@ function EvidenceIdList({
   if (ids.length === 0) return null;
   return (
     <div className="mt-1.5 flex flex-wrap items-center gap-1">
-      <span className="text-[11px] text-muted-foreground">{label}:</span>
+      <span className="text-xs text-muted-foreground">{label}:</span>
       {ids.map((id) => (
         <button
           key={id}
@@ -606,7 +623,7 @@ function EvidenceIdList({
           onClick={() => onFocus(id)}
           title="Open this Evidence item"
           className={cn(
-            "rounded border px-1.5 py-0.5 font-mono text-[11px] hover:bg-accent",
+            "rounded border px-1.5 py-0.5 font-mono text-xs hover:bg-accent",
             tone === "support" && "border-status-success/40 text-status-success",
             tone === "contradict" && "border-status-critical/40 text-status-critical",
             tone === "neutral" && "border-border text-muted-foreground",
@@ -656,13 +673,13 @@ function BudgetCard({
 
             {run && (
               <div className="mt-2 flex flex-wrap items-center gap-2 border-t border-border pt-2">
-                <span className="font-mono text-[11px] text-muted-foreground">
+                <span className="font-mono text-xs text-muted-foreground">
                   {run.agent_run_id}
                 </span>
                 <AgentRunStatusBadge status={run.status} />
                 <Badge tone="outline">{run.reason_code}</Badge>
                 <Badge tone="outline">knowledge {run.knowledge_status}</Badge>
-                <span className="tabular text-[11px] text-muted-foreground">
+                <span className="tabular text-xs text-muted-foreground">
                   {run.usage.total_tokens.toLocaleString("en-US")} tokens ·{" "}
                   {run.usage.tool_calls}/{run.budget.max_tool_calls} tool calls ·{" "}
                   {formatMillis(run.usage.wall_time_ms)} of{" "}
@@ -688,7 +705,7 @@ function Metric({
 }) {
   return (
     <div>
-      <dt className="text-[11px] uppercase tracking-wide text-muted-foreground">{term}</dt>
+      <dt className="text-xs uppercase tracking-wide text-muted-foreground">{term}</dt>
       <dd
         className={cn(
           "tabular font-mono text-xs",
@@ -733,23 +750,26 @@ function ReportUnavailable({
         tone="warning"
         description={
           <>
-            Agent run <code className="font-mono">{failedRun.agent_run_id}</code> ended as{" "}
-            <strong>{failedRun.status}</strong> ({failedRun.reason_code}). No conclusion was
-            stored.
-            {failedRun.contract_failure && (
-              <>
-                <span className="mt-2 block font-mono text-xs">
-                  {failedRun.contract_failure.schema_name} · instance{" "}
-                  {failedRun.contract_failure.instance_pointer || "<root>"} · keyword{" "}
-                  {failedRun.contract_failure.keyword} · schema{" "}
-                  {failedRun.contract_failure.schema_pointer || "<root>"} ·{" "}
-                  {failedRun.contract_failure.error_count} error(s)
-                </span>
-                <span className="mt-1 block text-xs text-muted-foreground">
-                  The raw model draft, invalid value, and validation message were not stored.
-                </span>
-              </>
-            )}
+            No conclusion was stored.
+            <details className="mt-2">
+              <summary className="cursor-pointer">Agent run details</summary>
+              Agent run <code className="font-mono">{failedRun.agent_run_id}</code> ended as{" "}
+              <strong>{failedRun.status}</strong> ({failedRun.reason_code}).
+              {failedRun.contract_failure && (
+                <>
+                  <span className="mt-2 block font-mono text-xs">
+                    {failedRun.contract_failure.schema_name} · instance{" "}
+                    {failedRun.contract_failure.instance_pointer || "<root>"} · keyword{" "}
+                    {failedRun.contract_failure.keyword} · schema{" "}
+                    {failedRun.contract_failure.schema_pointer || "<root>"} ·{" "}
+                    {failedRun.contract_failure.error_count} error(s)
+                  </span>
+                  <span className="mt-1 block text-xs text-muted-foreground">
+                    The raw model draft, invalid value, and validation message were not stored.
+                  </span>
+                </>
+              )}
+            </details>
           </>
         }
       />
