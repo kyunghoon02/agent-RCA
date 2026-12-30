@@ -36,8 +36,11 @@ from incident_platform.service_changes import (
     SignalPolicy,
     compare_log_counts,
     compare_signal,
+    incomplete_changes,
+    is_change_evidence,
     reported_changes,
 )
+from incident_platform.sli_reporting import SLIAwareEvidenceCandidateSelector
 from tests.test_krca_runtime import CONFIG as BOUTIQUE_CONFIG
 from tests.test_sli_rca_pipeline import (
     ADAPTER as BOOKSTORE,
@@ -124,6 +127,19 @@ class SignalComparisonTests(unittest.TestCase):
             self.assertIsNone(change["incident_value"])
         once = SignalPolicy("restarts", "count", "increase", 1, minimum_samples=1)
         change = compare_signal(once, {**series(lambda _: 0, end=1185), 1500.0: 1.0}, WINDOW)
+        self.assertEqual(change["status"], "CHANGED")
+
+
+    def test_a_metric_that_stops_during_the_incident_is_not_unchanged(self):
+        for end, status in ((1785, "UNCHANGED"), (1770, "INSUFFICIENT_DATA")):
+            change = compare_signal(MEMORY, series(lambda _: 500, end=end), WINDOW)
+            self.assertEqual(change["status"], status)
+        self.assertEqual(change["reason_codes"], ["SERIES_LOST_BEFORE_END"])
+        self.assertIsNone(change["incident_value"])
+        # A change seen before the loss remains one.
+        change = compare_signal(
+            MEMORY, series(lambda time: 900 if time >= 1500 else 500, end=1700), WINDOW
+        )
         self.assertEqual(change["status"], "CHANGED")
 
 
@@ -785,7 +801,7 @@ class ServiceChangePipelineTests(standalone.StandaloneWorkerCase):
         with self.assertRaisesRegex(ValueError, "LOKI_BASE_URL is required"):
             self.run_adapter({}, None, logs=LOGS)
 
-    def bookstore_assessment(self, *, failing_logs_of=None):
+    def bookstore_assessment(self, *, failing_logs_of=None, telemetry=None):
         """The report of a regression that starts in payments, two hops downstream."""
 
         raw = yaml.safe_load(BOOKSTORE.read_text(encoding="utf-8"))
@@ -815,7 +831,7 @@ class ServiceChangePipelineTests(standalone.StandaloneWorkerCase):
                 alert_payload(ERROR_ALERT),
                 prometheus=Telemetry(
                     load_krca_runtime_config(path),
-                    failing("payments", "orders", "storefront"),
+                    telemetry or failing("payments", "orders", "storefront"),
                     {
                         "open_connections": {
                             name: step(5, 80 if name == "payments" else 5)
@@ -827,6 +843,7 @@ class ServiceChangePipelineTests(standalone.StandaloneWorkerCase):
                 LOKI_BASE_URL="http://loki:3100",
             )
         self.assertEqual(localized["status"], "PROCESSED", localized)
+        self.localized = localized
         return self.analyze(localized)[1]["sli_assessment"]
 
     def test_the_suspected_downstream_service_is_compared_as_well(self):
@@ -836,6 +853,70 @@ class ServiceChangePipelineTests(standalone.StandaloneWorkerCase):
         self.assertEqual(
             [(item["service"], item["change_id"]) for item in assessment["changes"]],
             [("payments", "open_connections")],
+        )
+
+    def test_the_service_ranked_first_is_compared_when_propagation_misses_it(self):
+        # Only its latency regressed, by too little of the caller's for that score.
+        telemetry = failing("orders", "storefront")
+        telemetry[("payments", "latency")] = step(50.0, 5000.0)
+
+        assessment = self.bookstore_assessment(telemetry=telemetry)
+
+        self.assertEqual(assessment["leading_services"], ["payments"])
+        self.assertEqual(
+            [(item["service"], item["change_id"]) for item in assessment["changes"]],
+            [("payments", "open_connections")],
+        )
+        self.assertNotIn("payments", " ".join(assessment["incomplete_changes"]))
+        # The model is offered both comparisons even in the smallest useful catalog.
+        context = self.incidents.get_context(self.localized["context_id"])
+        evidence = self.incidents.list_evidence(self.incident_id)
+        names = {item["evidence_id"]: item for item in evidence}
+        catalog = SLIAwareEvidenceCandidateSelector().select(
+            context, evidence, max_candidates=8
+        )
+        self.assertEqual(len(catalog), len(set(catalog)))
+        self.assertLessEqual(len(catalog), 8)
+        self.assertEqual(
+            {
+                names[item]["facts"]["feature_set"]
+                for item in catalog
+                if names[item]["subject"]["name"] == "payments"
+                and is_change_evidence(names[item])
+            },
+            CHANGE_FEATURE_SETS,
+        )
+
+    def test_a_ranked_service_that_was_not_selected_is_named(self):
+        collected = [
+            {"collector": name, "status": "SUCCEEDED"}
+            for name in ("prometheus", "prometheus-signals", "logs")
+        ]
+        incident = {
+            "source_entity": {"name": "storefront"},
+            "collector_statuses": collected,
+        }
+        downstream = {
+            "selection": {"services": ["orders"]},
+            "collector_statuses": collected,
+        }
+        for selected in (None, downstream):
+            missing = incomplete_changes(
+                incident, [], selected, associated=["inventory", "orders"]
+            )
+            for name in ("runtime metrics", "log patterns"):
+                self.assertIn(
+                    f"A comparison of the declared {name} for inventory: the service "
+                    "was not selected for detailed collection",
+                    missing,
+                )
+            self.assertEqual(
+                any("for orders: the service" in item for item in missing),
+                selected is None,
+            )
+        incident["collector_statuses"] = collected[:1]
+        self.assertEqual(
+            incomplete_changes(incident, [], associated=["inventory"]), []
         )
 
     def test_a_failed_collector_is_missing_for_the_services_it_was_asked_about(self):

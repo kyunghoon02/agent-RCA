@@ -1110,7 +1110,12 @@ class IncidentWorker:
         }
         checkpoint = self._incidents.get_localization_collection(claim.incident_id)
         if checkpoint is not None:
-            if checkpoint["selection"] != selection:
+            # The same Evidence may have been ranked by an earlier release. What was
+            # collected then is kept, and the report names the services it lacks.
+            if {**checkpoint["selection"], "services": None} != {
+                **selection,
+                "services": None,
+            }:
                 raise ValueError("downstream collection checkpoint selection changed")
         else:
             run = self._collection.collect_localization_candidates(

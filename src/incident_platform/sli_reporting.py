@@ -26,7 +26,13 @@ from .knowledge import BoundedKnowledgeRetriever
 from .proof_binding import bind_decision
 from .reporting import FastPathReportBuilder
 from .repository import IncidentRepository, context_evidence_ids
-from .sli import apply_sli_assessment, assess_sli, has_associated_sli
+from .service_changes import is_change_evidence
+from .sli import (
+    apply_sli_assessment,
+    assess_sli,
+    associated_services,
+    has_associated_sli,
+)
 
 
 @dataclass(frozen=True)
@@ -37,7 +43,11 @@ class SLIAwareRCAServiceRun(AgentRCAServiceRun):
 
 
 class SLIAwareEvidenceCandidateSelector(EvidenceCandidateSelector):
-    """Keep associated call edges visible among equally scored metric summaries."""
+    """Keep what the SLI ranking rests on visible among equally scored summaries.
+
+    That is the associated call edges, then the metric and log comparisons of the
+    ranked services, the highest ranked first.
+    """
 
     def select(
         self,
@@ -50,14 +60,28 @@ class SLIAwareEvidenceCandidateSelector(EvidenceCandidateSelector):
         allowed = context_evidence_ids(context)
         # The head of the selection holds registered proof pairs; replace the tail.
         limit = min(max_candidates // 2, max_candidates - 2)
-        missing = [
+        items = sorted(
+            (item for item in evidence if item["evidence_id"] in allowed),
+            key=lambda item: item["evidence_id"],
+        )
+        wanted = [item["evidence_id"] for item in items if has_associated_sli(item)]
+        wanted.extend(
             item["evidence_id"]
-            for item in sorted(evidence, key=lambda item: item["evidence_id"])
-            if item["evidence_id"] in allowed
-            and item["evidence_id"] not in selected
-            and has_associated_sli(item)
-        ][:limit]
-        return (*selected[: max_candidates - len(missing)], *missing)
+            for service in associated_services(items)
+            for item in items
+            if is_change_evidence(item) and item["subject"]["name"] == service
+        )
+        replaceable = [
+            evidence_id
+            for evidence_id in selected[max_candidates - limit :]
+            if evidence_id not in wanted
+        ]
+        room = max_candidates - len(selected)
+        missing = [item for item in wanted if item not in selected][
+            : room + len(replaceable)
+        ]
+        removed = replaceable[len(replaceable) - max(0, len(missing) - room) :]
+        return (*(item for item in selected if item not in removed), *missing)
 
 
 _KOREAN_LISTS = (
