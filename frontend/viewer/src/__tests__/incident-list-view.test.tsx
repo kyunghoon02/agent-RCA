@@ -161,7 +161,7 @@ describe("IncidentListView filtering", () => {
     render(<IncidentListView />);
     await flush();
 
-    fireEvent.click(screen.getByRole("button", { name: /Analyzing\s*\d+\s*of/ }));
+    fireEvent.click(screen.getByRole("button", { name: "Analyzing" }));
     await flush();
 
     fireEvent.click(screen.getByRole("button", { name: /Clear 1/ }));
