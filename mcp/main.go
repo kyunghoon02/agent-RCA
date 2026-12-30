@@ -1,4 +1,4 @@
-// Command agent-rca-mcp serves the read-only Viewer API as MCP tools over stdio.
+// Command agent-rca-mcp serves the read-only Viewer API as MCP tools.
 //
 // Stdout carries only the MCP protocol. Diagnostics go to stderr and never
 // contain configuration values, request URLs or upstream response bodies.
@@ -21,6 +21,12 @@ func main() {
 }
 
 func run() int {
+	transport := os.Getenv("MCP_TRANSPORT")
+	if transport != "" && transport != "stdio" && transport != "http" {
+		fmt.Fprintln(os.Stderr, "agent-rca-mcp: MCP_TRANSPORT must be stdio or http")
+		return 2
+	}
+
 	client, err := newViewerClient(os.Getenv("VIEWER_API_ORIGIN"), os.Getenv("VIEWER_BEARER_TOKEN"))
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "agent-rca-mcp: configuration error:", err)
@@ -34,6 +40,19 @@ func run() int {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	if transport == "http" {
+		config, err := loadRemoteConfig(os.Getenv, client.token)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "agent-rca-mcp: configuration error:", err)
+			return 2
+		}
+		if serveRemote(ctx, config, server) != nil {
+			fmt.Fprintln(os.Stderr, "agent-rca-mcp: HTTP server ended with an error")
+			return 1
+		}
+		return 0
+	}
+
 	err = server.Run(ctx, &mcp.StdioTransport{MaxLineLength: maxRequestBytes})
 	if err != nil && ctx.Err() == nil {
 		// The SDK error may quote client input, so it is not logged.
