@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import io
 import json
 import logging
 import unittest
@@ -23,6 +24,7 @@ from incident_platform.agent_rca import (
     AgentRCADraft,
     ClaudeMessagesRunner,
     _AGENT_TOOLS,
+    _compact_evidence_batch,
     _run_agent_tool,
     _agent_input,
 )
@@ -572,6 +574,39 @@ def service(repository, runner):
 
 
 class AgentRCAServiceTests(unittest.TestCase):
+    def test_optional_evidence_batch_round_trips_only_shared_scope(self) -> None:
+        payload = {
+            "incident_id": "inc-fixture",
+            "subject": {"name": "checkout", "namespace": "a-long-fixture-namespace"},
+            "window": {"start": "2026-08-22T01:45:00Z", "end": "2026-08-22T01:59:00Z"},
+            "source": "prometheus",
+            "facts": {"peak": 1},
+        }
+        results = [
+            {"status": "SUCCEEDED", "result": {**payload, "evidence_id": f"ev-fixture-{i}"}}
+            for i in range(3)
+        ]
+        original = json.dumps({"results": results}, separators=(",", ":"))
+        text = _compact_evidence_batch(results, original)
+        self.assertLess(len(text.encode("utf-8")), len(original.encode("utf-8")))
+        compact = json.loads(text)
+        self.assertEqual(
+            [
+                {**item, "result": {**compact["shared_evidence_fields"], **item["result"]}}
+                for item in compact["results"]
+            ],
+            results,
+        )
+        alternatives = (
+            results[:1],
+            [results[0], {"status": "DENIED", "result": {}}],
+            [results[0], {**results[1], "result": {**payload, "evidence_id": "ev-fixture-other", "window": {}}}],
+            [results[0], {**results[1], "result": {**payload, "evidence_id": "ev-fixture-other", "source": "logs"}}],
+        )
+        for alternative in alternatives:
+            original = json.dumps({"results": alternative}, separators=(",", ":"))
+            self.assertEqual(_compact_evidence_batch(alternative, original), original)
+
     def test_sdk_runner_logs_only_token_categories_and_preserves_totals(self) -> None:
         sdk_runner = ClaudeMessagesRunner("fake-agent-model", client=object())
 
@@ -613,6 +648,13 @@ class AgentRCAServiceTests(unittest.TestCase):
                 "output_tokens": 5,
             }],
         )
+        with (
+            patch.dict("os.environ", {"AGENT_RCA_LOG_TOKEN_USAGE": "1"}),
+            patch.object(sdk_runner, "_request", return_value=response),
+            patch("sys.stderr", new_callable=io.StringIO) as stderr,
+        ):
+            sdk_runner.run(capture.invocation)
+        self.assertEqual(json.loads(stderr.getvalue()), json.loads(logs.records[0].getMessage()))
 
     def test_sdk_runner_disables_context_bearing_failure_logs(self) -> None:
         ClaudeMessagesRunner("fake-agent-model")
