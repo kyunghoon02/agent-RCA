@@ -246,6 +246,16 @@ def _canonical_json(value: Any) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
 
 
+def _model_json(value: Any) -> str:
+    rendered = json.dumps(
+        value, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+    )
+    if rendered.isascii():
+        return rendered
+    # Preserve lone surrogate escapes accepted by the previous ASCII encoder.
+    return rendered.encode("utf-8", errors="backslashreplace").decode("utf-8")
+
+
 def _content_hash(value: Any) -> str:
     digest = hashlib.sha256(_canonical_json(value).encode("utf-8")).hexdigest()
     return "sha256:" + digest
@@ -626,9 +636,12 @@ class AgentToolRuntime:
     attempted_tool_calls: int = 0
 
     def inspect_candidate(self, candidate_ref: str) -> str:
+        return _model_json(self._inspect_candidate(candidate_ref))
+
+    def _inspect_candidate(self, candidate_ref: str) -> Dict[str, Any]:
         self.attempted_tool_calls += 1
         if self.attempted_tool_calls > self.max_tool_calls:
-            return _canonical_json({"status": "BUDGET_EXHAUSTED"})
+            return {"status": "BUDGET_EXHAUSTED"}
         evidence_id = self.evidence_id_by_candidate_ref.get(candidate_ref)
         if evidence_id is None or evidence_id not in self.context_evidence_ids:
             return self._record("inspect_evidence", candidate_ref, "DENIED", {})
@@ -648,16 +661,19 @@ class AgentToolRuntime:
         if self.attempted_tool_calls > self.max_tool_calls:
             return _canonical_json({"status": "BUDGET_EXHAUSTED"})
         if evidence_id not in self.context_evidence_ids:
-            return self._record("inspect_evidence", evidence_id, "DENIED", {})
+            return _model_json(
+                self._record("inspect_evidence", evidence_id, "DENIED", {})
+            )
         item = self.evidence_by_id.get(evidence_id)
         if item is None:
-            return self._record("inspect_evidence", evidence_id, "NOT_FOUND", {})
+            return _model_json(
+                self._record("inspect_evidence", evidence_id, "NOT_FOUND", {})
+            )
         self.inspected_evidence_ids.add(evidence_id)
-        return self._record(
-            "inspect_evidence",
-            evidence_id,
-            "SUCCEEDED",
-            _model_evidence_payload(item),
+        return _model_json(
+            self._record(
+                "inspect_evidence", evidence_id, "SUCCEEDED", _model_evidence_payload(item)
+            )
         )
 
     def inspect_reference(self, reference_document_id: str) -> str:
@@ -666,21 +682,20 @@ class AgentToolRuntime:
             return _canonical_json({"status": "BUDGET_EXHAUSTED"})
         item = self.reference_by_id.get(reference_document_id)
         if item is None:
-            return self._record(
-                "inspect_reference", reference_document_id, "DENIED", {}
+            return _model_json(
+                self._record("inspect_reference", reference_document_id, "DENIED", {})
             )
         self.inspected_reference_ids.add(reference_document_id)
-        return self._record(
-            "inspect_reference", reference_document_id, "SUCCEEDED", item
+        return _model_json(
+            self._record("inspect_reference", reference_document_id, "SUCCEEDED", item)
         )
 
     def _record(
         self, tool_name: str, requested_id: str, status: str, payload: Any
-    ) -> str:
+    ) -> Dict[str, Any]:
         if len(self.tool_events) >= self.max_tool_calls:
-            result = {"status": "BUDGET_EXHAUSTED"}
-            return _canonical_json(result)
-        result = {"status": status, "result": copy.deepcopy(payload)}
+            return {"status": "BUDGET_EXHAUSTED"}
+        result = {"status": status, "result": payload}
         self.tool_events.append(
             {
                 "sequence": len(self.tool_events) + 1,
@@ -690,7 +705,7 @@ class AgentToolRuntime:
                 "result_hash": _content_hash(result),
             }
         )
-        return _canonical_json(result)
+        return result
 
 
 class _InspectEvidenceInput(BaseModel):
@@ -766,8 +781,8 @@ def _run_agent_tool(
     try:
         if name == "inspect_evidence":
             refs = _InspectEvidenceInput.model_validate(tool_input).candidate_refs
-            results = [json.loads(runtime.inspect_candidate(ref)) for ref in refs]
-            return _canonical_json({"results": results}), False
+            results = [runtime._inspect_candidate(ref) for ref in refs]
+            return _model_json({"results": results}), False
         if name == "inspect_reference":
             reference_id = _InspectReferenceInput.model_validate(
                 tool_input
@@ -966,12 +981,25 @@ class ClaudeMessagesRunner:
             )
             llm_calls += 1
             usage = response.usage
-            input_tokens += (
-                int(usage.input_tokens or 0)
-                + int(usage.cache_creation_input_tokens or 0)
-                + int(usage.cache_read_input_tokens or 0)
-            )
-            output_tokens += int(usage.output_tokens or 0)
+            uncached = int(usage.input_tokens or 0)
+            cache_creation = int(usage.cache_creation_input_tokens or 0)
+            cache_read = int(usage.cache_read_input_tokens or 0)
+            turn_output = int(usage.output_tokens or 0)
+            input_tokens += uncached + cache_creation + cache_read
+            output_tokens += turn_output
+            usage_logger = logging.getLogger(__name__ + ".token_usage")
+            if usage_logger.isEnabledFor(logging.INFO):
+                usage_logger.info(
+                    "%s",
+                    _canonical_json({
+                        "event": "agent_rca_token_usage",
+                        "turn": llm_calls,
+                        "uncached_input_tokens": uncached,
+                        "cache_creation_input_tokens": cache_creation,
+                        "cache_read_input_tokens": cache_read,
+                        "output_tokens": turn_output,
+                    }),
+                )
 
             if response.stop_reason == "refusal":
                 raise AgentModelRefused("The model declined the request")
@@ -1127,9 +1155,7 @@ def _agent_input(invocation: AgentInvocation) -> str:
     )
     package = {
         "task": "Produce an Evidence-gated RCA draft for this Incident.",
-        "investigation_view": copy.deepcopy(
-            dict(invocation.investigation_view.package)
-        ),
+        "investigation_view": dict(invocation.investigation_view.package),
         "operational_reference_catalog": reference_catalog,
         "symptom": dict(invocation.symptom),
         "fault_localization": localization_model_view(
@@ -1182,7 +1208,7 @@ def _agent_input(invocation: AgentInvocation) -> str:
             },
         },
     }
-    return _canonical_json(package)
+    return _model_json(package)
 
 
 class EvidenceGate:

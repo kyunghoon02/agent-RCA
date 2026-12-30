@@ -7,6 +7,8 @@ import logging
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 from incident_platform.agent_rca import (
     AgentInvestigationView,
@@ -570,6 +572,48 @@ def service(repository, runner):
 
 
 class AgentRCAServiceTests(unittest.TestCase):
+    def test_sdk_runner_logs_only_token_categories_and_preserves_totals(self) -> None:
+        sdk_runner = ClaudeMessagesRunner("fake-agent-model", client=object())
+
+        class CaptureRunner(SuccessfulFakeRunner):
+            def run(self, invocation):
+                self.invocation = invocation
+                return super().run(invocation)
+
+        capture = CaptureRunner()
+        repository, incident_id, context_id = prepared_repository()
+        service(repository, capture).run(
+            incident_id, context_id=context_id, generated_at=NOW
+        )
+        response = SimpleNamespace(
+            usage=SimpleNamespace(
+                input_tokens=7,
+                cache_creation_input_tokens=13,
+                cache_read_input_tokens=23,
+                output_tokens=5,
+            ),
+            stop_reason="end_turn",
+            content=[SimpleNamespace(type="text", text='{"private": "response text"}')],
+        )
+        with patch.object(sdk_runner, "_request", return_value=response):
+            with self.assertLogs("incident_platform.agent_rca.token_usage", "INFO") as logs:
+                result = sdk_runner.run(capture.invocation)
+        self.assertEqual(
+            (result.input_tokens, result.output_tokens, result.total_tokens),
+            (43, 5, 48),
+        )
+        self.assertEqual(
+            [json.loads(record.getMessage()) for record in logs.records],
+            [{
+                "event": "agent_rca_token_usage",
+                "turn": 1,
+                "uncached_input_tokens": 7,
+                "cache_creation_input_tokens": 13,
+                "cache_read_input_tokens": 23,
+                "output_tokens": 5,
+            }],
+        )
+
     def test_sdk_runner_disables_context_bearing_failure_logs(self) -> None:
         ClaudeMessagesRunner("fake-agent-model")
 
@@ -700,6 +744,43 @@ class AgentRCAServiceTests(unittest.TestCase):
             _run_agent_tool(runtime, "run_shell", {"command": "id"}),
             ('{"status":"UNKNOWN_TOOL"}', True),
         )
+
+    def test_evidence_batch_preserves_unicode_audit_and_budget(self) -> None:
+        evidence_id = "ev-candidate-0001"
+        summary = "체크아웃 컨테이너 종료"
+        runtime = AgentToolRuntime(
+            context_evidence_ids=frozenset({evidence_id}),
+            evidence_by_id={
+                evidence_id: {"evidence_id": evidence_id, "summary": summary},
+            },
+            reference_by_id={},
+            max_tool_calls=2,
+            evidence_id_by_candidate_ref={"E1": evidence_id},
+        )
+
+        response, is_error = _run_agent_tool(
+            runtime, "inspect_evidence", {"candidate_refs": ["E1", "E2", "E1"]}
+        )
+
+        self.assertFalse(is_error)
+        self.assertIn(summary, response)
+        success, denied, exhausted = json.loads(response)["results"]
+        self.assertEqual(success["status"], "SUCCEEDED")
+        self.assertEqual(success["result"]["evidence_id"], evidence_id)
+        self.assertEqual(success["result"]["summary"], summary)
+        self.assertEqual(denied, {"status": "DENIED", "result": {}})
+        self.assertEqual(exhausted, {"status": "BUDGET_EXHAUSTED"})
+        self.assertEqual(runtime.attempted_tool_calls, 3)
+        self.assertEqual(runtime.inspected_evidence_ids, {evidence_id})
+        self.assertEqual(
+            [event["requested_id"] for event in runtime.tool_events], ["E1", "E2"]
+        )
+        for result, event in zip((success, denied), runtime.tool_events, strict=True):
+            canonical = json.dumps(
+                result, sort_keys=True, separators=(",", ":"), ensure_ascii=True
+            )
+            digest = hashlib.sha256(canonical.encode("ascii")).hexdigest()
+            self.assertEqual(event["result_hash"], f"sha256:{digest}")
 
     def test_real_agent_boundary_persists_a_gated_report_and_audit(self) -> None:
         repository, incident_id, context_id = prepared_repository()
