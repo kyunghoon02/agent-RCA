@@ -1,4 +1,5 @@
 DEV_PYTHON ?= python3.12
+CORE_PYTHON ?= .venv/bin/python
 GCLOUD_BIN ?= gcloud
 ANSIBLE_CONFIG_PATH ?= automation/ansible/ansible.cfg
 ANSIBLE_INVENTORY ?= automation/ansible/inventories/dev.yml
@@ -19,7 +20,7 @@ CHECKOUT_MISSING_CONFIGMAP_SCENARIO_PATH ?= evaluation/scenarios/checkoutservice
 NO_FAULT_CONTROL_SCENARIO_PATH ?= evaluation/scenarios/frontend-no-fault-normal.yaml
 NATIVE_ALERT_NAME ?= OnlineBoutiqueCheckoutHighFailureRate
 
-.PHONY: bootstrap-dev validate-docs validate-phase0 test-core validate-core test-network-policy-rca validate-alert-rules deploy-workload-alerts smoke-agent-rca \
+.PHONY: bootstrap-dev validate-docs validate-phase0 test-core validate-core test-sli-duplicate-analysis test-network-policy-rca validate-alert-rules deploy-workload-alerts smoke-agent-rca \
 	smoke-live-krca smoke-live-stategraph \
 	sync-knowledge-vectors evaluate-knowledge-retrieval evaluate-rca gcp-readiness \
 	render-online-boutique build-online-boutique-otel-images terraform-fmt terraform-validate \
@@ -51,7 +52,10 @@ validate-phase0:
 	.venv/bin/python tools/validate_phase0.py
 
 test-core:
-	PYTHONPATH=src .venv/bin/python -m unittest discover -s tests -v
+	PYTHONPATH=src $(CORE_PYTHON) -m unittest discover -s tests -v
+
+test-sli-duplicate-analysis:
+	PYTHONPATH=src $(CORE_PYTHON) -m unittest discover -s tests -p 'test_sli_duplicate_analysis.py' -v
 
 validate-core: validate-phase0 test-core
 
