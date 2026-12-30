@@ -1,0 +1,64 @@
+# Use in place of standalone-alerts.yaml with standalone-adapter.yaml.
+# Retain more than three weeks of these recording rules.
+groups:
+  - name: app-server-seasonal-rca
+    interval: 15s
+    rules:
+      - record: app:request_rate:2m
+        expr: sum by (namespace, service, operation) (rate(app_operation_duration_seconds_count{namespace="app",service="app-server",operation="handle-request"}[2m]))
+      - record: app:request_p95_ms:2m
+        expr: |
+          1000 * histogram_quantile(0.95, sum by (namespace, service, operation, le)
+            (rate(app_operation_duration_seconds_bucket{namespace="app",service="app-server",operation="handle-request"}[2m]))) >= 0
+      - record: app:healthy_request_p95_ms:2m
+        expr: |
+          app:request_p95_ms:2m and (app:request_rate:2m >= 0.1)
+          and (
+            ((sum by (namespace, service, operation)
+              (rate(app_operation_failures_total{namespace="app",service="app-server",operation="handle-request"}[2m]))
+              or 0 * app:request_rate:2m) / app:request_rate:2m) < 0.05
+          )
+      - record: app:weekly_request_p95_ms:median
+        expr: |
+          label_replace(
+            quantile_over_time(0.5, app:healthy_request_p95_ms:2m[20m] offset 1w)
+            and (count_over_time(app:healthy_request_p95_ms:2m[20m] offset 1w) >= 56),
+            "week", "1", "operation", ".+")
+          or label_replace(
+            quantile_over_time(0.5, app:healthy_request_p95_ms:2m[20m] offset 2w)
+            and (count_over_time(app:healthy_request_p95_ms:2m[20m] offset 2w) >= 56),
+            "week", "2", "operation", ".+")
+          or label_replace(
+            quantile_over_time(0.5, app:healthy_request_p95_ms:2m[20m] offset 3w)
+            and (count_over_time(app:healthy_request_p95_ms:2m[20m] offset 3w) >= 56),
+            "week", "3", "operation", ".+")
+      - record: app:seasonal_request_p95_ms:median
+        expr: |
+          quantile without (week) (0.5, app:weekly_request_p95_ms:median)
+          and (count without (week) (app:weekly_request_p95_ms:median) >= 3)
+      - record: app:seasonal_request_p95_ms:mad
+        expr: |
+          quantile without (week) (0.5, abs(
+            app:weekly_request_p95_ms:median
+            - ignoring (week) group_left app:seasonal_request_p95_ms:median
+          ))
+      - record: app:request_p95_ms:alert_threshold
+        expr: |
+          max without (bound) (
+            label_replace(app:seasonal_request_p95_ms:median * 1.5, "bound", "ratio", "operation", ".+")
+            or label_replace(app:seasonal_request_p95_ms:median + 50, "bound", "increase", "operation", ".+")
+            or label_replace(app:seasonal_request_p95_ms:median + 3 * app:seasonal_request_p95_ms:mad, "bound", "mad", "operation", ".+")
+            or label_replace(0 * app:request_rate:2m + 500, "bound", "fixed", "operation", ".+")
+          )
+      - alert: AppServerRequestSlow
+        expr: |
+          (app:request_p95_ms:2m > app:request_p95_ms:alert_threshold)
+          and (app:request_rate:2m >= 0.1)
+        for: 2m
+        labels:
+          severity: warning
+          rca_enabled: "true"
+          agent_rca_enabled: "true"
+          krca_profile: handle-request
+        annotations:
+          summary: Handling a request exceeds the p95 threshold

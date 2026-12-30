@@ -6,13 +6,23 @@ import json
 import math
 import re
 import time
-from dataclasses import asdict, dataclass, replace
+from dataclasses import dataclass, replace
+from datetime import timedelta
+from statistics import median
 from typing import Any, Dict, Mapping, Optional, Sequence, Tuple
 
-from ..errors import PermanentProviderError, RetryableProviderError
-from ..evidence import CollectionRequest, EvidenceDraft, ProviderBatch
+from ..errors import PermanentProviderError, ProviderError, RetryableProviderError
+from ..evidence import (
+    CollectionRequest,
+    EvidenceDraft,
+    ProviderBatch,
+    format_time,
+    parse_time,
+)
 from ..krca import APIRef
 from ..sli import (
+    MINIMUM_SEASONAL_WEEKS,
+    SEASONAL_WEEK_SECONDS,
     SLI_ASSESSMENT_VERSION,
     SLI_ENTRYPOINT_FEATURE_SET,
     SLI_KINDS,
@@ -325,13 +335,28 @@ class PrometheusAPIFeatureProvider:
             }
         drafts = []
         partial_reasons = []
+        if self._sli is not None and self._sli.policy.seasonal_weeks:
+            source_queries = sum(
+                (metric, self._sli.source) not in cache
+                for metric in (self._sli.sli_kind, "qps")
+            )
+            predicted_queries += source_queries
+            if predicted_queries > self._max_queries:
+                raise PermanentProviderError("the entrypoint SLI exceeds the query budget")
+            self._query(self._sli.sli_kind, self._sli.source, request, deadline, cache)
+            self._query("qps", self._sli.source, request, deadline, cache)
+        history = (
+            self.read_seasonal_history(self._sli, request, deadline, predicted_queries)
+            if self._sli is not None and self._sli.source.service in allowed_services
+            else None
+        )
         # Every series is read by now, so each can be told from a delay of them all.
         for edge in selected:
             draft, edge_partial = self._edge_draft(
                 edge, observations[edge.edge_id], request
             )
             if self._sli is not None:
-                facts = self._sli_facts(self._sli, edge, request, deadline, cache)
+                facts = self._sli_facts(self._sli, edge, request, deadline, cache, history)
                 draft = replace(
                     draft,
                     facts={**draft.facts, "sli_assessment": facts},
@@ -380,6 +405,68 @@ class PrometheusAPIFeatureProvider:
         )
         return self._read_series(result, expression, "recent_traffic", api, at_end)
 
+    def read_seasonal_history(
+        self,
+        sli: SLIAssessmentRequest,
+        request: CollectionRequest,
+        deadline: float,
+        reserved_queries: int,
+    ) -> Optional[Dict[int, float]]:
+        """Read equal UTC slots from prior weeks within the remaining query budget."""
+        policy = sli.policy
+        if not policy.seasonal_weeks:
+            return None
+        medians: Dict[int, float] = {}
+        if sli.source.service not in request.scope.resource_names:
+            return medians
+        metrics = tuple(dict.fromkeys(("qps", "failure_rate", sli.sli_kind)))
+        weeks = min(
+            policy.seasonal_weeks, (self._max_queries - reserved_queries) // len(metrics)
+        )
+        if weeks < MINIMUM_SEASONAL_WEEKS:
+            return medians
+        boundary = parse_time(sli.incident_start, "SLI incident_start") - timedelta(
+            seconds=policy.onset_lead_seconds
+        )
+        step = self._query_spec.step_seconds
+        expected = (policy.baseline_seconds + step - 1) // step
+        for week in range(1, weeks + 1):
+            if time.monotonic() >= deadline:
+                break
+            start = boundary - timedelta(seconds=week * SEASONAL_WEEK_SECONDS)
+            end = start + timedelta(seconds=(expected - 1) * step)
+            historical = replace(
+                request,
+                window=replace(
+                    request.window, start=format_time(start), end=format_time(end)
+                ),
+            )
+            observations: Dict[Tuple[str, APIRef], _SeriesObservation] = {}
+            try:
+                series = {
+                    metric: self._query(metric, sli.source, historical, deadline, observations)
+                    for metric in metrics
+                }
+            except ProviderError:
+                continue
+            if any(item.truncated or item.warnings for item in series.values()):
+                continue
+            traffic = series["qps"].samples
+            failures = series["failure_rate"].samples
+            values = series[sli.sli_kind].samples
+            eligible = [
+                values[at]
+                for at in sorted(values.keys() & failures.keys() & traffic.keys())
+                if traffic[at] >= policy.minimum_request_rate
+                and failures[at] < policy.failure_rate_minimum
+            ]
+            if (
+                len(eligible) >= policy.minimum_baseline_samples
+                and len(eligible) / expected >= policy.minimum_coverage
+            ):
+                medians[week] = median(eligible)
+        return medians
+
     def _collect_entrypoint(
         self, sli: SLIAssessmentRequest, request: CollectionRequest
     ) -> ProviderBatch:
@@ -391,7 +478,10 @@ class PrometheusAPIFeatureProvider:
             )
         deadline = time.monotonic() + request.timeout_seconds
         cache: Dict[Tuple[str, APIRef], _SeriesObservation] = {}
-        assessment = self._sli_facts(sli, None, request, deadline, cache)
+        self._query(sli.sli_kind, sli.source, request, deadline, cache)
+        self._query("qps", sli.source, request, deadline, cache)
+        history = self.read_seasonal_history(sli, request, deadline, reserved_queries=2)
+        assessment = self._sli_facts(sli, None, request, deadline, cache, history)
         comparison = assessment["source"]["comparison"]
         usable = comparison["status"] != "INSUFFICIENT_DATA"
         draft = EvidenceDraft(
@@ -455,6 +545,7 @@ class PrometheusAPIFeatureProvider:
         request: CollectionRequest,
         deadline: float,
         cache: Dict[Tuple[str, APIRef], _SeriesObservation],
+        history: Optional[Mapping[int, float]],
     ) -> Dict[str, Any]:
         """Compare entrypoint and child SLIs; all series are already budgeted."""
 
@@ -472,7 +563,9 @@ class PrometheusAPIFeatureProvider:
             else None
         )
 
-        def compare(api: APIRef, kind: str) -> Tuple[_SeriesObservation, Dict[str, Any]]:
+        def compare(
+            api: APIRef, kind: str, seasonal: Optional[Mapping[int, float]] = None
+        ) -> Tuple[_SeriesObservation, Dict[str, Any]]:
             series = self._query(kind, api, request, deadline, cache)
             traffic = self._query("qps", api, request, deadline, cache)
             return series, compare_sli(
@@ -486,9 +579,10 @@ class PrometheusAPIFeatureProvider:
                 policy=sli.policy,
                 truncated=series.truncated or traffic.truncated,
                 available_until=available_until,
+                seasonal_medians=seasonal,
             )
 
-        source_series, source = compare(sli.source, sli.sli_kind)
+        source_series, source = compare(sli.source, sli.sli_kind, history)
         child = {}
         associations = {}
         for kind in SLI_KINDS if edge is not None else ():
@@ -515,7 +609,7 @@ class PrometheusAPIFeatureProvider:
             },
             "child": child,
             "associations": associations,
-            "policy": asdict(sli.policy),
+            "policy": sli.policy.snapshot(),
         }
 
     @staticmethod

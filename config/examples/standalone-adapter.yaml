@@ -69,6 +69,8 @@ collection:
   max_queries: 64
 
 sli:
+  # Opt in to three through eight UTC weeks for the alerted entrypoint SLI.
+  # Example: seasonal_weeks: 5
   baseline_seconds: 1200
   # Must cover the alert's `for` duration plus its rate() window.
   onset_lead_seconds: 300

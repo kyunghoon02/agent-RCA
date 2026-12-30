@@ -193,6 +193,21 @@
               "type": "string"
             }
           },
+          "threshold_basis": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["source", "weeks_used", "local_threshold", "seasonal_threshold", "reason"],
+            "properties": {
+              "source": {"enum": ["weekly_seasonal", "local_fallback"]},
+              "weeks_used": {
+                "type": "array", "maxItems": 8, "uniqueItems": true,
+                "items": {"type": "integer", "minimum": 1, "maximum": 8}
+              },
+              "local_threshold": {"type": ["number", "null"]},
+              "seasonal_threshold": {"type": ["number", "null"]},
+              "reason": {"enum": ["INSUFFICIENT_SEASONAL_HISTORY", "LOCAL_COMPARISON_UNAVAILABLE", null]}
+            }
+          },
           "baseline_value": {
             "type": [
               "number",
