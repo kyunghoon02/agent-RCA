@@ -10,6 +10,7 @@ from typing import Any, Callable
 
 from incident_platform.postgresql import PostgreSQLIncidentRepository
 from incident_platform.viewer import IncidentViewerQueryService
+from incident_platform.viewer_extensions import ViewerExtensions
 from incident_platform.viewer_http import (
     IncidentViewerHTTPAPI,
     IncidentViewerWSGI,
@@ -70,7 +71,7 @@ def _postgres_connection_factory(
     def connect() -> object:
         import psycopg
 
-        return psycopg.connect(
+        connection = psycopg.connect(
             host=config.postgres_host,
             port=config.postgres_port,
             dbname=config.postgres_database,
@@ -79,14 +80,15 @@ def _postgres_connection_factory(
             connect_timeout=5,
             application_name="incident-viewer",
         )
+        connection.read_only = True
+        return connection
 
     return connect
 
 
 def build_application(config: ViewerRuntimeConfig) -> IncidentViewerWSGI:
-    repository = PostgreSQLIncidentRepository(
-        _postgres_connection_factory(config)
-    )
+    connect = _postgres_connection_factory(config)
+    repository = PostgreSQLIncidentRepository(connect)
     service = IncidentViewerQueryService(repository)
     api = IncidentViewerHTTPAPI(
         service,
@@ -94,6 +96,7 @@ def build_application(config: ViewerRuntimeConfig) -> IncidentViewerWSGI:
             bearer_token=config.bearer_token,
             max_response_bytes=config.max_response_bytes,
         ),
+        extensions=ViewerExtensions(connect),
     )
     return IncidentViewerWSGI(api)
 
