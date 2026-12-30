@@ -6,11 +6,13 @@ import copy
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from time import monotonic, sleep
+from email.utils import parsedate_to_datetime
+from time import monotonic, sleep, time
 from typing import (
     Annotated,
     Any,
@@ -840,23 +842,53 @@ DEFAULT_AGENT_MODEL = "claude-fable-5-2"
 # lowest effort keeps a run inside the per-Incident token and time budget.
 DEFAULT_AGENT_EFFORT = "low"
 AGENT_EFFORT_LEVELS = ("low", "medium", "high", "xhigh", "max")
-_MAX_RETRY_WAIT_SECONDS = 60.0
+_DEFAULT_RETRY_WAIT_SECONDS = 1.0
+
+
+def _requested_wait_seconds(headers: Mapping[str, str]) -> Optional[float]:
+    """Read the wait the API asked for, in any form the header may take."""
+
+    for name, unit in (("retry-after-ms", 0.001), ("retry-after", 1.0)):
+        try:
+            seconds = float(headers.get(name, "")) * unit
+        except ValueError:
+            continue
+        if not math.isnan(seconds):
+            return seconds
+    try:
+        retry_at = parsedate_to_datetime(headers.get("retry-after", ""))
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if retry_at.tzinfo is None:
+        retry_at = retry_at.replace(tzinfo=timezone.utc)
+    return retry_at.timestamp() - time()
 
 
 def _retry_wait_seconds(error: anthropic.APIError) -> Optional[float]:
-    """Return how long to wait before retrying, or None when it cannot help."""
+    """Return how long to wait before retrying, or None when it must not happen.
+
+    The wait is never shortened: the caller gives up when it does not fit.
+    """
 
     if isinstance(error, anthropic.APIConnectionError):
-        return 1.0
+        return _DEFAULT_RETRY_WAIT_SECONDS
     if not isinstance(error, anthropic.APIStatusError):
         return None
-    if error.status_code not in (408, 409, 429) and error.status_code < 500:
+    headers = error.response.headers
+    # The API's own instruction decides before the status code does.
+    instruction = headers.get("x-should-retry")
+    if instruction == "false":
         return None
-    try:
-        requested = float(error.response.headers.get("retry-after", ""))
-    except ValueError:
-        return 1.0
-    return requested if 0 < requested <= _MAX_RETRY_WAIT_SECONDS else 1.0
+    if (
+        instruction != "true"
+        and error.status_code not in (408, 409, 429)
+        and error.status_code < 500
+    ):
+        return None
+    requested = _requested_wait_seconds(headers)
+    if requested is None or requested <= 0:
+        return _DEFAULT_RETRY_WAIT_SECONDS
+    return requested
 
 
 class ClaudeMessagesRunner:
