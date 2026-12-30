@@ -981,12 +981,25 @@ class ClaudeMessagesRunner:
             )
             llm_calls += 1
             usage = response.usage
-            input_tokens += (
-                int(usage.input_tokens or 0)
-                + int(usage.cache_creation_input_tokens or 0)
-                + int(usage.cache_read_input_tokens or 0)
-            )
-            output_tokens += int(usage.output_tokens or 0)
+            uncached = int(usage.input_tokens or 0)
+            cache_creation = int(usage.cache_creation_input_tokens or 0)
+            cache_read = int(usage.cache_read_input_tokens or 0)
+            turn_output = int(usage.output_tokens or 0)
+            input_tokens += uncached + cache_creation + cache_read
+            output_tokens += turn_output
+            usage_logger = logging.getLogger(__name__ + ".token_usage")
+            if usage_logger.isEnabledFor(logging.INFO):
+                usage_logger.info(
+                    "%s",
+                    _canonical_json({
+                        "event": "agent_rca_token_usage",
+                        "turn": llm_calls,
+                        "uncached_input_tokens": uncached,
+                        "cache_creation_input_tokens": cache_creation,
+                        "cache_read_input_tokens": cache_read,
+                        "output_tokens": turn_output,
+                    }),
+                )
 
             if response.stop_reason == "refusal":
                 raise AgentModelRefused("The model declined the request")
