@@ -48,6 +48,7 @@ from incident_platform.postgresql import (
     WorkNotificationListener,
     apply_migrations,
 )
+from incident_platform.feedback import PostgreSQLFeedbackRepository
 from incident_platform.sli_reporting import SLIAwareRCAService
 from incident_platform.vector_knowledge import (
     PostgreSQLVectorKnowledgeIndex,
@@ -825,6 +826,11 @@ def build_worker(
         ClaudeMessagesRunner(config.model_name) if config.model_enabled else None,
         policy=config.policy(),
         skip_related_sli_model=config.skip_related_sli_model,
+        feedback=(
+            PostgreSQLFeedbackRepository(connection_factory)
+            if os.environ.get("AGENT_RCA_FEEDBACK_ENABLED", "").strip() == "1"
+            else None
+        ),
     )
     queue_telemetry = PostgreSQLIncidentWorkQueueTelemetryRepository(
         connection_factory
