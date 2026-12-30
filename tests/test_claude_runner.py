@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import unittest
 from dataclasses import replace
+from email.utils import formatdate
 from unittest import mock
 
 import anthropic
@@ -337,6 +338,90 @@ class ClaudeMessagesRunnerTests(unittest.TestCase):
                 self.assertIsInstance(error, anthropic.APIStatusError)
                 self.assertEqual(error.status_code, statuses[-1])
                 self.assertEqual(len(runner.client.requests), requests)
+
+    def test_api_decides_whether_a_request_is_retried(self):
+        for status, instruction, retried in (
+            (429, "false", False),
+            (529, "false", False),
+            (400, "true", True),
+        ):
+            with self.subTest(status=status, instruction=instruction):
+                runner, waits, _ = self.run_with_time(
+                    lambda invocation, now: [
+                        api_error(
+                            status,
+                            {"x-should-retry": instruction, "retry-after": "2"},
+                        ),
+                        *investigate_then_answer(invocation),
+                    ]
+                )
+
+                self.assertEqual(waits, [2.0] if retried else [])
+                self.assertEqual(
+                    len(runner.client.requests), 4 if retried else 1
+                )
+
+    def test_requested_wait_is_kept_in_every_form(self):
+        wall_time = 1_800_000_000
+        date = formatdate(wall_time + 30, usegmt=True)
+        for headers, expected in (
+            ({"retry-after-ms": "2500", "retry-after": "9"}, 2.5),
+            ({"retry-after-ms": "soon", "retry-after": "9"}, 9.0),
+            ({"retry-after": date}, 30.0),
+            ({"retry-after": "90"}, 90.0),
+            # Nothing usable was asked for, so the default applies.
+            ({}, 1.0),
+            ({"retry-after": "soon"}, 1.0),
+            ({"retry-after": "nan"}, 1.0),
+            ({"retry-after": "0"}, 1.0),
+            ({"retry-after": formatdate(wall_time - 30, usegmt=True)}, 1.0),
+        ):
+            with self.subTest(headers=headers), mock.patch(
+                "incident_platform.agent_rca.time", lambda: wall_time
+            ):
+                runner, waits, run = self.run_with_time(
+                    lambda invocation, now: [
+                        api_error(429, headers),
+                        *investigate_then_answer(invocation),
+                    ]
+                )
+
+                self.assertEqual(waits, [expected])
+                self.assertEqual(runner.client.timeouts[1], 120.0 - expected)
+                self.assertEqual(run.incident["status"], "REPORTED")
+
+    def test_wait_that_does_not_fit_the_budget_sends_nothing_more(self):
+        wall_time = 1_800_000_000
+        for headers in (
+            {"retry-after": "120"},
+            {"retry-after": "inf"},
+            {"retry-after-ms": "120000"},
+            {"retry-after": formatdate(wall_time + 3600, usegmt=True)},
+        ):
+            with self.subTest(headers=headers), mock.patch(
+                "incident_platform.agent_rca.time", lambda: wall_time
+            ):
+                runner, waits, error = self.run_with_time(
+                    lambda invocation, now: [api_error(429, headers)]
+                )
+
+                self.assertIsInstance(error, AgentModelBudgetExceeded)
+                self.assertEqual(waits, [])
+                self.assertEqual(len(runner.client.requests), 1)
+
+    def test_wait_is_measured_against_the_time_already_spent(self):
+        def script(invocation, now):
+            def fail_late():
+                now[0] = 100.0
+                raise api_error(529, {"retry-after": "30"})
+
+            return [fail_late]
+
+        runner, waits, error = self.run_with_time(script)
+
+        self.assertIsInstance(error, AgentModelBudgetExceeded)
+        self.assertEqual(waits, [])
+        self.assertEqual(len(runner.client.requests), 1)
 
     def test_timed_out_request_is_not_sent_again(self):
         def script(invocation, now):
