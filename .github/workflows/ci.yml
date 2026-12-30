@@ -52,13 +52,49 @@ jobs:
       - name: Install development dependencies
         run: make bootstrap-dev DEV_PYTHON=python
 
+      # The same Go release as the build image in mcp/Dockerfile.
+      - name: Set up Go
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version: "1.27.5"
+          cache-dependency-path: mcp/go.sum
+
       - name: Validate documentation, contracts and PostgreSQL integration tests
         env:
-          POSTGRES_TEST_DSN: postgresql://viewer_test:ci-only-test-password@127.0.0.1:5432/viewer_test
+          POSTGRES_TEST_DSN: &postgres-test-dsn postgresql://viewer_test:ci-only-test-password@127.0.0.1:5432/viewer_test
         run: make validate-docs validate-core
+
+      - name: Build the MCP server for the wire tests
+        working-directory: mcp
+        run: CGO_ENABLED=0 go build -trimpath -o "${RUNNER_TEMP}/agent-rca-mcp" .
+
+      - name: Run MCP operations wire tests against PostgreSQL
+        shell: bash
+        env:
+          POSTGRES_TEST_DSN: *postgres-test-dsn
+          RUN_MCP_OPS_WIRE: "1"
+          MCP_TEST_BINARY: ${{ runner.temp }}/agent-rca-mcp
+          PYTHONPATH: src
+        run: |
+          test -f tests/test_mcp_ops_wire.py
+          log="${RUNNER_TEMP}/mcp-ops-wire-tests.log"
+          python -m unittest discover -s tests -p test_mcp_ops_wire.py -v 2>&1 | tee "${log}"
+          if ! grep --quiet '\.\.\. ok$' "${log}" || grep --quiet --fixed-strings '... skipped ' "${log}"; then
+            echo "::error::MCP operations wire tests must run without skips"
+            exit 1
+          fi
 
       - name: Test alert rules with the pinned PromQL evaluator and isolated samples
         run: make validate-alert-rules
+
+      - name: Check standalone discovery alert rules with the pinned PromQL evaluator
+        run: |
+          image="$(.venv/bin/python -c 'import yaml; print(yaml.safe_load(open("platform/versions.yaml"))["observability"]["kube_prometheus_stack"]["promtool_image"])')"
+          docker run --rm --network=none --read-only --cap-drop=ALL \
+            --security-opt=no-new-privileges --user "$(id -u):$(id -g)" \
+            --volume "${GITHUB_WORKSPACE}/config/examples:/rules:ro" \
+            --entrypoint /bin/promtool "${image}" \
+            check rules /rules/discovery-alerts.yaml
 
   pgvector:
     name: PostgreSQL pgvector integration tests
