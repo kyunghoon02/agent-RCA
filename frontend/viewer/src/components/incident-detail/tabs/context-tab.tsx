@@ -209,7 +209,7 @@ function ContextPanel({
             ))}
           </div>
           {context.recent_change_evidence_ids.length > 0 && (
-            <p className="mt-1.5 text-[11px] text-muted-foreground">
+            <p className="mt-1.5 text-xs text-muted-foreground">
               Highlighted items are StateGraph activity recorded inside the
               Incident window.
             </p>
@@ -217,12 +217,12 @@ function ContextPanel({
 
           {notInContext.length > 0 && (
             <div className="mt-2 rounded border border-border bg-surface-sunken px-2.5 py-2">
-              <p className="flex items-center gap-1.5 text-[11px] font-medium">
+              <p className="flex items-center gap-1.5 text-xs font-medium">
                 <Unlink className="size-3" aria-hidden="true" />
                 {notInContext.length} collected Evidence item
                 {notInContext.length === 1 ? " was" : "s were"} not frozen into this Context
               </p>
-              <p className="mt-0.5 text-[11px] text-muted-foreground">
+              <p className="mt-0.5 text-xs text-muted-foreground">
                 These exist for the Incident but were not part of what analysis received.
               </p>
               <div className="mt-1.5 flex flex-wrap gap-1">
@@ -235,12 +235,12 @@ function ContextPanel({
 
           {outsideGraph.length > 0 && (
             <div className="mt-2 rounded border border-status-warning/40 bg-status-warning-surface px-2.5 py-2">
-              <p className="flex items-center gap-1.5 text-[11px] font-medium text-status-warning">
+              <p className="flex items-center gap-1.5 text-xs font-medium text-status-warning">
                 <Unlink className="size-3" aria-hidden="true" />
                 {outsideGraph.length} Evidence item
                 {outsideGraph.length === 1 ? " is" : "s are"} not attached to any StateGraph path
               </p>
-              <p className="mt-0.5 text-[11px] text-muted-foreground">
+              <p className="mt-0.5 text-xs text-muted-foreground">
                 These were frozen into the Context but carry no graph relation, so they are
                 listed here instead of being hidden.
               </p>
@@ -262,13 +262,13 @@ function ContextPanel({
           <section className="grid gap-2 md:grid-cols-2">
             {context.missing_evidence.length > 0 && (
               <div className="rounded border border-border bg-surface-sunken px-2.5 py-2">
-                <p className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
+                <p className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wide text-muted-foreground">
                   <TriangleAlert className="size-3" aria-hidden="true" />
                   Missing Evidence
                 </p>
                 <ul className="mt-1 flex flex-col gap-1">
                   {context.missing_evidence.map((entry) => (
-                    <li key={`${entry.source}:${entry.reason}`} className="text-[11px]">
+                    <li key={`${entry.source}:${entry.reason}`} className="text-xs">
                       <span className="font-mono font-medium">{entry.source}</span>
                       <span className="text-muted-foreground"> — {entry.reason}</span>
                     </li>
@@ -278,13 +278,13 @@ function ContextPanel({
             )}
             {context.collector_failures.length > 0 && (
               <div className="rounded border border-status-critical/40 bg-status-critical-surface px-2.5 py-2">
-                <p className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wide text-status-critical">
+                <p className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wide text-status-critical">
                   <Ban className="size-3" aria-hidden="true" />
                   Collector failures
                 </p>
                 <ul className="mt-1 flex flex-col gap-1">
                   {context.collector_failures.map((entry) => (
-                    <li key={`${entry.collector}:${entry.error}`} className="text-[11px]">
+                    <li key={`${entry.collector}:${entry.error}`} className="text-xs">
                       <span className="font-mono font-medium">{entry.collector}</span>
                       <span className="text-muted-foreground"> — {entry.error}</span>
                     </li>
@@ -317,7 +317,7 @@ function StatePathRow({
   return (
     <div className="rounded border border-border">
       <div className="flex flex-wrap items-center gap-2 px-2.5 py-2">
-        <span className="font-mono text-[11px] text-muted-foreground">{path.path_id}</span>
+        <span className="font-mono text-xs text-muted-foreground">{path.path_id}</span>
         <Button
           variant="ghost"
           size="xs"
@@ -335,7 +335,7 @@ function StatePathRow({
             <EntityNode entity={entity} />
             {index < path.entities.length - 1 && (
               <span className="flex shrink-0 flex-col items-center gap-0.5 px-1">
-                <span className="text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">
+                <span className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
                   {path.relations[index] ?? "RELATED"}
                 </span>
                 <ArrowRight className="size-3.5 text-muted-foreground" aria-hidden="true" />
@@ -347,7 +347,7 @@ function StatePathRow({
 
       {path.evidence_ids.length > 0 && (
         <div className="flex flex-wrap items-center gap-1 border-t border-border px-2.5 py-2">
-          <span className="text-[11px] text-muted-foreground">Supporting Evidence:</span>
+          <span className="text-xs text-muted-foreground">Supporting Evidence:</span>
           {path.evidence_ids.map((id) => (
             <EvidenceChip key={id} id={id} onFocus={onFocusEvidence} known />
           ))}
@@ -379,15 +379,15 @@ function EntityNode({ entity }: { entity: EntityRef }) {
       )}
     >
       <span className="font-mono text-xs font-medium">{entity.name}</span>
-      <span className="text-[10px] uppercase tracking-wide text-muted-foreground">
+      <span className="text-xs uppercase tracking-wide text-muted-foreground">
         {entityKind(entity)}
         {namespace ? ` · ${namespace}` : ""}
       </span>
       {isGraphEntityRef(entity) && (
-        <span className="font-mono text-[10px] text-muted-foreground">{entity.entity_id}</span>
+        <span className="font-mono text-xs text-muted-foreground">{entity.entity_id}</span>
       )}
       {!entity.exists && (
-        <span className="text-[10px] font-medium text-status-critical">not found</span>
+        <span className="text-xs font-medium text-status-critical">not found</span>
       )}
     </span>
   );
@@ -407,7 +407,7 @@ function EvidenceChip({
   if (!known) {
     return (
       <span
-        className="rounded border border-dashed border-border px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground"
+        className="rounded border border-dashed border-border px-1.5 py-0.5 font-mono text-xs text-muted-foreground"
         title="Referenced by this Context but not present in the returned Evidence set."
       >
         {id} (not returned)
@@ -419,7 +419,7 @@ function EvidenceChip({
       type="button"
       onClick={() => onFocus(id)}
       className={cn(
-        "rounded border px-1.5 py-0.5 font-mono text-[11px] hover:bg-accent",
+        "rounded border px-1.5 py-0.5 font-mono text-xs hover:bg-accent",
         highlight
           ? "border-status-info/50 bg-status-info-surface text-status-info"
           : "border-border",
@@ -438,7 +438,7 @@ function SectionTitle({
   children: React.ReactNode;
 }) {
   return (
-    <h3 className="mb-1.5 flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
+    <h3 className="mb-1.5 flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wide text-muted-foreground">
       <Icon className="size-3" aria-hidden="true" />
       {children}
     </h3>
@@ -498,7 +498,7 @@ function TopologyView({
             key={`${shape.types.join(">")}|${shape.relations.join(">")}`}
             className="scroll-x flex items-center gap-1.5 rounded border border-border px-2.5 py-1.5"
           >
-            <span className="tabular shrink-0 rounded bg-muted px-1.5 py-0.5 text-[10px] font-semibold">
+            <span className="tabular shrink-0 rounded bg-muted px-1.5 py-0.5 text-xs font-semibold">
               ×{shape.count}
             </span>
             {shape.types.map((type, index) => (
@@ -511,12 +511,12 @@ function TopologyView({
                     <ArrowRight className="size-3 text-muted-foreground" aria-hidden="true" />
                   </span>
                 )}
-                <span className="shrink-0 rounded border border-border bg-card px-1.5 py-0.5 font-mono text-[11px]">
+                <span className="shrink-0 rounded border border-border bg-card px-1.5 py-0.5 font-mono text-xs">
                   {type}
                 </span>
               </React.Fragment>
             ))}
-            <span className="ml-auto shrink-0 text-[10px] text-muted-foreground">
+            <span className="ml-auto shrink-0 text-xs text-muted-foreground">
               {shape.uniqueEvidenceCount} unique Evidence
             </span>
           </li>
@@ -557,7 +557,7 @@ function Metric({
 }) {
   return (
     <div className="min-w-0">
-      <dt className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
+      <dt className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
         {term}
       </dt>
       <dd
