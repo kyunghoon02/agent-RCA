@@ -22,7 +22,7 @@ NATIVE_ALERT_NAME ?= OnlineBoutiqueCheckoutHighFailureRate
 
 .PHONY: bootstrap-dev validate-docs validate-phase0 test-core validate-core test-sli-duplicate-analysis test-network-policy-rca validate-alert-rules deploy-workload-alerts smoke-agent-rca \
 	smoke-live-krca smoke-live-stategraph \
-	sync-knowledge-vectors sync-incident-memory-vectors test-incident-memory test-recovery evaluate-knowledge-retrieval evaluate-rca gcp-readiness \
+	sync-knowledge-vectors sync-incident-memory-vectors test-incident-memory test-recovery test-recovery-prometheus evaluate-knowledge-retrieval evaluate-rca gcp-readiness \
 	render-online-boutique build-online-boutique-otel-images terraform-fmt terraform-validate \
 	render-incident-platform build-incident-platform-image \
 	bootstrap-ansible ansible-syntax ansible-ping bootstrap-kubernetes \
@@ -96,6 +96,9 @@ test-incident-memory:
 # Set POSTGRES_TEST_DSN to a disposable database to include its integration tests.
 test-recovery:
 	PYTHONPATH=src $(CORE_PYTHON) -m unittest tests.test_recovery -v
+
+test-recovery-prometheus:
+	RECOVERY_PROMETHEUS_TEST=1 PYTHONPATH=src $(CORE_PYTHON) -m unittest tests.test_recovery_prometheus -v
 
 evaluate-knowledge-retrieval:
 	PYTHONPATH=src .venv/bin/python tools/evaluate_knowledge_retrieval.py

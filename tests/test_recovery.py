@@ -38,6 +38,7 @@ from incident_platform.incidents import (
 from incident_platform.krca_runtime import load_krca_runtime_config
 from incident_platform.postgresql import PostgreSQLIncidentRepository, apply_migrations
 from incident_platform.postgresql_recovery import PostgreSQLRecoveryRepository
+from incident_platform.providers.krca_metrics import recent_rate_template
 from incident_platform.providers.prometheus import PrometheusHTTPAPI, PrometheusRangeResult
 from incident_platform.recovery import (
     INGESTION_DELAY,
@@ -140,15 +141,17 @@ class OneClaim:
         self.claim = replace(claim, window_end=next_end, attempt_count=0)
 
 
-def verify(telemetry, *, client=None, policy=RecoveryPolicy(), now=None, **claim):
+def verify(
+    telemetry, *, client=None, config=CONFIG, policy=RecoveryPolicy(), now=None, **claim
+):
     """Run a worker that is never late, or one that only starts at ``now``."""
 
     queue = OneClaim(**claim)
     clock = {"now": now or queue.available_at}
     verifier = RecoveryVerifier(
         queue,
-        client or FakePrometheus(CONFIG, telemetry),
-        CONFIG,
+        client or FakePrometheus(config, telemetry),
+        config,
         incident_runtime._selected_krca_profile,
         worker_id="recovery-test",
         lease_duration=LEASE,
@@ -260,6 +263,103 @@ class VerdictTests(unittest.TestCase):
             with self.subTest(changed=list(changes), reason=reason):
                 queue = verify(outage(**{**recovered, **changes}))
                 self.assert_never_recovered(queue, reason)
+
+    def test_a_rate_that_outlives_its_traffic_is_not_a_recovery(self):
+        # Half a minute after the last request, rate(...[2m]) is still above half.
+        for name, recent, reason in (
+            ("stopped", lambda _: 0.0, "TRAFFIC_LOST_BEFORE_END"),
+            ("not measured", lambda _: None, "RECENT_TRAFFIC_UNCONFIRMED"),
+        ):
+            with self.subTest(name):
+                prometheus = FakePrometheus(CONFIG, outage(ACTED, recent_traffic=recent))
+                queue = verify(None, client=prometheus)
+                self.assert_never_recovered(queue, reason)
+                for item in queue.results:
+                    self.assertEqual(
+                        [signal["status"] for signal in item["signals"]],
+                        ["INSUFFICIENT_DATA"] * 2,
+                    )
+
+    def test_only_the_end_of_the_period_shows_recent_traffic(self):
+        # Requests stop at the end of the first period and return right after it.
+        paused = between(
+            FIRST_END - timedelta(seconds=45),
+            FIRST_END + timedelta(seconds=1),
+            step(0.0, 0.0),
+            step(20.0, 20.0),
+        )
+        prometheus = FakePrometheus(CONFIG, outage(ACTED, recent_traffic=paused))
+        queue = verify(None, client=prometheus)
+        self.assertEqual(
+            [item["verdict"] for item in queue.results],
+            ["INSUFFICIENT_DATA", "RECOVERED"],
+        )
+        ends = [end for start, end in prometheus.windows if start == end]
+        self.assertEqual(ends, [format_time(FIRST_END), format_time(FIRST_END + STABLE)])
+
+    def test_less_traffic_is_still_traffic(self):
+        queue = verify(outage(ACTED, recent_traffic=step(0.05, 0.05)))
+        self.assertEqual(queue.results[0]["verdict"], "RECOVERED")
+
+    def test_lost_traffic_does_not_hide_a_regression(self):
+        queue = verify(outage(recent_traffic=lambda _: 0.0))
+        self.assertEqual({item["verdict"] for item in queue.results}, {"NOT_RECOVERED"})
+
+    def test_a_warning_or_a_failure_of_the_last_query_is_not_a_recovery(self):
+        class Last(FakePrometheus):
+            error = None
+
+            def query_range(self, expression, *, start, end, **options):
+                result = super().query_range(expression, start=start, end=end, **options)
+                if start != end:
+                    return result
+                if self.error is not None:
+                    raise self.error("offline")
+                return replace(result, warnings=("partial",))
+
+        client = Last(CONFIG, outage(ACTED))
+        self.assert_never_recovered(verify(None, client=client), "PROMETHEUS_WARNING")
+        for client.error in (RetryableProviderError, PermanentProviderError):
+            queue = verify(None, client=client)
+            self.assert_never_recovered(queue, "TELEMETRY_UNAVAILABLE")
+
+    def test_an_adapter_that_hides_its_range_must_declare_recent_traffic(self):
+        def adapter(**queries):
+            return replace(CONFIG, query_spec=replace(CONFIG.query_spec, **queries))
+
+        recorded = {"qps_template": "storefront:requests:rate2m{{scope}}"}
+        hidden = verify(outage(ACTED), config=adapter(**recorded))
+        self.assert_never_recovered(hidden, "RECENT_TRAFFIC_UNCONFIRMED")
+        declared = adapter(
+            **recorded, recent_traffic_template="sum(rate(requests{{scope}}[3m]))"
+        )
+        self.assertEqual(declared.query_spec.longest_range_seconds, 180)
+        for recent, verdict in ((20.0, "RECOVERED"), (0.0, "INSUFFICIENT_DATA")):
+            queue = verify(
+                outage(ACTED, recent_traffic=step(recent, recent)), config=declared
+            )
+            self.assertEqual(queue.results[-1]["verdict"], verdict)
+        with self.assertRaisesRegex(ValueError, "scope"):
+            adapter(recent_traffic_template="sum(rate(requests[45s]))")
+
+    def test_only_a_rate_of_raw_samples_is_narrowed(self):
+        selector = 'requests{route=~"/a[5m]/{id}",{scope}}'
+        self.assertEqual(
+            recent_rate_template(f"sum by (route) (rate({selector}[2m]))"),
+            f"sum by (route) ((rate({selector}[45s]) or (rate({selector}[1m])"
+            f" and present_over_time({selector}[30s]))))",
+        )
+        for template in (
+            "requests:rate2m{{scope}}",
+            "avg_over_time(requests:rate2m{{scope}}[2m])",
+            "rate(requests{{scope}}[2m] offset 5m)",
+            "rate(requests{{scope}}[2m] @ end())",
+            "max_over_time(rate(requests{{scope}}[2m])[5m:15s])",
+            "rate(requests{{scope}}[2m]) or requests:rate2m{{scope}}",
+            "rate(requests{{scope}}[2m]) + avg_over_time(other{{scope}}[2m])",
+        ):
+            with self.subTest(template):
+                self.assertIsNone(recent_rate_template(template))
 
     def test_a_short_or_interrupted_observation_is_not_enough(self):
         healthy = step(0.001, 0.4, until=ACTED.timestamp())

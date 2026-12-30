@@ -28,7 +28,13 @@ from .evidence import (
 )
 from .krca_runtime import KRCARuntimeConfig, KRCARuntimeProfile
 from .providers.prometheus import PrometheusRangeClient
-from .sli import SLI_KINDS, SLIAssessmentRequest, compare_sli, format_sli_value
+from .sli import (
+    SLI_KINDS,
+    TRAFFIC_LOST,
+    SLIAssessmentRequest,
+    compare_sli,
+    format_sli_value,
+)
 
 
 RECOVERED = "RECOVERED"
@@ -131,19 +137,17 @@ def check_period(
     provider = config.provider(client, profile, sli)
     baseline_start, boundary = _baseline_period(sli)
 
-    def read(window_start: datetime, window_end: datetime) -> Mapping[str, Any]:
-        return provider.read_api(
-            sli.source,
-            CollectionRequest(
-                request_id=f"recovery-{incident_id}",
-                incident_id=incident_id,
-                window=EvidenceWindow(format_time(window_start), format_time(window_end)),
-                scope=ResourceScope(config.namespace, (sli.source.service,)),
-                timeout_seconds=config.collection.timeout_seconds / 2,
-            ),
+    def request(window_start: datetime, window_end: datetime) -> CollectionRequest:
+        return CollectionRequest(
+            request_id=f"recovery-{incident_id}",
+            incident_id=incident_id,
+            window=EvidenceWindow(format_time(window_start), format_time(window_end)),
+            scope=ResourceScope(config.namespace, (sli.source.service,)),
+            timeout_seconds=config.collection.timeout_seconds / 2,
         )
 
-    before, after = read(baseline_start, boundary), read(start, end)
+    before = provider.read_api(sli.source, request(baseline_start, boundary))
+    after = provider.read_api(sli.source, request(start, end))
     # The comparison expects one timeline, so the baseline is moved up to the period.
     # Its samples keep their distances; the time between the two is never read.
     offset = start.timestamp() - boundary.timestamp()
@@ -192,7 +196,28 @@ def check_period(
                 warned=any(item.warnings for item in series),
             )
         )
-    return (*_verdict(signals), signals)
+    verdict, reasons = _verdict(signals)
+    if verdict != RECOVERED:
+        return verdict, reasons, signals
+    # Both SLIs average over their range and look normal for a while without requests.
+    recent = provider.read_recent_traffic(sli.source, request(start, end))
+    if recent is not None and recent.warnings:
+        doubt = "PROMETHEUS_WARNING"
+    elif recent is None or not recent.samples:
+        doubt = "RECENT_TRAFFIC_UNCONFIRMED"
+    elif max(recent.samples.values()) <= 0:
+        doubt = TRAFFIC_LOST
+    else:
+        return verdict, reasons, signals
+    signals = [
+        {
+            **item,
+            "status": INSUFFICIENT_DATA,
+            "reason_codes": [*item["reason_codes"], doubt],
+        }
+        for item in signals
+    ]
+    return INSUFFICIENT_DATA, [doubt], signals
 
 
 def _signal(
