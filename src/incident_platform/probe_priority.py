@@ -53,6 +53,7 @@ class ProbePriority:
         self.historical = set(prior_keys)
         self.learned = learned
         self.candidates = [{}]
+        self.candidate_families = [None]
         self.open_keys = set()
         self.modeled_keys = set()
         keys_by_subject = {}
@@ -69,11 +70,13 @@ class ProbePriority:
                 )
                 if related:
                     self.candidates.append(dict.fromkeys(related, None))
+                    self.candidate_families.append(family)
                     self.modeled_keys.update(related)
 
     def admit_open(self, proposal):
         checks = {check["key"]: (check["expect"], check["role"]) for check in proposal["checks"]}
         self.candidates.append(checks)
+        self.candidate_families.append(None)
         self.open_keys.update(checks)
         self.modeled_keys.update(checks)
 
@@ -100,6 +103,18 @@ class ProbePriority:
     def affordable(self, keys):
         return self.limit is None or self.spent + sum(self.cost(key) for key in keys) <= self.limit
 
+    def _learned_weight(self, key, probabilities):
+        if self.learned is None:
+            return 1
+        family_delta = fsum(
+            probability * (self.learned.family_weights.get(family, {}).get(key, 1) - 1)
+            for candidate, family, probability in
+            zip(self.candidates, self.candidate_families, probabilities)
+            if family is not None and key in candidate
+        )
+        reliability = self.learned.signal_reliability.get(key.partition(":")[2], 1)
+        return Fraction(self.learned.weights.get(key, 1) * (1 + family_delta) * reliability)
+
     def rank(self, keys, directions):
         weights = [1 / len(self.candidates)] * len(self.candidates)
         for key, direction in directions.items():
@@ -122,7 +137,7 @@ class ProbePriority:
                 conditional = fsum(weight * _entropy(probs) for weight, probs in zip(weights, outcomes))
                 gain = max(0.0, _entropy(marginal) - conditional)
             history_weight = 1.25 if key in self.historical else 1.0
-            learned_weight = Fraction(self.learned.weights.get(key, 1.0)) if self.learned else 1
+            learned_weight = self._learned_weight(key, weights)
             scores[key] = (Fraction(gain * history_weight) * learned_weight / self.cost(key),
                            Fraction(history_weight) * learned_weight / self.cost(key))
             details[key] = {

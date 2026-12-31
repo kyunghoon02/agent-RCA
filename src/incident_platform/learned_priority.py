@@ -1,9 +1,9 @@
 """Bounded scheduling hints from cause reviews visible before an incident."""
 
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import timedelta
-from math import isfinite
+from math import fsum, isfinite
 
 from .evidence import parse_time
 from .incident_replay import MAX_LIMIT, MAX_PERIOD
@@ -11,6 +11,7 @@ from .investigation_calibration import (
     CAUSAL_ROLES, LEVELS, HistoryScope, _cause_identity, _cause_truth, _cohort_matches, _objects,
     _timestamp, load_history,
 )
+from .review_interventions import unsuccessful_interventions
 
 _REVIEWED_SUPPORT = {"confirmed": 0.8, "highly_likely": 0.8, "likely": 0.7, "suspected": 0.5}
 
@@ -19,6 +20,8 @@ _REVIEWED_SUPPORT = {"confirmed": 0.8, "highly_likely": 0.8, "likely": 0.7, "sus
 class LearnedPriority:
     weights: dict[str, float]
     reviewed_cases: int
+    family_weights: dict[str, dict[str, float]] = field(default_factory=dict)
+    signal_reliability: dict[str, float] = field(default_factory=dict)
 
 
 def _positive_integer(settings, key, default, maximum):
@@ -28,7 +31,7 @@ def _positive_integer(settings, key, default, maximum):
     return value
 
 
-def _votes(case, truth, keys):
+def _votes(case, truth, keys, *, unsuccessful=False, support_only=False):
     observations = defaultdict(set)
     for row in _objects(case.result.get("observations")):
         subject, signal, evidence_id = (row.get(name) for name in ("subject", "signal", "evidence_id"))
@@ -61,6 +64,9 @@ def _votes(case, truth, keys):
             strength = _REVIEWED_SUPPORT[level]
             if case.verified_recovery:
                 strength += 0.2
+            elif unsuccessful:
+                # A failed intervention does not refute a reviewed diagnosis.
+                strength *= 0.8
             for key in cited:
                 support[key] = max(strength, support.get(key, 0))
         else:
@@ -68,8 +74,10 @@ def _votes(case, truth, keys):
 
     # A case supplies at most one vote per probe. Evidence linked to the
     # reviewed cause takes precedence. Mixed uses for alternatives cancel.
-    usefulness = {key: -0.75 for key in misleading - refuted}
-    usefulness.update(dict.fromkeys(refuted - misleading, 0.65))
+    usefulness = {}
+    if not support_only:
+        usefulness.update({key: -0.75 for key in misleading - refuted})
+        usefulness.update(dict.fromkeys(refuted - misleading, 0.65))
     usefulness.update(support)
     steps = case.result.get("steps")
     if "steps" not in case.result:  # Older snapshots only recorded successful probe keys.
@@ -98,9 +106,41 @@ def _votes(case, truth, keys):
             yield key, usefulness[key] / (1 + cost)
 
 
+def _signal_outcomes(result, keys):
+    outcomes = defaultdict(set)
+    for step in _objects(result.get("steps")):
+        key, outcome = step.get("key"), step.get("outcome")
+        if isinstance(key, str) and key in keys and outcome in ("success", "missing", "failure"):
+            outcomes[key.partition(":")[2]].add(outcome)
+    for signal, observed in outcomes.items():
+        if observed == {"success"}:
+            yield signal, 1
+        elif "success" not in observed:
+            yield signal, -1
+
+
+def _weights(samples, minimum, scale):
+    weights = {}
+    for key, votes in samples.items():
+        if len(votes) >= minimum:
+            weight = 1 + scale * fsum(votes) / (len(votes) + minimum)
+            if isfinite(weight) and weight != 1:
+                weights[key] = weight
+    return weights
+
+
 def learn_priority(settings, labels, identity, start, connect, keys):
     if not _cohort_matches(labels, "real"):
         return None
+    return _learn(settings, identity, start, keys,
+                  lambda scope: load_history(connect, scope)[0],
+                  lambda scope, cases: unsuccessful_interventions(connect, scope, cases))
+
+
+def _learn(settings, identity, start, keys, history_at, unsuccessful_at):
+    symptom = identity.get("symptom")
+    if not isinstance(symptom, str) or not symptom.strip():
+        return LearnedPriority({}, 0)
     days = _positive_integer(settings, "lookback_days", MAX_PERIOD.days, MAX_PERIOD.days)
     half_life = _positive_integer(settings, "half_life_days", 30, MAX_PERIOD.days)
     limit = _positive_integer(settings, "limit", MAX_LIMIT, MAX_LIMIT)
@@ -118,10 +158,10 @@ def learn_priority(settings, labels, identity, start, connect, keys):
     scope = HistoryScope(
         environment=identity["environment"], cluster=identity["cluster_id"],
         namespace=identity["namespace"], service=identity["service"], cohort="real",
-        since=since, until=start, as_of=start, limit=limit, symptom=identity.get("symptom"),
+        since=since, until=start, as_of=start, limit=limit, symptom=symptom,
     )
-    history, _ = load_history(connect, scope)
-    samples = defaultdict(list)
+    history = history_at(scope)
+    eligible = []
     seen = {identity["incident_id"]}
     reviewed = 0
     keys = set(keys)
@@ -144,21 +184,35 @@ def learn_priority(settings, labels, identity, start, connect, keys):
         truth = _cause_truth(case.confirmed_cause) if isinstance(case.confirmed_cause, str) else None
         if truth is None:
             continue
-        votes = dict(_votes(case, truth, keys))
+        age = start - (began or case.recorded_at)
+        recency = 2 ** (-age / timedelta(days=half_life))
+        eligible.append((case, truth, recency))
+
+    unsuccessful = (
+        unsuccessful_at(scope, [case for case, _, _ in eligible]) if len(eligible) >= minimum else set()
+    )
+    samples = defaultdict(list)
+    families = defaultdict(lambda: defaultdict(list))
+    reliability = defaultdict(list)
+    for case, truth, recency in eligible:
+        for signal, vote in _signal_outcomes(case.result, keys):
+            reliability[signal].append(recency * vote)
+        votes = dict(_votes(case, truth, keys, unsuccessful=case.incident_id in unsuccessful))
         if not votes:
             continue
         reviewed += 1
-        age = start - (began or case.recorded_at)
-        recency = 2 ** (-age / timedelta(days=half_life))
         for key, vote in votes.items():
             samples[key].append(recency * vote)
+            if truth[0] == "family":
+                families[truth[1]][key].append(recency * vote)
     # Shrink sparse and stale samples toward the existing order. A floor on
     # distinct votes prevents one case from changing a probe's priority.
-    weights = {}
-    if reviewed >= minimum:
-        for key, votes in samples.items():
-            if len(votes) >= per_probe:
-                weight = 1 + 0.2 * sum(votes) / (len(votes) + per_probe)
-                if isfinite(weight) and weight != 1:
-                    weights[key] = weight
-    return LearnedPriority(weights, reviewed)
+    if reviewed < minimum:
+        return LearnedPriority({}, reviewed)
+    return LearnedPriority(
+        weights=_weights(samples, per_probe, 0.2),
+        reviewed_cases=reviewed,
+        family_weights={family: weights for family, votes in families.items()
+                        if (weights := _weights(votes, per_probe, 0.1))},
+        signal_reliability=_weights(reliability, per_probe, 0.1),
+    )

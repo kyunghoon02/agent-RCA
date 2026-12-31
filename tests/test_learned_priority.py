@@ -8,8 +8,9 @@ from uuid import uuid4
 from incident_platform.active_investigation import investigate
 from incident_platform.investigation_calibration import ReviewedInvestigation
 from incident_platform.investigation_runtime import _investigate
-from incident_platform.learned_priority import learn_priority
+from incident_platform.learned_priority import LearnedPriority, learn_priority
 from incident_platform.postgresql import apply_migrations
+from incident_platform.probe_priority import ProbePriority
 
 START = datetime(2026, 12, 1, tzinfo=timezone.utc)
 DAY = timedelta(days=1)
@@ -84,6 +85,11 @@ class LearnedPriorityTests(unittest.TestCase):
         changed = (START - 2.5 * DAY).isoformat()
         result = self.learn(cases + [reviewed(9)], {**SETTINGS, "architecture_changed_at": changed})
         self.assertEqual(result.reviewed_cases, 0)
+        with patch("incident_platform.learned_priority.load_history") as load:
+            unscoped = learn_priority(SETTINGS, {}, {**IDENTITY, "symptom": None},
+                                      START, None, (GOOD, WRONG))
+        self.assertEqual(unscoped.weights, {})
+        load.assert_not_called()
 
     def test_refutations_help_only_when_successful_and_not_for_the_reviewed_cause(self):
         cases = [reviewed(i) for i in range(3)]
@@ -111,6 +117,19 @@ class LearnedPriorityTests(unittest.TestCase):
         verified = [replace(case, verified_recovery=True) for case in cases]
         self.assertGreater(self.learn(verified).weights[GOOD], weights[GOOD])
 
+    def test_family_weights_and_signal_reliability_require_repeated_cases(self):
+        cases = [reviewed(i) for i in range(3)]
+        for case in cases:
+            case.result["steps"].append(dict(key=EXPLORE, outcome="missing"))
+        with patch("incident_platform.learned_priority.load_history", return_value=(cases, {})):
+            learned = learn_priority(SETTINGS, {}, IDENTITY, START, None, (GOOD, WRONG, EXPLORE))
+        self.assertGreater(learned.family_weights["exhaustion"][GOOD], 1)
+        self.assertLess(learned.family_weights["exhaustion"][WRONG], 1)
+        self.assertGreater(learned.signal_reliability["utilization"], 1)
+        self.assertLess(learned.signal_reliability["unmodeled"], 1)
+        self.assertEqual(self.learn(cases[:2]).family_weights, {})
+        self.assertEqual(self.learn(cases[:2]).signal_reliability, {})
+
     def test_order_changes_without_bypassing_exploration_cost_or_assessment(self):
         learned = self.learn([reviewed(i) for i in range(3)])
         probes = {key: (lambda key=key: [observation(key, START)]) for key in (WRONG, GOOD, EXPLORE)}
@@ -125,6 +144,15 @@ class LearnedPriorityTests(unittest.TestCase):
         self.assertEqual(changed["findings"], baseline["findings"])
         self.assertEqual(changed["priority_learning"]["estimated_total_cost"], 2)
         self.assertEqual(changed["priority_learning"]["successful_probes"], 2)
+
+    def test_family_adjustment_changes_order_without_changing_information_gain(self):
+        keys = [WRONG, GOOD]
+        baseline = ProbePriority(keys, (), {}).rank(keys, {})
+        family_hint = LearnedPriority({}, 3, family_weights={"exhaustion": {GOOD: 1.05}})
+        adjusted = ProbePriority(keys, (), {}, family_hint).rank(keys, {})
+        self.assertEqual(list(baseline), keys)
+        self.assertEqual(list(adjusted), keys[::-1])
+        self.assertEqual(adjusted, baseline)
 
     def test_runtime_opt_in_and_history_failure(self):
         history = Mock()
@@ -243,3 +271,13 @@ class LearnedPriorityDatabaseTests(unittest.TestCase):
         verified = learn_priority(SETTINGS, {}, IDENTITY, START, connect, (GOOD, WRONG))
         self.assertGreater(verified.weights[GOOD], learned.weights[GOOD])
         self.assertEqual(verified.weights[WRONG], learned.weights[WRONG])
+        with connect() as db:
+            action_at = START - DAY
+            db.execute("UPDATE recovery_checks SET verdict = 'NOT_RECOVERED', document = %s",
+                       (Jsonb({"entrypoint": IDENTITY, "observed_period": {
+                           "start": action_at.isoformat(), "end": checked.isoformat(),
+                       }}),))
+        unsuccessful = learn_priority(SETTINGS, {}, IDENTITY, START, connect, (GOOD, WRONG))
+        self.assertLess(unsuccessful.weights[GOOD], learned.weights[GOOD])
+        self.assertGreater(unsuccessful.weights[GOOD], 1)
+        self.assertEqual(unsuccessful.weights[WRONG], learned.weights[WRONG])
