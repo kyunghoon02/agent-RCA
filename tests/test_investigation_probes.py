@@ -57,6 +57,8 @@ class InvestigationProbeTests(unittest.TestCase):
                     if all(f'{key}="{entry[key]}"' in query for key in ("subject", "signal"))
                 )
                 levels = ("0.3", "0.8", "0.6") if incident else ("0.1", "0.2", "0.15")
+                if entry["signal"] == "cache_hit_ratio":
+                    levels = ("0.99", "0.25", "0.99") if incident else ("0.99", "0.95", "0.97")
                 if entry["signal"] == "lock_conflict":
                     levels = ("0", "1", "0") if incident else ("0", "0", "0")
                 if test.mode == "concurrent_incident" and incident:
@@ -216,6 +218,31 @@ class InvestigationProbeTests(unittest.TestCase):
         self.assertEqual(list(self.build()), [
             "place-order:duration_ms", "checkout-cache:cache_hit_ratio", "valid:db_reads",
         ])
+
+    def test_open_minimum_uses_both_windows_and_preserves_dip_time(self):
+        self.configure_discovery()
+        self.discovered = [self.catalog_row("cache_hit_ratio", "secondary-cache")]
+        probes = self.build()
+        for subject in ("checkout-cache", "secondary-cache"):
+            with self.subTest(subject=subject):
+                [row] = probes[f"{subject}:cache_hit_ratio"]()
+                self.assertEqual((row["value"], row["baseline"]), (0.25, 0.95))
+                self.assertEqual(row["at"], (self.start + timedelta(seconds=30)).isoformat())
+
+        self.config["open_signals"]["checkoutservice"]["cache_hit_ratio"]["aggregation"] = "max"
+        [row] = self.build()["secondary-cache:cache_hit_ratio"]()
+        self.assertEqual((row["value"], row["baseline"]), (0.99, 0.99))
+        self.assertEqual(row["at"], self.end.isoformat())
+
+    def test_open_signals_reject_invalid_aggregation(self):
+        self.configure_discovery()
+        entry = self.config["open_signals"]["checkoutservice"]["cache_hit_ratio"]
+        for invalid in ("avg", None, ["min"]):
+            with self.subTest(aggregation=invalid):
+                entry["aggregation"] = invalid
+                with self.assertRaisesRegex(ValueError, "aggregation"):
+                    self.build()
+        self.assertEqual(self.calls, [])
 
     def test_discovery_opt_in_and_failure_leave_static_probes_available(self):
         self.configure_discovery()

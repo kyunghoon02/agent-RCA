@@ -8,6 +8,7 @@ import math
 import re
 import time
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import partial
 from threading import Lock
@@ -52,7 +53,14 @@ def _safe_signal(value: object) -> bool:
     return isinstance(value, str) and len(value) <= 64 and bool(_SIGNAL_NAME.fullmatch(value))
 
 
-def _open_signals(config: dict, service: str) -> dict[str, tuple[str, str]]:
+@dataclass(frozen=True)
+class _OpenSignal:
+    kind: str
+    alias: str
+    aggregation: str
+
+
+def _open_signals(config: dict, service: str) -> dict[str, _OpenSignal]:
     services = config.get("open_signals", {})
     if not isinstance(services, dict):
         raise ValueError("open investigation signals must be an object")
@@ -63,12 +71,15 @@ def _open_signals(config: dict, service: str) -> dict[str, tuple[str, str]]:
     for signal, entry in entries.items():
         if not _safe_signal(signal) or signal in _GATE_SIGNALS:
             raise ValueError("invalid or reserved open investigation signal")
-        if not isinstance(entry, dict) or entry.keys() != {"kind", "alias"}:
+        if not isinstance(entry, dict) or entry.keys() - {"aggregation"} != {"kind", "alias"}:
             raise ValueError("open investigation signal requires kind and alias")
         kind, alias = entry["kind"], entry["alias"]
         if not isinstance(kind, str) or kind not in _OPEN_KINDS or not _safe_signal(alias):
             raise ValueError("invalid open investigation signal kind or alias")
-        signals[signal] = (kind, alias)
+        aggregation = entry.get("aggregation", "max")
+        if aggregation not in ("min", "max"):
+            raise ValueError("open investigation signal aggregation must be min or max")
+        signals[signal] = _OpenSignal(kind, alias, aggregation)
     return signals
 
 
@@ -79,7 +90,7 @@ def signal_hints(config: dict, service: str, keys: Sequence[str]) -> dict[str, s
     for key in keys:
         subject, _, signal = key.partition(":")
         if _IDENTIFIER.fullmatch(subject) and signal in signals:
-            hints[key] = signals[signal][1]
+            hints[key] = signals[signal].alias
     return hints
 
 
@@ -131,14 +142,14 @@ def _read_samples(
 def _discover(
     client: PrometheusHTTPAPI,
     scope: dict[str, str],
-    signals: dict[str, tuple[str, str]],
+    signals: dict[str, _OpenSignal],
     end: float,
 ) -> dict[str, dict[str, str]]:
     # Each branch binds the metric name and signal label before matching the
     # freshness vector, whose timestamp() result drops the metric name.
     branches = []
-    for signal, (kind, _) in sorted(signals.items()):
-        matchers = _matchers(dict(scope, kind=kind, signal=signal))
+    for signal, spec in sorted(signals.items()):
+        matchers = _matchers(dict(scope, kind=spec.kind, signal=signal))
         selector = f"{_metric_name(signal)}{{{matchers}}}"
         branches.append(f"({_fresh(selector)})")
     deadline = time.monotonic() + _REQUEST_TIMEOUT
@@ -162,7 +173,7 @@ def _discover(
             kind, subject, signal = (
                 _identifier(labels.get(name)) for name in ("kind", "subject", "signal")
             )
-            if signal not in signals or kind != signals[signal][0]:
+            if signal not in signals or kind != signals[signal].kind:
                 continue
             selectors = dict(scope, kind=kind, subject=subject, signal=signal)
             if "origin" in labels:
@@ -187,20 +198,23 @@ class _ProbeBatch:
         self.cache: dict[str, list[dict]] = {}
 
     def run(
-        self, key: str, scope: dict[str, str], start: float, end: float, *, discovered: bool = False
+        self, key: str, scope: dict[str, str], start: float, end: float, *,
+        aggregation: str = "max", discovered: bool = False,
     ) -> list[dict]:
         with self.lock:
             if self.deadline is None:
                 self.deadline = time.monotonic() + _TOTAL_TIMEOUT
             if key not in self.cache:
                 try:
-                    self.cache[key] = [self._collect(scope, start, end, discovered=discovered)]
+                    self.cache[key] = [
+                        self._collect(scope, start, end, aggregation=aggregation, discovered=discovered)
+                    ]
                 except (ProviderError, ValueError, OverflowError):
                     self.cache[key] = []
             return [dict(item) for item in self.cache[key]]
 
     def _collect(
-        self, scope: dict[str, str], start: float, end: float, *, discovered: bool
+        self, scope: dict[str, str], start: float, end: float, *, aggregation: str, discovered: bool
     ) -> dict:
         assert self.deadline is not None
         name = _metric_name(scope["signal"])
@@ -228,7 +242,9 @@ class _ProbeBatch:
             raise ValueError("investigation probe series changed across windows")
         if discovered and incident_labels != dict(scope, __name__=name):
             raise ValueError("investigation probe series differs from the discovered series")
-        at, value = max(incident, key=lambda sample: (sample[1], sample[0]))
+        direction = -1 if aggregation == "min" else 1
+        at, value = max(incident, key=lambda sample: (direction * sample[1], sample[0]))
+        baseline_value = max(baseline, key=lambda sample: direction * sample[1])[1]
         identity = json.dumps([scope, start, end], sort_keys=True).encode()
         origin = scope.get("origin")
         return {
@@ -239,7 +255,7 @@ class _ProbeBatch:
             "source": f"prometheus:{origin}" if origin else "prometheus",
             "at": _iso(at),
             "value": value,
-            "baseline": max(sample[1] for sample in baseline),
+            "baseline": baseline_value,
         }
 
 
@@ -255,11 +271,13 @@ def build_probes(
     on its recording metrics. Entries without origin share one source.
     Record lock_conflict as 0 or 1 from directly observed database conflicts.
     Omit rule output when measurements are stale or incomplete.
-    The two equally sized windows are compared by peak value. Invalid or
+    The two equally sized windows are compared by peak value by default. Invalid or
     unavailable reads yield [].
 
     For metric/log/trace kinds, use operator-allowlisted aggregate signals in
-    open_signals[service]. Set discovery.enabled to true to look up fresh,
+    open_signals[service]. Set a signal's aggregation to "min" to compare both
+    windows by minimum value for explicit and discovered probes.
+    Set discovery.enabled to true to look up fresh,
     canonical recording series at the window end and fill unused probe slots.
     Discovered series must carry exactly the scope, kind, subject and signal
     labels, plus the metric name and optional origin. Aggregate log counts and
@@ -299,19 +317,26 @@ def build_probes(
         if not isinstance(entry, dict) or entry.keys() - {"origin"} != required_fields:
             raise ValueError("investigation probe requires kind, subject and signal")
         kind, subject, signal = (_identifier(entry[name]) for name in ("kind", "subject", "signal"))
-        if signal not in _SIGNALS.get(kind, ()) and signals.get(signal, (None,))[0] != kind:
-            raise ValueError("unsupported investigation probe kind or signal")
+        spec = signals.get(signal)
+        aggregation = "max"
+        if signal not in _SIGNALS.get(kind, ()):
+            if spec is None or spec.kind != kind:
+                raise ValueError("unsupported investigation probe kind or signal")
+            aggregation = spec.aggregation
         key = f"{subject}:{signal}"
         if key in probes:
             raise ValueError("duplicate investigation probe key")
         selectors = dict(scope, kind=kind, subject=subject, signal=signal)
         if "origin" in entry:
             selectors["origin"] = _identifier(entry["origin"])
-        probes[key] = partial(batch.run, key, selectors, grid_start, last)
+        probes[key] = partial(batch.run, key, selectors, grid_start, last, aggregation=aggregation)
     if discovery.get("enabled") and signals and len(probes) < _MAX_PROBES:
         for key, selectors in _discover(client, scope, signals, last).items():
             if key not in probes:
-                probes[key] = partial(batch.run, key, selectors, grid_start, last, discovered=True)
+                probes[key] = partial(
+                    batch.run, key, selectors, grid_start, last,
+                    aggregation=signals[selectors["signal"]].aggregation, discovered=True,
+                )
             if len(probes) == _MAX_PROBES:
                 break
     return probes
