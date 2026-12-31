@@ -310,6 +310,20 @@ def truth(case_id, environment, scenario):
     }
 
 
+def has_profile_timeout(logs, environment):
+    service = "monolith" if environment == "mono" else "orders"
+    errors = logs.get("services", {}).get(service, {}).get("errors", [])
+    return any(
+        error.get("operation") == "/checkout"
+        and error.get("status") == 503
+        and any(
+            failure.get("dependency") == "profile" and failure.get("error") == "timeout"
+            for failure in [error, *error.get("failures", [])]
+        )
+        for error in errors
+    )
+
+
 def run_case(options, scenario, query, trial=Trial()):
     case_id = uuid4().hex
     environment = options.environment
@@ -358,8 +372,8 @@ def run_case(options, scenario, query, trial=Trial()):
                 if alert["error_rate"] != 1:
                     raise RuntimeError("Expected all measured checkouts to fail during the cache outage")
                 check["injection"].append("cache-outage")
-            if scenario == "profile-delay" and delay_ms is not None and alert["latency_ms"] < delay_ms:
-                raise RuntimeError("Measured checkout p95 did not reflect the injected profile delay")
+            if "profile-delay" in faults and alert["error_rate"] <= 0:
+                raise RuntimeError("Expected checkout errors during the injected profile delay")
             stage = "collection"
             observations = {}
             names = ["locks", "metrics", "logs", "traces"]
@@ -385,6 +399,11 @@ def run_case(options, scenario, query, trial=Trial()):
                 wait.get("holder_pid") == blocker for wait in observations["locks"].get("waits", [])
             ):
                 raise RuntimeError("Locks probe missed the waiter for the injected row lock")
+            if "profile-delay" in faults:
+                stage = "validation"
+                if not has_profile_timeout(observations["logs"], environment):
+                    raise RuntimeError("Logs probe missed a checkout failure caused by a profile timeout")
+                stage = "collection"
             if options.live_active:
                 from .study import run_live_active
 

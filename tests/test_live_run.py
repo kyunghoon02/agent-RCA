@@ -39,10 +39,10 @@ class LiveRunTests(unittest.TestCase):
         self.events.append("recovery")
         return [1.0, 2.0, 3.0]
 
-    def mock_lab(self):
+    def mock_lab(self, error_rate=1.0):
         traffic = SimpleNamespace(alert=lambda *_: {
-            "service": "gateway", "operation": "checkout", "error_rate": 1.0,
-            "latency_ms": 403.0, "request_rate": 4.0,
+            "service": "gateway", "operation": "checkout", "error_rate": error_rate,
+            "latency_ms": 422.0, "request_rate": 4.0,
         })
         patches = patch.multiple(
             run, Traffic=self.fake_scope("traffic", traffic), compose_delay=self.fake_scope("delay"),
@@ -64,7 +64,55 @@ class LiveRunTests(unittest.TestCase):
         self.assertNotIn("lock:stop", self.events)
         self.assertNotIn("delay:stop", self.events)
         self.events.append(tool)
+        if tool == "logs":
+            primary = {"dependency": "db", "error": "LockNotAvailable"}
+            timeout = {"dependency": "profile", "error": "timeout"}
+            return {"services": {"orders": {"errors": [{
+                **primary, "operation": "/checkout", "status": 503, "failures": [primary, timeout],
+            }]}}}
         return {"waits": [{"holder_pid": 42}]} if tool == "locks" else {"services": {}}
+
+    def test_profile_timeout_caps_checkout_latency_below_injected_delay(self):
+        self.mock_lab()
+        self.options.environment = "mono"
+
+        def query(tool, *args):
+            result = self.query(tool, *args)
+            if tool == "logs":
+                result = {"services": {"monolith": {"errors": [{
+                    "operation": "/checkout", "status": 503, "dependency": "profile", "error": "timeout",
+                }]}}}
+            return result
+
+        self.assertTrue(run.run_case(self.options, "profile-delay", query, run.Trial(1, 4, 945)))
+        check, = self.records("private/checks.jsonl")
+        self.assertEqual(check["observed_latency_ms"], 422.0)
+        self.assertEqual(check["profile_delay_ms"], 945)
+
+    def test_profile_delay_rejects_unrelated_checkout_errors_in_both_scenarios(self):
+        self.mock_lab()
+
+        def query(tool, *args):
+            result = self.query(tool, *args)
+            if tool == "logs":
+                result["services"]["orders"]["errors"][0]["failures"][1]["error"] = "http_error"
+            return result
+
+        for scenario in ("profile-delay", "combined"):
+            with self.subTest(scenario=scenario), patch.object(sys, "stderr"):
+                self.events.clear()
+                self.assertFalse(run.run_case(self.options, scenario, query))
+        for check in self.records("private/checks.jsonl"):
+            self.assertEqual(check["failed_stage"], "validation")
+            self.assertIn("profile timeout", check["error"])
+        self.assertFalse((self.output / "cases.jsonl").exists())
+
+    def test_profile_delay_requires_measured_checkout_errors(self):
+        self.mock_lab(error_rate=0.0)
+        with patch.object(sys, "stderr"):
+            self.assertFalse(run.run_case(self.options, "profile-delay", self.query))
+        check, = self.records("private/checks.jsonl")
+        self.assertIn("Expected checkout errors", check["error"])
 
     def test_combined_collects_in_window_and_live_active_before_cleanup(self):
         self.mock_lab()
@@ -77,7 +125,7 @@ class LiveRunTests(unittest.TestCase):
             return fetch("locks")
 
         with patch.dict(sys.modules, {"evaluation.live_lab.study": SimpleNamespace(run_live_active=active)}):
-            self.assertTrue(run.run_case(self.options, "combined", self.query))
+            self.assertTrue(run.run_case(self.options, "combined", self.query, run.Trial(1, 4, 945)))
         self.assertEqual(self.events, [
             "traffic:start", "delay:start", "lock:start", "waiter:42", "waiter:42",
             "locks", "metrics", "logs", "traces", "active", "waiter:42", "locks",
