@@ -34,7 +34,7 @@ from tools.run_discovery import DiscoveryApplication
 SCOPE = DiscoveryScope("test", "monolith-wire", "default")
 SERVICE = "orders"
 ROUTE = "/orders/{id}"
-OPERATIONS = (f"GET {ROUTE}", "func.orders.load", "db.orders.select")
+OPERATIONS = (f"GET {ROUTE}", "func.orders.load", "db.orders.select", "func.orders.audit")
 RAW_PATH = "/orders/private-order-841"
 RAW_URL = f"https://private-orders.example{RAW_PATH}?secret=wire-url-secret"
 RAW_SQL = "SELECT * FROM orders WHERE customer_id = 'wire-sql-secret'"
@@ -43,29 +43,31 @@ RAW_SQL = "SELECT * FROM orders WHERE customer_id = 'wire-sql-secret'"
 def otlp_trace(second):
     trace_id = uuid4().hex
     spans = []
-    for index, (kind, name, attributes) in enumerate((
-        (2, f"GET {RAW_PATH}", {
+    # Millisecond offsets from the same second. Audit finishes after load,
+    # so it owns their shared interval from 6 to 8 ms.
+    for index, (parent, start_ms, end_ms, kind, name, attributes) in enumerate((
+        (None, 1, 11, 2, f"GET {RAW_PATH}", {
             "http.request.method": "GET", "http.route": ROUTE,
             "url.full": RAW_URL, "url.path": RAW_PATH,
         }),
-        (1, "load order", {"discovery.operation": OPERATIONS[1]}),
-        (3, RAW_SQL, {
+        (1, 2, 8, 1, "load order", {"discovery.operation": OPERATIONS[1]}),
+        (2, 3, 5, 3, RAW_SQL, {
             "discovery.operation": OPERATIONS[2], "db.query.text": RAW_SQL,
             "db.statement": RAW_SQL,
         }),
+        (1, 6, 9, 1, "audit order", {"discovery.operation": OPERATIONS[3]}),
     ), start=1):
-        start = second * 1_000_000_000 + index * 1_000_000
         span = {
             "traceId": trace_id, "spanId": f"{index:016x}", "kind": kind, "name": name,
-            "startTimeUnixNano": str(start),
-            "endTimeUnixNano": str(second * 1_000_000_000 + (7 - index) * 1_000_000),
+            "startTimeUnixNano": str(second * 1_000_000_000 + start_ms * 1_000_000),
+            "endTimeUnixNano": str(second * 1_000_000_000 + end_ms * 1_000_000),
             "attributes": [
                 {"key": key, "value": {"stringValue": value}}
                 for key, value in attributes.items()
             ],
         }
-        if index > 1:
-            span["parentSpanId"] = f"{index - 1:016x}"
+        if parent is not None:
+            span["parentSpanId"] = f"{parent:016x}"
         spans.append(span)
     return json.dumps({"resourceSpans": [{
         "resource": {"attributes": [
@@ -138,6 +140,7 @@ class MonolithWireTest(unittest.TestCase):
             "DISCOVERY_LISTEN": f"127.0.0.1:{port}",
             "DISCOVERY_BACKEND_URL": f"http://127.0.0.1:{backend.server_port}",
             "DISCOVERY_FLUSH_SECONDS": "1",
+            "DISCOVERY_CRITICAL_PATH_ENABLED": "1",
         }
         log = tempfile.TemporaryFile(mode="w+b")
         self.addCleanup(log.close)
@@ -172,6 +175,23 @@ class MonolithWireTest(unittest.TestCase):
         except queue.Empty:
             self.fail("No discovery batch reached WSGI\n" + self.collector_log(log))
         self.assertEqual(path, "/v1/discovery/batches")
+        self.assert_no_raw_telemetry(wire_batch.decode())
+        batch = json.loads(wire_batch)
+        self.assertEqual(len(batch["critical_paths"]), 1)
+        critical_path, = batch["critical_paths"]
+        self.assertEqual(critical_path["root_service"], SERVICE)
+        self.assertEqual(critical_path["root_operation"], OPERATIONS[0])
+        self.assertIs(critical_path["error"], False)
+        self.assertIs(critical_path["incomplete"], False)
+        self.assertEqual(critical_path["duration_us"], 10_000)
+        segments = critical_path["segments"]
+        self.assertEqual(sum(segment["duration_us"] for segment in segments), critical_path["duration_us"])
+        self.assertCountEqual(
+            [(segment["service"], segment["operation"], segment["duration_us"]) for segment in segments],
+            [(SERVICE, operation, duration) for operation, duration in zip(
+                OPERATIONS, (3_000, 2_000, 2_000, 3_000),
+            )],
+        )
         self.assertEqual(status, "201 Created")
         with self.assertRaises(queue.Empty):
             deliveries.get(timeout=2)
@@ -180,16 +200,20 @@ class MonolithWireTest(unittest.TestCase):
             rows = connection.execute("SELECT body FROM discovery_batches").fetchall()
         self.assertEqual(len(rows), 1)
         (persisted,), = rows
+        self.assertEqual(persisted["critical_paths"], batch["critical_paths"])
         as_of = datetime.now(timezone.utc)
         graph = repository.graph(SCOPE, as_of)
-        for output in (wire_batch.decode(), json.dumps(persisted), json.dumps(graph, default=str)):
-            for private in (RAW_URL, RAW_PATH, RAW_SQL, "wire-url-secret", "wire-sql-secret"):
-                self.assertFalse(private in output, "Discovery leaked raw telemetry")
+        for output in (json.dumps(persisted), json.dumps(graph, default=str)):
+            self.assert_no_raw_telemetry(output)
         self.assertCountEqual(
             [(api["service"], api["operation"], api["count"]) for api in graph["apis"]],
             [(SERVICE, operation, 1) for operation in OPERATIONS],
         )
-        expected = list(zip(OPERATIONS, OPERATIONS[1:]))
+        expected = [
+            (OPERATIONS[0], OPERATIONS[1]),
+            (OPERATIONS[1], OPERATIONS[2]),
+            (OPERATIONS[0], OPERATIONS[3]),
+        ]
         self.assertCountEqual(
             [tuple(edge[field] for field in (*EDGE_FIELDS, "count", "trace_count"))
              for edge in graph["edges"]],
@@ -226,6 +250,10 @@ class MonolithWireTest(unittest.TestCase):
             [(APIRef(SERVICE, source), APIRef(SERVICE, target)) for source, target in expected],
         )
         self.assertEqual(selected.resource_names, (SERVICE,))
+
+    def assert_no_raw_telemetry(self, output):
+        for private in (RAW_URL, RAW_PATH, RAW_SQL, "wire-url-secret", "wire-sql-secret"):
+            self.assertFalse(private in output, "Discovery leaked raw telemetry")
 
     @staticmethod
     def collector_log(log):
