@@ -111,6 +111,9 @@ services:
     environment:
       <<: *postgres
       AGENT_WORKER_ID: standalone-agent-worker
+      ACTIVE_INVESTIGATION_CONFIG: ${ACTIVE_INVESTIGATION_CONFIG:+/run/agent-rca/investigation.json}
+      ACTIVE_INVESTIGATION_MODEL_ENABLED: ${ACTIVE_INVESTIGATION_MODEL_ENABLED:-false}
+      PROMETHEUS_URL: ${PROMETHEUS_URL:-}
       # Only later Incidents are analysed. A new installation has no older ones.
       AGENT_WORKER_ACTIVATED_AT: "2026-01-01T00:00:00Z"
       AGENT_RCA_MODEL_ENABLED: ${AGENT_RCA_MODEL_ENABLED:-false}
@@ -125,6 +128,13 @@ services:
       KNOWLEDGE_EMBEDDING_MODEL: ${KNOWLEDGE_EMBEDDING_MODEL:-}
       OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://host.docker.internal:11434}
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+    volumes:
+      - type: bind
+        source: ${ACTIVE_INVESTIGATION_CONFIG:-./.env.example}
+        target: /run/agent-rca/investigation.json
+        read_only: true
+        bind:
+          create_host_path: false
     # Reaches the Ollama server of this machine; used only for hybrid retrieval.
     extra_hosts:
       - host.docker.internal:host-gateway
