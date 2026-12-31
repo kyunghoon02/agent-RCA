@@ -119,25 +119,37 @@ def rate(numerator, denominator):
     }
 
 
+def top_three_services(ranked):
+    selected = set()
+    for group in ranked:
+        if len(selected) + len(group) > 3:
+            break
+        selected.update(group)
+    return selected
+
+
 def score(truth, answers, expected_methods=(), *, allow_missing=False):
     methods = set(answers) | set(expected_methods)
     if not methods:
         raise ValueError("no answer methods supplied")
     results = {}
+    total_faulty = sum(bool(actual) for actual in truth.values())
     for method in sorted(methods):
         by_case = answers.get(method, {})
         missing = sorted(truth.keys() - by_case.keys())
         if missing and not allow_missing:
             raise ValueError(f"{method}: missing {len(missing)} case(s): {', '.join(missing)}")
         top1 = top3 = faulty = normal = normal_false_positive = 0
+        faulty_predictions = 0
         wrong_confirmed = confirmed_cases = 0
         measured = {key: [] for key in MEASUREMENTS}
         for case_id, (ranked, confirmed, measurements) in by_case.items():
             actual = truth[case_id]
             if actual:
                 faulty += 1
+                faulty_predictions += bool(ranked)
                 top1 += bool(ranked and actual == ranked[0])
-                top3 += actual <= set().union(*ranked[:3])
+                top3 += actual <= top_three_services(ranked)
             else:
                 normal += 1
                 normal_false_positive += bool(ranked or confirmed)
@@ -147,6 +159,8 @@ def score(truth, answers, expected_methods=(), *, allow_missing=False):
                 measured[key].append(value)
         results[method] = {
             "coverage": rate(len(by_case), len(truth)),
+            "faulty_prediction_coverage": rate(faulty_predictions, total_faulty),
+            "faulty_abstention_count": faulty - faulty_predictions,
             "confirmation_coverage": rate(confirmed_cases, len(by_case)),
             "top1_exact": rate(top1, faulty),
             "top3": rate(top3, faulty),
@@ -165,8 +179,8 @@ def score(truth, answers, expected_methods=(), *, allow_missing=False):
     return {"case_count": len(truth), "methods": results}
 
 
-def route_latency_coverage(cases, aliases, truth):
-    """Count measured request durations independently within each truth cohort."""
+def pooled_route_duration_coverage_by_truth_cohort(cases, aliases, truth):
+    """Count measured durations pooled across cases in each truth cohort."""
     routes = {}
     for public_id, case in cases.items():
         cohort = "faulty" if truth[aliases[public_id]] else "normal"
@@ -174,9 +188,39 @@ def route_latency_coverage(cases, aliases, truth):
             sample = routes.setdefault(request["route"], {"normal": 0, "faulty": 0})
             sample[cohort] += "duration_ms" in request
     return {
-        route: {**sample, "eligible": sample["normal"] >= 5 and sample["faulty"] >= 5}
+        route: {
+            **sample,
+            "both_truth_cohorts_have_at_least_five": min(sample.values()) >= 5,
+        }
         for route, sample in sorted(routes.items())
     }
+
+
+def case_route_duration_coverage(cases, latency_threshold_ms=None):
+    """Count measured requests within each public case and route."""
+    report = {}
+    for case_id, case in sorted(cases.items()):
+        routes = {}
+        for request in case["requests"]:
+            sample = routes.setdefault(request["route"], {"ok": 0, "error": 0})
+            if latency_threshold_ms is not None:
+                sample.setdefault("ok_fast", 0)
+                sample.setdefault("ok_slow", 0)
+            if "duration_ms" not in request:
+                continue
+            outcome = request["outcome"]
+            sample[outcome] += 1
+            if latency_threshold_ms is not None and outcome == "ok":
+                bucket = "ok_slow" if request["duration_ms"] >= latency_threshold_ms else "ok_fast"
+                sample[bucket] += 1
+        for sample in routes.values():
+            sample["ok_and_error_have_at_least_five"] = min(sample["ok"], sample["error"]) >= 5
+            if latency_threshold_ms is not None:
+                sample["ok_fast_and_slow_have_at_least_five"] = (
+                    min(sample["ok_fast"], sample["ok_slow"]) >= 5
+                )
+        report[case_id] = routes
+    return report
 
 
 def main(argv=None):
@@ -184,9 +228,15 @@ def main(argv=None):
         description=__doc__,
         epilog=(
             "Top1 requires an exact first-rank match. Top3 requires every true service "
-            "in the first three rank groups. Both use answered faulty cases. False "
+            "within three service slots, excluding any tie group that crosses the cutoff. "
+            "Both use answered faulty cases. Faulty prediction coverage counts nonempty rankings "
+            "over all faulty cases. Faulty abstentions are submitted empty rankings. False "
             "confirmation uses cases with any confirmation and counts any wrong service. "
-            "Normal false positives count any ranked or confirmed service on answered normal cases."
+            "Normal false positives count any ranked or confirmed service on answered normal cases. "
+            "Pooled route counts describe measured duration availability across truth cohorts. "
+            "Per-case route counts show whether each request cohort has at least five measured durations. "
+            "Example: python tools/score_fault_lab.py --truth truth.jsonl --cases observations.jsonl "
+            "--mcp-answers answers.jsonl --latency-threshold-ms 150"
         ),
     )
     parser.add_argument("--truth", required=True, type=Path)
@@ -195,6 +245,9 @@ def main(argv=None):
     parser.add_argument("--mcp-answers", action="append", default=[], type=Path,
                         help="JSONL with public MCP case IDs, repeatable")
     parser.add_argument("--cases", type=Path, help="same observation file used by the MCP server")
+    parser.add_argument("--latency-threshold-ms", type=float,
+                        help="split measured ok requests per case and route at this threshold "
+                             "(slow at or above the threshold, requires --cases)")
     parser.add_argument("--method", action="append", default=[],
                         help="explicitly expect a method, even if it has no answers")
     parser.add_argument("--allow-missing", action="store_true",
@@ -202,7 +255,11 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.mcp_answers and not args.cases:
         parser.error("--mcp-answers requires --cases")
+    if args.latency_threshold_ms is not None and not args.cases:
+        parser.error("--latency-threshold-ms requires --cases")
     try:
+        if args.latency_threshold_ms is not None:
+            measurement(args.latency_threshold_ms, "--latency-threshold-ms")
         truth = load_truth(args.truth)
         answers = load_answers(args.answers, truth)
         if args.cases:
@@ -216,7 +273,14 @@ def main(argv=None):
             load_answers(args.mcp_answers, truth, aliases, answers)
         report = score(truth, answers, args.method, allow_missing=args.allow_missing)
         if args.cases:
-            report["route_latency_coverage"] = route_latency_coverage(cases, aliases, truth)
+            report["pooled_route_duration_coverage_by_truth_cohort"] = (
+                pooled_route_duration_coverage_by_truth_cohort(cases, aliases, truth)
+            )
+            report["case_route_duration_coverage"] = case_route_duration_coverage(
+                cases, args.latency_threshold_ms
+            )
+            if args.latency_threshold_ms is not None:
+                report["latency_threshold_ms"] = args.latency_threshold_ms
         print(json.dumps(report, ensure_ascii=True, indent=2, allow_nan=False))
     except (OSError, ValueError, OverflowError) as error:
         parser.error(str(error))

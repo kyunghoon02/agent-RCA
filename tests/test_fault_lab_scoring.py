@@ -6,7 +6,13 @@ import unittest
 from pathlib import Path
 
 from tools.fault_lab_mcp import load_observations
-from tools.score_fault_lab import load_answers, load_truth, route_latency_coverage, score
+from tools.score_fault_lab import (
+    case_route_duration_coverage,
+    load_answers,
+    load_truth,
+    pooled_route_duration_coverage_by_truth_cohort,
+    score,
+)
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -89,6 +95,28 @@ class FaultLabTests(unittest.TestCase):
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                 load_answers([self.write("invalid.jsonl", invalid)], {"case": {"a"}})
 
+    def test_top_three_service_slots_and_faulty_abstentions(self):
+        truth = {
+            "wide": {"a", "b", "c", "d"}, "crossing": {"c"},
+            "fits": {"c"}, "empty": {"a"}, "missing": {"a"}, "normal": set(),
+        }
+        path = self.write(
+            "answers.jsonl",
+            self.answer("wide", [["a", "b", "c", "d"]], []),
+            self.answer("crossing", [["a", "b"], ["c", "d"], ["e"]], []),
+            self.answer("fits", [["a"], ["b", "c"]], []),
+            self.answer("empty", [], ["a"]),
+            self.answer("normal", [], []),
+        )
+        report = score(truth, load_answers([path], truth), allow_missing=True)["methods"]["rules"]
+        self.assertEqual(report["top1_exact"]["numerator"], 1)
+        self.assertEqual(report["top3"], {"numerator": 1, "denominator": 4, "value": 0.25})
+        self.assertEqual(report["coverage"]["value"], 5 / 6)
+        self.assertEqual(report["faulty_prediction_coverage"], {
+            "numerator": 3, "denominator": 5, "value": 0.6,
+        })
+        self.assertEqual(report["faulty_abstention_count"], 1)
+
     def test_stdio_protocol_and_offline_alias_scoring(self):
         private_id = "scenario-secret-payments-fault"
         public_request = {
@@ -154,10 +182,13 @@ class FaultLabTests(unittest.TestCase):
         answers = self.write("external.jsonl", self.answer("case-000001", [["backend"]], []))
         process = subprocess.run(
             [sys.executable, str(ROOT / "tools/score_fault_lab.py"), "--truth", str(truth),
-             "--cases", str(cases), "--mcp-answers", str(answers)],
+             "--cases", str(cases), "--mcp-answers", str(answers), "--latency-threshold-ms", "8"],
             capture_output=True, text=True, timeout=10, check=True,
         )
-        self.assertEqual(json.loads(process.stdout)["methods"]["rules"]["top1_exact"]["value"], 1)
+        report = json.loads(process.stdout)
+        self.assertEqual(report["methods"]["rules"]["top1_exact"]["value"], 1)
+        self.assertEqual(report["latency_threshold_ms"], 8)
+        self.assertEqual(report["case_route_duration_coverage"]["case-000001"]["GET /example"]["error"], 1)
 
     def test_observation_ids_do_not_depend_on_label_or_input_order(self):
         def case(case_id, route):
@@ -179,12 +210,39 @@ class FaultLabTests(unittest.TestCase):
             "public-normal": {"requests": [enough] * 5 + [short] * 5},
             "public-fault": {"requests": [enough] * 5 + [short] * 4 + [{"route": "/short"}]},
         }
-        report = route_latency_coverage(
+        report = pooled_route_duration_coverage_by_truth_cohort(
             cases, {"public-normal": "normal", "public-fault": "fault"},
             {"normal": set(), "fault": {"backend"}},
         )
-        self.assertEqual(report["/enough"], {"normal": 5, "faulty": 5, "eligible": True})
-        self.assertEqual(report["/short"], {"normal": 5, "faulty": 4, "eligible": False})
+        self.assertEqual(report["/enough"], {
+            "normal": 5, "faulty": 5, "both_truth_cohorts_have_at_least_five": True,
+        })
+        self.assertEqual(report["/short"], {
+            "normal": 5, "faulty": 4, "both_truth_cohorts_have_at_least_five": False,
+        })
+
+    def test_case_route_cohorts_use_measured_requests_and_inclusive_threshold(self):
+        fast = {"route": "/a", "outcome": "ok", "duration_ms": 4}
+        slow = {**fast, "duration_ms": 5}
+        error = {**slow, "outcome": "error"}
+        unmeasured_error = {"route": "/a", "outcome": "error"}
+        cases = {
+            "one": {"requests": [fast] * 5 + [slow] * 5 + [error] * 4 + [unmeasured_error]},
+            "two": {"requests": [slow] * 5 + [error] * 5},
+            "three": {"requests": [fast] * 5 + [{**slow, "route": "/b"}] * 5},
+        }
+        report = case_route_duration_coverage(cases, 5)
+        self.assertEqual(report["one"]["/a"], {
+            "ok": 10, "error": 4, "ok_fast": 5, "ok_slow": 5,
+            "ok_and_error_have_at_least_five": False,
+            "ok_fast_and_slow_have_at_least_five": True,
+        })
+        self.assertTrue(report["two"]["/a"]["ok_and_error_have_at_least_five"])
+        self.assertFalse(report["two"]["/a"]["ok_fast_and_slow_have_at_least_five"])
+        self.assertFalse(report["three"]["/a"]["ok_fast_and_slow_have_at_least_five"])
+        self.assertEqual(case_route_duration_coverage(cases)["two"]["/a"], {
+            "ok": 5, "error": 5, "ok_and_error_have_at_least_five": True,
+        })
 
 
 if __name__ == "__main__":
