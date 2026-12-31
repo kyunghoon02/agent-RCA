@@ -11,6 +11,40 @@ Kubernetes 없이 Docker Compose로 Agent-RCA를 한 PC에서 실행한다. 대�
 
 Prometheus와 Alertmanager는 이 구성에 들어 있지 않다. 대상 서비스 쪽에 이미 있는 것을 쓴다.
 
+## CLI로 연결 준비하기
+
+저장소 루트에서 Python 3.12 가상 환경을 활성화하고 `python -m pip install -r requirements.txt`로
+의존성을 설치한다. 로컬 실행에는 Docker Compose v2가 필요하다. 아래는 Linux 예시다.
+Windows PowerShell에서는 `./agent-rca` 대신 `.\agent-rca.cmd`를 쓴다.
+
+```sh
+./agent-rca init --namespace shop --service checkout --operation place-order --alertname CheckoutSlow
+./agent-rca discover --json
+./agent-rca doctor
+./agent-rca start --dry-run
+./agent-rca start
+```
+
+1. `init`은 새 디렉터리 `.agent-rca`에 어댑터, 접속 정보와 로컬 실행용 자격 증명을 만든다.
+   기존 디렉터리는 덮어쓰지 않는다. 여러 프로젝트를 연결할 때는 모든 명령에 같은
+   `--project-dir`을 지정하고 프로젝트마다 다른 `--webhook-port`와 `--viewer-port`로 초기화한다.
+   생성된 `.env`는 공유하지 않는다.
+2. `discover`로 Prometheus에서 관측한 지표와 라벨을 확인한 뒤 `adapter.yaml`을 맞춘다.
+   예시는 `app_operation_duration_seconds` 히스토그램을 사용한다. 여러 클러스터가 같은
+   Prometheus를 쓰면 초기화할 때 `--cluster`와 `--cluster-label`을 지정한다.
+   기존 Viewer API를 `--viewer-url`로 지정하면 관측한 호출 경로도 조회한다.
+3. `doctor`는 호스트에서 어댑터와 계측 범위, Docker 접근 권한을 점검한다. 기본 Prometheus
+   주소는 `http://localhost:9090`이다. 호스트와 컨테이너에서 주소가 다르면 초기화할 때
+   `--prometheus-url`과 `--runtime-prometheus-url`을 따로 지정한다.
+   CLI 조회용 `AGENT_RCA_PROMETHEUS_READ_TOKEN`과 `AGENT_RCA_VIEWER_READ_TOKEN`은
+   워커에 전달되지 않는다.
+4. `start --dry-run`은 사전 검사 후 실행할 명령을 보여준다. `start`는 검사에 통과하면
+   로컬 Compose를 시작한다. 실제 경보를 받으려면 Alertmanager가 이 프로젝트의 Webhook으로
+   요청을 보내도록 아래 절차에 따라 설정한다.
+
+각 명령은 `--json` 출력을 지원한다. 종료 코드 0은 성공, 1은 검사 또는 실행 실패,
+2는 인자 오류다.
+
 ## 무엇이 달라지는가
 
 `INCIDENT_WORKER_KUBERNETES_ENABLED=false`가 cluster에 의존하는 수집을 모두 끈다. 기본값은

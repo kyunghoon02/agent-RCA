@@ -46,3 +46,42 @@ The scenarios are synthetic, the timings depend on the machine, and the controls
 $env:RUN_FAULT_LAB_DOCKER = '1'
 python -m unittest discover -s tests -p test_fault_lab.py
 ```
+
+## Compare predictions
+
+Run from the repository root with the project dependencies installed. Set
+`$lab` to the output directory from the run above. Use a new output directory
+for each comparison. The runner starts an isolated PostgreSQL instance,
+freezes a synthetic review history, writes predictions, then reads the labels.
+
+```powershell
+$env:PYTHONPATH = 'src'
+python tools/run_fault_lab_comparison.py --cases "$lab/cases.jsonl" --truth "$lab/truth.jsonl" --output-dir "$lab/comparison" --latency-threshold-ms 150
+```
+
+The baseline counts matching symptoms per service. The request comparison
+uses the same observations and compares errors and service self time within
+each route. The memory variant uses prior reviews to break supported ties.
+The lab measures these ranking methods on a small controlled workload.
+It does not measure the full production alert pipeline or model inference.
+
+For a separate MCP client, launch `python tools/fault_lab_mcp.py --cases cases.jsonl`
+over stdio. Give it only the observation file. Use `list_cases` and `get_case`
+to produce one JSONL row per public case ID. An empty ranking records abstention.
+
+```json
+{"case_id":"<public ID>","method":"external","ranked_services":[["db","cache"],["app"]],"confirmed_services":[]}
+```
+
+Pass the original observations, private labels and predictions to the offline scorer.
+Record elapsed time, tokens and charges only when measured.
+
+```powershell
+python tools/score_fault_lab.py --cases "$lab/cases.jsonl" --truth "$lab/truth.jsonl" --answers "$lab/comparison/predictions.jsonl" --mcp-answers external.jsonl --latency-threshold-ms 150
+```
+
+Top 1 requires an exact match of the leading service set. Top 3 excludes
+a tied group that would extend past three services. The normal controls
+have their own false-positive rate. Missing answers fail the comparison
+by default. A method that never confirms a cause has no measurable false
+confirmation rate.

@@ -53,6 +53,8 @@ Choose a starting point based on what you want to investigate.
 
 | Goal | What you need | Guide |
 | --- | --- | --- |
+| Try 15 controlled scenarios locally | Docker Compose and Python | [Fault lab and scoring](evaluation/fault_lab/README.md) |
+| Check a project's monitoring coverage | Python and access to Prometheus | [Setup CLI](platform/standalone/README.md#cli로-연결-준비하기) |
 | Connect a service running on a VM or laptop | Docker Compose, existing Prometheus and Alertmanager instances | [Standalone runtime](platform/standalone/README.md) |
 | Investigate error rates or p95 latency | A YAML adapter defining the service metrics, call paths and alerts | [Service adapter examples](config/examples/README.md) |
 | Discover call paths from traffic | OpenTelemetry spans and a configured service scope | [Call path discovery](platform/standalone/README.md#opentelemetry-호출-경로-수집) |
