@@ -302,9 +302,9 @@ def _active(alert, environment, fetch, *, budget, tool=None):
     These are zero-reference checks, without a measured historical baseline.
     Log error counts remain unmapped to the gate's rate-based hypotheses.
     Trace error rate represents the highest observed rate on the request path.
-    Database measurements retain a database subject because the snapshot does
-    not identify the owning service. The shared timestamp denotes probe input
-    assembly, not backend event time.
+    Database measurements retain the database subject. The lab's database
+    service is db. The shared timestamp denotes probe input assembly, not
+    backend event time.
     """
     from .history import lookup_ready
 
@@ -382,6 +382,8 @@ def _active(alert, environment, fetch, *, budget, tool=None):
                                 "keys": [keys[tool]]})
         if tool in keys else None,
     )
+    attribution = result.get("attribution", {})
+    resource_services = {service: service, "database": "db"}
     return {
         "ranking": ranking, "memory": history, "observations": observations,
         "calls": calls, "call_count": len(calls),
@@ -392,6 +394,14 @@ def _active(alert, environment, fetch, *, budget, tool=None):
             ],
             "steps": [{field: step[field] for field in ("key", "outcome")} for step in result["steps"]],
             "findings": result["findings"], "stop_reason": result["stop_reason"],
+            "attribution": {
+                "investigated_service": service,
+                "affected_services": [alert["service"]],
+                "cause_candidates": [
+                    {**candidate, "resource_service": resource_services.get(candidate["resource"])}
+                    for candidate in attribution.get("cause_candidates", ())
+                ],
+            },
         },
     }
 

@@ -14,6 +14,7 @@ from datetime import datetime
 from threading import Thread
 from typing import TYPE_CHECKING
 
+from .finding_attribution import attribute_findings
 from .hypothesis_discrimination import choose_discriminating_probe, is_independent_probe
 from .model_crosscheck import HypothesisCrosscheck
 from .probe_priority import ProbePriority
@@ -567,10 +568,14 @@ def investigate(
             if finding["level"] in {"confirmed", "highly_likely"} else finding
             for finding in findings
         ]
+    observations = list(by_id.values())
     result = {
         "findings": findings,
+        "attribution": attribute_findings(
+            findings, observations, service=service, start=start, end=end,
+        ),
         "proposals": proposals,
-        "observations": list(by_id.values()),
+        "observations": observations,
         "probe_keys": probe_keys,
         "rounds": rounds,
         "steps": steps,
