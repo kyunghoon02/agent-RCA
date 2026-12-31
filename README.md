@@ -15,35 +15,20 @@
 
 Agent RCA turns Prometheus alerts into incident reports for services running on Docker, VMs or Kubernetes. It follows calls across services, compares each hop with its baseline and links conclusions to the observations that support them.
 
-![Viewer report for a checkout container killed after hitting its memory limit](assets/viewer-rca-conclusive.png)
+![Checkout report showing the missing ConfigMap and the next recovery check](assets/viewer-rca-conclusive.png)
 
-**Why did checkout restart?** In this controlled GCP run, Kubernetes, Prometheus and Loki all pointed to the same container. The report confirms an out-of-memory kill. Whether the application leaked memory remains open.
+**Why did checkout stop serving requests?** In this local Viewer demo, revision 8 of `checkoutservice` referenced a ConfigMap named `checkout-settings` that did not exist. Kubernetes could not start the containers, leaving zero available replicas.
 
 <details>
-<summary>Inspect the three signals and a case where the agent withheld a diagnosis</summary>
+<summary>See the evidence behind the diagnosis and a second case where the cause remains open</summary>
 
-Select **Cited by Report** to see what supports that conclusion. Three signals
-point to the same Pod UID in the same time window.
+In **Evidence**, select **Cited by Report** to see the five observations the report used. They connect the deployment change to the Pod’s `CreateContainerConfigError` and the missing ConfigMap.
 
-| Source | Observation |
-| --- | --- |
-| Kubernetes | The container terminated with `OOMKilled` and exit code 137. |
-| Prometheus | The restart counter increased by one. |
-| Loki | The kernel logged a cgroup OOM event. |
+![Five cited observations grouped by Deployment, Pod and ConfigMap](assets/viewer-evidence-traceability.png)
 
-![Evidence cited by the OOM report, filtered to the affected pod](assets/viewer-evidence-traceability.png)
+In a second demo, the error rate for `POST /cart/checkout` rose from 0.2% to 11%. The report shows `ABSTAIN` and identifies what to check next. The team needs traces from the incident window and frontend logs to test whether a dependency failed.
 
-### When the evidence is insufficient
-
-In a separate control run, an evaluation alert started an investigation
-without an injected fault. No registered cause met its proof requirements.
-The Viewer shows `ABSTAIN` and lists the missing evidence. The investigation
-completed successfully.
-
-![Control run showing an abstention and unmet proof requirements](assets/viewer-abstain.png)
-
-These are saved captures from a controlled GCP deployment. Identifiers have
-been masked or replaced. The deployment has since been torn down.
+![Checkout error spike with an unresolved hypothesis and the missing trace and log evidence](assets/viewer-abstain.png)
 
 </details>
 
