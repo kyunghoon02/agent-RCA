@@ -222,21 +222,19 @@ class ActiveInvestigationWireTests(unittest.TestCase):
             finding for finding in raw["findings"]
             if finding["family"] == "dependency" and finding["subject"] == SUBJECT
         ]
+        self.assertEqual(dependency["role"], "upstream")
         self.assertEqual(dependency["level"], "suspected")
-        support_ids = dependency["support_ids"]
-        self.assertEqual(
-            set(support_ids), {row["evidence_id"] for row in raw["observations"]}
-        )
-        expected_status = "inconclusive"
-        expected_candidates = []
-        if dependency["role"] == "direct":
-            expected_status = "suspected"
-            expected_candidates = [{
-                "resource": SUBJECT,
-                "family": "dependency",
-                "level": "suspected",
-                "support_ids": support_ids,
-            }]
+        (performance,) = [
+            finding for finding in raw["findings"]
+            if finding["family"] == "performance" and finding["role"] == "direct"
+        ]
+        self.assertEqual(performance["subject"], SUBJECT)
+        self.assertEqual(performance["level"], "suspected")
+        support_ids = performance["support_ids"]
+        observation_ids = {row["evidence_id"] for row in raw["observations"]}
+        self.assertEqual(len(observation_ids), 2)
+        self.assertCountEqual(dependency["support_ids"], observation_ids)
+        self.assertCountEqual(support_ids, observation_ids)
 
         after = self.get_viewer_json(url, token)
         self.assertEqual(after["reports"], before["reports"])
@@ -250,8 +248,13 @@ class ActiveInvestigationWireTests(unittest.TestCase):
             self.assertIn("analysis_update", after.keys())
             self.assertEqual(after["analysis_update"], {
                 "report_id": report_id,
-                "status": expected_status,
-                "cause_candidates": expected_candidates,
+                "status": "suspected",
+                "cause_candidates": [{
+                    "resource": SUBJECT,
+                    "family": "performance",
+                    "level": "suspected",
+                    "support_ids": support_ids,
+                }],
                 "stop_reason": "probes_exhausted",
             })
 
