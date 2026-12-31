@@ -19,6 +19,11 @@ _AT = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}"
 _HEX_IDS = {"trace_id": re.compile(r"[0-9a-f]{32}"), "span_id": re.compile(r"[0-9a-f]{16}")}
 _COUNT_FIELDS = {"sample_count", "baseline_count", "timestamp_ns"}
 _NUMBER_FIELDS = {"duration_ms", "value", "baseline"}
+# Normalized classifications emitted by the deep Loki probe.
+_DEEP_ERROR_CLASSES = frozenset({
+    "connection_refused", "connection_reset", "deadline_exceeded", "dns_failure",
+    "permission_denied", "resource_exhausted", "timeout", "unavailable",
+})
 _CATEGORIES = {
     "kind": frozenset({
         "metric", "log", "trace", "prometheus", "loki", "tempo", "path", "exception",
@@ -26,13 +31,13 @@ _CATEGORIES = {
         "docker", "kubernetes", "postgresql",
     }),
     "aggregation": frozenset({"min", "max", "p95", "count", "sum", "avg", "mean"}),
-    "exception_type": frozenset({
+    "exception_type": _DEEP_ERROR_CLASSES | frozenset({
         "TimeoutError", "ConnectionError", "ConnectionRefusedError", "ConnectionResetError",
         "ValueError", "TypeError", "KeyError", "RuntimeError", "TimeoutException",
         "SocketTimeoutException", "SQLException", "IOException", "NullPointerException",
         "IllegalArgumentException", "IllegalStateException", "OutOfMemoryError",
     }),
-    "error_code": frozenset({
+    "error_code": _DEEP_ERROR_CLASSES | frozenset({
         "OK", "ERROR", "UNSET", "TIMEOUT", "DEADLINE_EXCEEDED", "UNAVAILABLE",
         "RESOURCE_EXHAUSTED", "INTERNAL", "CANCELLED", "ECONNRESET", "ETIMEDOUT",
         "ECONNREFUSED", "EPIPE", "40001", "40P01", "23505",
@@ -41,7 +46,7 @@ _CATEGORIES = {
         "GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "CONNECT",
         "SELECT", "INSERT", "UPDATE", "COMMIT", "ROLLBACK",
     }),
-    "reason": frozenset({
+    "reason": _DEEP_ERROR_CLASSES | frozenset({
         "error", "timeout", "ok", "success", "incident", "baseline", "increase",
         "new_exception", "new_frame", "p95_increase", "unavailable", "truncated",
     }),
@@ -95,6 +100,12 @@ def _safe_value(key, value, observation):
         return value in (observation["subject"], observation["signal"]) and bool(_LABEL.fullmatch(value))
     if key == "signal":
         return value == observation["signal"] and bool(_LABEL.fullmatch(value))
+    if (
+        key == "operation" and observation["source"] == "tempo"
+        and observation["signal"] == "deep_span_p95_ms_increase"
+        and value == observation["subject"] and _LABEL.fullmatch(value)
+    ):
+        return True
     if key in _HEX_IDS:
         return bool(_HEX_IDS[key].fullmatch(value)) and value.strip("0") != ""
     if key == "at" and _AT.fullmatch(value):
