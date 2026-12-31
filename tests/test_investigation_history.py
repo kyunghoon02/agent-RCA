@@ -132,3 +132,123 @@ class InvestigationHistoryTests(unittest.TestCase):
         self.memory.retract(older_id, expected_revision=1, actor="operator", reason="Wrong case")
         self.assertEqual(self.hints(), ["db:errors", *remaining[:15]])
         self.assertIsNotNone(self.history.get(older_id))
+
+    def proposal_case(
+        self, number, *, scope=None, level="likely", family="open", verdict="RECOVERED",
+        reviewed=True, memory_changes=None,
+    ):
+        from psycopg.types.json import Jsonb
+
+        title = f"Pool contention hypothesis {number}"
+        memory = case(number, **({"confirmed_cause": title if reviewed else "Another cause"}
+                                | (memory_changes or {})))
+        incident_id = memory["incident_id"]
+        self.memory.record(memory)
+        proposal = {
+            "title": title,
+            "subject": "db",
+            "checks": [{"key": "db:latency", "expect": "rise", "role": "support",
+                        "details": "internal evidence"}],
+            "details": "internal hypothesis notes",
+        }
+        self.history.save(
+            incident_id=incident_id, **(SCOPE | (scope or {})),
+            result={"proposals": [proposal], "findings": [
+                {"family": family, "level": level, "title": title},
+            ]},
+        )
+        if verdict is None:
+            return incident_id
+        with self.connect() as connection:
+            connection.execute(
+                """INSERT INTO incidents VALUES
+                   (%s, %s, 'RESOLVED', now(), now(), now(), '{}')""",
+                (incident_id, incident_id),
+            )
+            connection.execute(
+                """INSERT INTO recovery_actions
+                   (action_id, incident_id, performed_at, recorded_at, document)
+                   VALUES (%s, %s, now(), now(), '{}')""",
+                (incident_id, incident_id),
+            )
+            connection.execute(
+                """INSERT INTO recovery_verifications (action_id, state, available_at, completed_at)
+                   VALUES (%s, 'COMPLETED', now(), now())""",
+                (incident_id,),
+            )
+            connection.execute(
+                """INSERT INTO recovery_checks (action_id, checked_at, verdict, document)
+                   VALUES (%s, now(), %s, %s)""",
+                (incident_id, verdict, Jsonb({"entrypoint": SCOPE})),
+            )
+        return incident_id
+
+    def proposals(self, incident_id="current", *, before=None):
+        return self.history.prior_proposals(
+            incident_id=incident_id, **SCOPE,
+            before=before or datetime.now(timezone.utc) + timedelta(minutes=1),
+        )
+
+    def test_prior_proposals_require_reviewed_matching_open_finding_and_verified_recovery(self):
+        accepted = self.proposal_case(1)
+        excluded = [
+            {"scope": {field: "other"}} for field in SCOPE
+        ] + [
+            {"reviewed": False}, {"level": "rejected"}, {"level": "unknown"},
+            {"family": "dependency"}, {"verdict": None}, {"verdict": "NOT_RECOVERED"},
+            {"memory_changes": {"namespace": "other"}},
+            {"memory_changes": {"outcome": "unresolved"}},
+            {"memory_changes": {"review_status": "draft"}},
+        ]
+        for number, changes in enumerate(excluded, start=2):
+            with self.subTest(changes=changes):
+                self.proposal_case(number, **changes)
+        self.assertEqual(self.proposals(), [{
+            "title": "Pool contention hypothesis 1",
+            "subject": "db",
+            "checks": [{"key": "db:latency", "expect": "rise", "role": "support"}],
+        }])
+        self.assertEqual(self.proposals(accepted), [])
+
+    def test_prior_proposals_honor_cutoff_and_current_withdrawals(self):
+        accepted = self.proposal_case(1)
+        with self.connect() as connection:
+            completed_at = connection.execute(
+                "SELECT completed_at FROM recovery_verifications WHERE action_id = %s",
+                (accepted,),
+            ).fetchone()[0]
+        self.assertEqual(self.proposals(before=completed_at), [])
+        self.assertEqual(len(self.proposals(before=completed_at + timedelta(microseconds=1))), 1)
+        with self.connect() as connection:
+            connection.execute(
+                "UPDATE incident_memories SET reviewed_at = %s WHERE incident_id = %s",
+                (completed_at + timedelta(seconds=1), accepted),
+            )
+        self.assertEqual(self.proposals(before=completed_at + timedelta(microseconds=1)), [])
+        self.memory.retract(accepted, expected_revision=1, actor="operator", reason="Wrong case")
+        self.assertEqual(self.proposals(), [])
+
+        cancelled = self.proposal_case(2)
+        with self.connect() as connection:
+            connection.execute(
+                "UPDATE recovery_verifications SET state = 'CANCELLED' WHERE action_id = %s",
+                (cancelled,),
+            )
+        self.assertEqual(self.proposals(), [])
+
+        retracted = self.proposal_case(3)
+        with self.connect() as connection:
+            connection.execute(
+                """UPDATE recovery_actions SET retracted_at = now(), retracted_by = 'operator',
+                   retraction_reason = 'Wrong action' WHERE action_id = %s""",
+                (retracted,),
+            )
+        self.assertEqual(self.proposals(), [])
+
+    def test_prior_proposals_return_at_most_three_in_newest_case_order(self):
+        for number in range(1, 5):
+            self.proposal_case(number)
+        self.assertEqual(
+            [proposal["title"] for proposal in self.proposals()],
+            [f"Pool contention hypothesis {number}" for number in (4, 3, 2)],
+        )
