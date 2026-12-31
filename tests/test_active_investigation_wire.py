@@ -181,7 +181,81 @@ class ActiveInvestigationWireTests(unittest.TestCase):
         self.assertEqual(result["stop_reason"], "probes_exhausted")
         self.assert_viewer_investigation(incident["incident_id"], result)
 
-    def assert_viewer_investigation(self, incident_id, result):
+    def test_incident_detail_updates_after_the_initial_report_is_stored(self):
+        pipeline = sli.SLIRCAPipelineTests()
+        pipeline.setUp()
+        telemetry = sli.healthy_telemetry()
+        telemetry[SERVICE, "latency"] = sli.step(120.0, 1000.0)
+        report = pipeline.report_for(
+            telemetry, sli.LATENCY_ALERT, environment=SCOPE["environment"]
+        )
+        incident_id = pipeline.incident_id
+        report_id = report["report_id"]
+        context = pipeline.incidents.get_context(report["context_id"])
+        markdown = pipeline.incidents.get_report_markdown(report_id)
+        incident = pipeline.incidents.get(incident_id)
+        incident["window"]["incident_end"] = format_time(
+            sli.FIRED_AT + timedelta(seconds=WINDOW_SECONDS)
+        )
+
+        repository = PostgreSQLIncidentRepository(self.connect)
+        repository.create_or_get_by_deduplication_key(incident)
+        repository.store_evidence(incident_id, pipeline.incidents.list_evidence(incident_id))
+        repository.store_context(context)
+        repository.store_report(report, markdown)
+
+        base_url, token = self.start_viewer()
+        url = f"{base_url}/api/v1/incidents/{incident_id}"
+        before = self.get_viewer_json(url, token)
+        self.assertNotIn("analysis_update", before)
+        self.assertEqual(before["contexts"], [context])
+        (initial_report,) = before["reports"]
+        self.assertEqual(initial_report["report"], report)
+        self.assertEqual(initial_report["markdown"], markdown)
+
+        follow_up = self.configure_investigation()
+        self.assertIsNotNone(follow_up)
+        follow_up(repository.get(incident_id), repository.get_report(report_id))
+        raw = self.history.get(incident_id)
+        self.assertIsNotNone(raw)
+        (dependency,) = [
+            finding for finding in raw["findings"]
+            if finding["family"] == "dependency" and finding["subject"] == SUBJECT
+        ]
+        self.assertEqual(dependency["level"], "suspected")
+        support_ids = dependency["support_ids"]
+        self.assertEqual(
+            set(support_ids), {row["evidence_id"] for row in raw["observations"]}
+        )
+        expected_status = "inconclusive"
+        expected_candidates = []
+        if dependency["role"] == "direct":
+            expected_status = "suspected"
+            expected_candidates = [{
+                "resource": SUBJECT,
+                "family": "dependency",
+                "level": "suspected",
+                "support_ids": support_ids,
+            }]
+
+        after = self.get_viewer_json(url, token)
+        self.assertEqual(after["reports"], before["reports"])
+        self.assertEqual(after["contexts"], before["contexts"])
+        self.assertEqual(repository.get_report(report_id), report)
+        self.assertEqual(repository.get_report_markdown(report_id), markdown)
+        with self.subTest("raw investigation references the initial report"):
+            self.assertIn("source_report_id", raw.keys())
+            self.assertEqual(raw["source_report_id"], report_id)
+        with self.subTest("detail exposes the latest assessment"):
+            self.assertIn("analysis_update", after.keys())
+            self.assertEqual(after["analysis_update"], {
+                "report_id": report_id,
+                "status": expected_status,
+                "cause_candidates": expected_candidates,
+                "stop_reason": "probes_exhausted",
+            })
+
+    def start_viewer(self):
         token = f"wire-viewer-{uuid4().hex}"
         config = ViewerRuntimeConfig(
             bearer_token=token, max_response_bytes=1024 * 1024,
@@ -206,7 +280,17 @@ class ActiveInvestigationWireTests(unittest.TestCase):
         worker.start()
         self.addCleanup(worker.join, 5)
         self.addCleanup(server.shutdown)
-        url = f"http://127.0.0.1:{server.server_port}/api/v1/incidents/{incident_id}/investigation"
+        return f"http://127.0.0.1:{server.server_port}", token
+
+    def get_viewer_json(self, url, token):
+        request = Request(url, headers={"Authorization": f"Bearer {token}"})
+        with urlopen(request, timeout=5) as response:
+            self.assertEqual(response.status, HTTPStatus.OK)
+            return json.load(response)
+
+    def assert_viewer_investigation(self, incident_id, result):
+        base_url, token = self.start_viewer()
+        url = f"{base_url}/api/v1/incidents/{incident_id}/investigation"
 
         with self.assertRaises(HTTPError) as denied:
             urlopen(url, timeout=5)
@@ -214,10 +298,7 @@ class ActiveInvestigationWireTests(unittest.TestCase):
             self.assertEqual(response.code, HTTPStatus.UNAUTHORIZED)
             self.assertEqual(json.load(response)["error"]["code"], "UNAUTHORIZED")
 
-        request = Request(url, headers={"Authorization": f"Bearer {token}"})
-        with urlopen(request, timeout=5) as response:
-            self.assertEqual(response.status, HTTPStatus.OK)
-            payload = json.load(response)
+        payload = self.get_viewer_json(url, token)
         expected_investigation = {
             "findings": result["findings"],
             "observations": result["observations"],
