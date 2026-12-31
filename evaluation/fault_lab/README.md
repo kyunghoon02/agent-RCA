@@ -1,0 +1,48 @@
+# Local fault lab
+
+Run from the repository root with Python 3.12 and Docker Compose. The host runner uses the Python standard library. It manages a uniquely named Compose project with an internal network, no published ports, no Docker socket, and CPU, memory and PID limits.
+
+```powershell
+python -m evaluation.fault_lab.run --output ./fault-lab-run
+```
+
+After the images have been fetched and built, the same experiment runs offline.
+
+```powershell
+python -m evaluation.fault_lab.run --offline --output ./fault-lab-offline
+```
+
+Use a new output directory for each run. The runner prints a JSON summary to stdout and sends Docker logs to stderr. It checks the intended fault effect and three healthy recovery requests per case, then tears down its own Compose project. If the runner is forcibly killed, use the project name from its Compose output for manual cleanup.
+
+```powershell
+docker compose -f evaluation/fault_lab/compose.yaml -p <printed-project-name> down --volumes
+```
+
+## Data contract
+
+- `cases.jsonl` contains 24 requests per case on the same `/checkout` route. Each case has `case_id` and `requests`. Each request has `outcome`, `route`, client-observed `duration_ms`, and `spans`. Spans carry `service`, `duration_ms`, `self_ms`, and `error`. Self time excludes measured child spans. Leaf self time equals its span duration. Requests reaching the response-building stage include the observed `cache_hit` boolean. The `app` span includes child spans.
+- `truth.jsonl` contains `case_id`, root `services`, and `cause`. Keep this file separate from analyzer input. Controls have empty `services`.
+- Controls and fault cases use the same request IDs and two concurrent clients. Recovery requests are checked but omitted from the evaluation input.
+
+## Injections
+
+| Case | Mechanism |
+| --- | --- |
+| Normal and unrelated deploy | Real HTTP traffic before and after recreating the independent service at a new revision. The runner verifies its container ID and reported version. |
+| DB delay and lock | PostgreSQL executes `pg_sleep` or waits behind a real row lock until its lock timeout. |
+| DB pool exhaustion | The app reserves both real PostgreSQL connections, so requests time out acquiring a connection. |
+| Network delay and loss | The dependency delays its HTTP response or closes the connection before responding. These are application-layer simulations of network conditions. |
+| DNS failure | The dependency invokes the container resolver for a reserved `.invalid` name and returns the resulting resolution failure. |
+| App exception | The checkout handler raises an exception. |
+| Memory growth | The app retains up to eight 1 MiB allocations and rejects further allocations with an application-level limit. No container OOM is induced. |
+| Thread saturation | Two tasks occupy the app worker pool while checkout work times out in its queue. |
+| Cache latency and misses | A Redis blocking read waits for an absent item, or Redis serves actual GET misses on a cold key. The app simulates response rebuilding time on a miss. |
+| Version regression | A selectable checkout v2 code path rejects half the valid request IDs. This simulates a faulty version within the lab image. |
+| Compound | Redis blocking read and PostgreSQL query delay occur on the same checkout request. |
+
+The scenarios are synthetic, the timings depend on the machine, and the controls measure post-deploy traffic. An opt-in integration test runs the same Compose workflow with locally cached images.
+
+```powershell
+$env:RUN_FAULT_LAB_DOCKER = '1'
+python -m pytest tests/test_fault_lab.py
+```
