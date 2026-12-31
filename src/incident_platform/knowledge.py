@@ -23,6 +23,7 @@ import yaml
 from .contracts import validate_contract
 from .errors import ContractViolation, KnowledgeRepositoryError
 from .evidence import format_time, parse_time
+from .relevance import assess
 from .stategraph import stable_graph_id
 
 
@@ -479,6 +480,7 @@ class BoundedKnowledgeRetriever:
         stale_matches = 0
         localized_keys = set(query["localized_entity_keys"])
         context_time = parse_time(context["frozen_at"], "Context.frozen_at")
+        query_text = " ".join(query["query_terms"])
         for scanned, document in enumerate(documents, start=1):
             if self._monotonic() > deadline:
                 return self._run(
@@ -523,6 +525,19 @@ class BoundedKnowledgeRetriever:
                     stale_matches += 1
                 self._increment(excluded, "expired")
                 continue
+            if metadata["document_type"] == PAST_INCIDENT_TYPE:
+                relevance = assess(
+                    query_text,
+                    document.content,
+                    service=metadata["past_incident"]["service"],
+                    verified=True,
+                )
+                if relevance.decision != "accept":
+                    self._increment(excluded, f"past_incident_relevance_{relevance.decision}")
+                    continue
+                # The gate recognizes patterns across spelling and language, so
+                # an accepted case can enter lexical ranking without a literal hit.
+                lexical_score = max(lexical_score, 1)
             entity_score = sum(
                 self._entity_key_weight(key) for key in matched_keys
             )
@@ -601,7 +616,7 @@ class BoundedKnowledgeRetriever:
         neighbours: Tuple[str, ...] = ()
         if self._retrieval_method != LEXICAL_METHOD:
             try:
-                # Without this a case that shares no word would never be ranked.
+                # Semantic retrieval can nominate candidates that share no words.
                 neighbours = self._past_incidents.semantic_neighbours(
                     " ".join(query["query_terms"]), scope=scope, limit=max(1, limit // 2)
                 )

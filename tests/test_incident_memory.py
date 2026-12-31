@@ -362,16 +362,28 @@ class SLIReportTests(pipeline.SLIRCAPipelineTests):
 
     def setUp(self):
         super().setUp()
-        self.localized = self.localize(
-            pipeline.failing("payments", "orders", "storefront"), pipeline.ERROR_ALERT
-        )
-        self.record = case(
+        payload = pipeline.alert_payload(pipeline.ERROR_ALERT)
+        payload["alerts"][0]["annotations"]["summary"] = "HTTP 5xx responses for POST /orders"
+        with patch.object(pipeline, "alert_payload", return_value=payload):
+            self.localized = self.localize(
+                pipeline.failing("payments", "orders", "storefront"), pipeline.ERROR_ALERT
+            )
+        self.latency_record = case(
             cluster_id="bookstore-prod",
             namespace="bookstore",
             service="storefront",
             occurred_at="2026-11-03T02:10:00Z",
             reviewed_at="2026-11-04T01:00:00Z",
         )
+        self.record = {
+            **self.latency_record,
+            "title": "Order submissions returned HTTP 503",
+            "symptoms": ["POST /orders returned HTTP 503 from the storefront"],
+            "confirmed_cause": "The order worker was unavailable during a rollout.",
+            "actions": [
+                {"description": "Rolled back the order worker deployment", "result": "succeeded"}
+            ],
+        }
         self.past_incidents = LeakyRepository(as_document(self.record))
 
     def report(self, runner, past_incidents=None):
@@ -438,6 +450,15 @@ class SLIReportTests(pipeline.SLIRCAPipelineTests):
 
     def test_a_report_without_a_model_lists_the_case(self):
         self.assert_reference_only(*self.report(None))
+
+    def test_a_latency_case_does_not_match_an_error_alert_for_the_same_service(self):
+        runner = SpyRunner()
+        report, markdown = self.report(
+            runner, LeakyRepository(as_document(self.latency_record))
+        )
+        self.assertNotIn("past_incidents", report)
+        self.assertNotIn("Similar past Incidents", markdown)
+        self.assertEqual(runner.past, [])
 
     def test_an_outage_never_costs_the_report(self):
         with self.assertLogs("incident_platform.knowledge", "WARNING"):
