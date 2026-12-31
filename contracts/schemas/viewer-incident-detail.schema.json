@@ -64,7 +64,10 @@
           }
         },
         "stop_reason": {
-          "enum": [null, "time_budget", "cost_budget", "probe_budget", "probes_exhausted"]
+          "enum": [
+            null, "time_budget", "cost_budget", "probe_budget", "probes_exhausted",
+            "sufficient_evidence"
+          ]
         }
       }
     },

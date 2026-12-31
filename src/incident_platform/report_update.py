@@ -4,6 +4,7 @@ import re
 from datetime import datetime, timezone
 
 from .hypothesis_gate import assess
+from .investigation_policy import needs_investigation
 from .viewer_investigation import investigation_payload
 
 
@@ -20,7 +21,10 @@ def latest_sli_report_id(detail):
     ):
         return None
     return next(
-        (row["report_id"] for row in reports if row.get("sli_assessment") is not None),
+        (
+            row["report_id"] for row in reports
+            if needs_investigation(row) or row.get("sli_assessment") == {}
+        ),
         None,
     )
 
@@ -34,15 +38,17 @@ def _confirmed(candidate, evidence_scopes):
         if finding["role"] == "direct"
         and (finding["subject"], finding["family"]) == (resource, family)
     ]
-    if any(finding["counter_ids"] for _, _, finding in matching):
+    support_ids = set(candidate["support_ids"])
+    if any(
+        finding["counter_ids"] or finding["missing_signals"]
+        or finding["level"] != "confirmed" or set(finding["support_ids"]) != support_ids
+        or evidence.get("status", {}).get("execution") != "completed"
+        or "result_missing" in evidence.get("status", {}).get("reasons", [])
+        or evidence.get("model_crosscheck", {}).get("status") in {"held", "counterevidence"}
+        for _, evidence, finding in matching
+    ):
         return False
-    for service, evidence, finding in matching:
-        if evidence.get("model_crosscheck", {}).get("status") in {"held", "counterevidence"}:
-            continue
-        if finding["level"] != "confirmed" or finding["missing_signals"]:
-            continue
-        if set(finding["support_ids"]) != set(candidate["support_ids"]):
-            continue
+    for service, evidence, _ in matching:
         assessments = assess(
             evidence["observations"], service=service,
             start=datetime.min.replace(tzinfo=timezone.utc),
@@ -51,7 +57,7 @@ def _confirmed(candidate, evidence_scopes):
         if any(
             row["subject"] == resource and row["family"] == family
             and row["level"] == "confirmed"
-            and set(row["support_ids"]) == set(candidate["support_ids"])
+            and set(row["support_ids"]) == support_ids
             for row in assessments
         ):
             return True
@@ -71,7 +77,7 @@ def analysis_update(incident_id, report_id, result):
     if attribution is None:
         return None
 
-    evidence_scopes = [(attribution["investigated_service"], investigation)]
+    evidence_scopes = [(attribution["investigated_service"], {**investigation, "status": status})]
     evidence_scopes.extend(
         (row["service"], row)
         for row in investigation.get("cross_service", {}).get("services", [])
@@ -88,7 +94,8 @@ def analysis_update(incident_id, report_id, result):
         candidate = {**row, "support_ids": support_ids}
         # A single corroborated direct candidate can support a confirmed update.
         if candidate["level"] == "confirmed" and (
-            status.get("execution") in {"partial", "limited"}
+            status.get("execution") != "completed"
+            or "result_missing" in status.get("reasons", [])
             or stop in {"time_budget", "cost_budget", "probe_budget"}
             or not _confirmed(candidate, evidence_scopes)
         ):

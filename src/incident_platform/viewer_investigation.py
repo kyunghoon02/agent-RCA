@@ -40,7 +40,7 @@ _MEMORY_STATUSES = ("matched", "no_match", "review", "unavailable", "shadow")
 _MEMORY_SIGNALS = _SIGNALS | {signal for signals in _DEEP_SIGNALS.values() for signal in signals}
 _STOP_REASONS = (
     "time_budget", "cost_budget", "probe_budget", "result_missing",
-    "investigation_error", "probes_exhausted",
+    "investigation_error", "probes_exhausted", "sufficient_evidence",
 )
 _IDENTIFIER = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.:/@+<>-]{0,254}")
 _SEGMENT_CATEGORIES = {

@@ -175,6 +175,41 @@ class IncidentViewerHTTPAPITests(unittest.TestCase):
         self.assertEqual(body, initial)
         self.assertNotIn("analysis_update", initial)
 
+        result["stop_reason"] = "sufficient_evidence"
+        investigation = decode(self.request(f"{path}/investigation"))
+        self.assertEqual(investigation["investigation"]["stop_reason"], "sufficient_evidence")
+        self.assertEqual(investigation["status"]["execution"], "completed")
+        update = decode(self.request(path))["analysis_update"]
+        self.assertEqual(update["stop_reason"], "sufficient_evidence")
+        self.assertEqual(update["status"], "confirmed")
+
+        for steps in (None, [], [{"outcome": "missing"}],
+                      [{"outcome": "success"}, {"outcome": "failure"}]):
+            with self.subTest(steps=steps):
+                result["steps"] = steps
+                update = decode(self.request(path))["analysis_update"]
+                self.assertEqual(update["status"], "suspected")
+                self.assertEqual(update["cause_candidates"][0]["level"], "suspected")
+        result["steps"] = [{"outcome": "success"}]
+
+        result["findings"].append(dict(finding, level="likely"))
+        self.assertEqual(decode(self.request(path))["analysis_update"]["status"], "suspected")
+        result["findings"][-1] = dict(finding, missing_signals=["wait_ms"])
+        self.assertEqual(decode(self.request(path))["analysis_update"]["status"], "suspected")
+        result["findings"].pop()
+
+        result["observations"].append(dict(result["observations"][0], value=0))
+        self.assertNotEqual(decode(self.request(path))["analysis_update"]["status"], "confirmed")
+        result["observations"].pop()
+
+        initial["reports"][0]["report"]["sli_assessment"] = {
+            "impact": {"status": "NOT_DEGRADED"},
+        }
+        self.assertEqual(decode(self.request(path))["analysis_update"]["report_id"], report_id)
+        result["source_report_id"] = "rpt-other001"
+        self.assertEqual(decode(self.request(path)), initial)
+        result["source_report_id"] = report_id
+
         finding["counter_ids"] = ["counter"]
         update = decode(self.request(path))["analysis_update"]
         self.assertEqual(update["status"], "suspected")
@@ -185,8 +220,9 @@ class IncidentViewerHTTPAPITests(unittest.TestCase):
         update = decode(self.request(path))["analysis_update"]
         self.assertEqual(update["status"], "inconclusive")
         self.assertEqual(update["cause_candidates"], [])
-        result["stop_reason"] = "investigation_error"
-        self.assertEqual(decode(self.request(path)), initial)
+        for stop in ("investigation_error", "result_missing"):
+            result["stop_reason"] = stop
+            self.assertEqual(decode(self.request(path)), initial)
         result["stop_reason"] = "probes_exhausted"
 
         result["source_report_id"] = "rpt-older001"
