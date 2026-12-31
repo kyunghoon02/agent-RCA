@@ -181,6 +181,60 @@ class HypothesisGateTests(unittest.TestCase):
         self.assertEqual(assessments["sql.lookup", "contention"]["level"], "highly_likely")
         self.assertEqual(assessments["http", "traffic"]["level"], "likely")
 
+    def test_direct_contention_requires_database_conflict_and_request_impact(self):
+        conflict = row("conflict", "lock_conflict", 1, source="db")
+        for signal, baseline, value in (
+            ("error_rate", 0.02, 0.08),
+            ("latency_ms", 100, 200),
+            ("duration_ms", 100, 200),
+        ):
+            with self.subTest(signal=signal):
+                impact = row("impact", signal, value, baseline=baseline, second=60)
+                result = results(conflict, impact)["db.pool", "contention"]
+                self.assertEqual(result["level"], "confirmed")
+                self.assertEqual(result["role"], "direct")
+                self.assertEqual(result["support_ids"], ["conflict", "impact"])
+                self.assertEqual(result["counter_ids"], [])
+                self.assertEqual(result["missing_signals"], [])
+
+    def test_contention_conflict_and_impact_must_be_independent_and_aligned(self):
+        conflict = row("conflict", "lock_conflict", 1, source="db")
+        for impact in (
+            row("impact", "latency_ms", 200, baseline=100, source="db"),
+            row("impact", "latency_ms", 200, baseline=100, second=61),
+            row("impact", "latency_ms", 200, baseline=100, subject="other"),
+            row("impact", "latency_ms", 200, baseline=100, service="other"),
+            row("impact", "latency_ms", 120, baseline=100),
+            row("impact", "lock_wait_ms", 200, baseline=100),
+        ):
+            with self.subTest(impact=impact):
+                result = results(conflict, impact)["db.pool", "contention"]
+                self.assertEqual(result["level"], "suspected")
+
+    def test_contention_counter_evidence_blocks_confirmation_in_its_episode(self):
+        conflict = row("conflict", "lock_conflict", 1, source="db")
+        impact = row("impact", "latency_ms", 200, baseline=100)
+        for counter in (
+            row("counter", "lock_conflict", 0, source="db"),
+            row("counter", "latency_ms", 100, baseline=100),
+        ):
+            with self.subTest(counter=counter):
+                result = results(conflict, impact, counter)["db.pool", "contention"]
+                self.assertEqual(result["level"], "suspected")
+                self.assertEqual(result["counter_ids"], ["counter"])
+                later = dict(counter, at=END.isoformat())
+                result = results(conflict, impact, later)["db.pool", "contention"]
+                self.assertEqual(result["level"], "confirmed")
+
+    def test_lock_conflict_is_binary_and_zero_cannot_confirm_contention(self):
+        impact = row("impact", "error_rate", 0.08, baseline=0.02)
+        result = results(row("no-conflict", "lock_conflict", 0), impact)["db.pool", "contention"]
+        self.assertEqual(result["level"], "rejected")
+        for fields in ({"value": 0.5}, {"value": 2}, {"value": True}, {"baseline": 0.5}):
+            with self.subTest(fields=fields):
+                invalid = dict(row("invalid", "lock_conflict", 1), **fields)
+                self.assertEqual(results(invalid), {})
+
 
 if __name__ == "__main__":
     unittest.main()

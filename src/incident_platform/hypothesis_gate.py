@@ -8,7 +8,7 @@ from math import isfinite
 
 _COINCIDENCE = timedelta(minutes=1)
 _RATES = {"utilization", "timeout_rate", "error_rate", "cpu_throttle"}
-_FLAGS = {"change", "unavailable"}
+_FLAGS = {"change", "unavailable", "lock_conflict"}
 _MAGNITUDES = {
     "wait_ms", "queue_depth", "latency_ms", "lock_wait_ms", "request_rate",
     "duration_ms",
@@ -28,6 +28,7 @@ _RULES = {
     "performance": (("duration_ms", "latency_ms"), ("error_rate", "timeout_rate")),
 }
 _UPSTREAM = {"dependency", "regression", "traffic"}
+_DIRECT_CONTENTION = (("lock_conflict",), ("error_rate", "latency_ms", "duration_ms"))
 _LEVELS = ("unknown", "rejected", "suspected", "likely", "highly_likely", "confirmed")
 
 
@@ -157,6 +158,8 @@ def _episode(family: str, rules: tuple, window: list[_Observation], observations
 
 def _assess_family(family: str, subject: str, observations: list[_Observation]):
     rules = _RULES[family]
+    if family == "contention" and any(obs.signal == "lock_conflict" for obs in observations):
+        rules = _DIRECT_CONTENTION
     relevant = [obs for obs in observations if any(obs.signal in group for group in rules)]
     positives = [obs for obs in relevant if _positive(obs, family)]
     best = None
@@ -181,6 +184,8 @@ def _assess_family(family: str, subject: str, observations: list[_Observation]):
                     if exhausted and _independently_corroborated(confirmed_groups):
                         level = "confirmed"
                         support = {obs for group in confirmed_groups for obs in group}
+                elif rules == _DIRECT_CONTENTION:
+                    level = "confirmed"
         if counters:
             level = "suspected"
         score = (_LEVELS.index(level), sum(bool(group) for group in groups), not counters, len(support))
@@ -205,6 +210,11 @@ def _assess_family(family: str, subject: str, observations: list[_Observation]):
         "unknown": "No qualifying primary indicator was observed.",
         "rejected": "Observed primary readings were within normal bounds, with no qualifying primary indicator.",
     }[level]
+    if family == "contention" and level == "confirmed":
+        explanation = (
+            "The database returned a lock conflict, and an independent source observed "
+            "elevated request errors or latency in the same episode."
+        )
     result = {
         "family": family,
         "subject": subject,
@@ -225,6 +235,7 @@ def assess(observations: list[dict], *, service: str, start: datetime, end: date
     Positive samples must fall within a one-minute episode. Temporal associations
     such as a deployment followed by a symptom are capped at likely.
     Missing signals name the alternatives in each unfulfilled signal group.
+    Producers must use lock_conflict=1 only for a conflict returned by the database.
     """
     if start.utcoffset() is None or end.utcoffset() is None or start > end:
         raise ValueError("assessment requires an ordered, timezone-aware window")
