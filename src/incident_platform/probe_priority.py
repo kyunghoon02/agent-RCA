@@ -38,7 +38,7 @@ class ProbePriority:
     These probabilities are assumptions for scheduling, not assessment inputs.
     """
 
-    def __init__(self, keys, prior_keys, config):
+    def __init__(self, keys, prior_keys, config, learned=None):
         self.default_cost = _cost(config.get("default_cost", 1), "default_cost")
         costs = config.get("costs", {})
         if not isinstance(costs, dict):
@@ -51,6 +51,7 @@ class ProbePriority:
             raise ValueError("max_exploration_probes must be a nonnegative integer")
         self.spent = Fraction(0)
         self.historical = set(prior_keys)
+        self.learned = learned
         self.candidates = [{}]
         self.open_keys = set()
         self.modeled_keys = set()
@@ -121,8 +122,9 @@ class ProbePriority:
                 conditional = fsum(weight * _entropy(probs) for weight, probs in zip(weights, outcomes))
                 gain = max(0.0, _entropy(marginal) - conditional)
             history_weight = 1.25 if key in self.historical else 1.0
-            scores[key] = (Fraction(gain * history_weight) / self.cost(key),
-                           Fraction(history_weight) / self.cost(key))
+            learned_weight = Fraction(self.learned.weights.get(key, 1.0)) if self.learned else 1
+            scores[key] = (Fraction(gain * history_weight) * learned_weight / self.cost(key),
+                           Fraction(history_weight) * learned_weight / self.cost(key))
             details[key] = {
                 "expected_information_gain_bits": gain,
                 "history_weight": history_weight,
