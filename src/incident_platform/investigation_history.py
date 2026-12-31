@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterator
 from datetime import datetime
 
+from .incident_replay import EXPERIMENT_LABELS
 from .postgresql import ConnectionFactory, _connection, _decode_document, _json
 
 
@@ -12,6 +13,20 @@ _MAX_PRIOR_CASES = 10
 _MAX_PRIOR_KEYS = 16
 _MAX_PRIOR_PROPOSALS = 3
 _ELIGIBLE_FINDING_LEVELS = ("confirmed", "highly_likely", "likely", "suspected")
+_EXCLUDE_EXPERIMENT_ORIGINS = """
+    AND NOT EXISTS (
+        SELECT 1 FROM incidents AS origin
+        WHERE origin.incident_id = history.incident_id
+          AND (
+              origin.document #>> '{alert,labels,replay_cohort}' = 'experiment'
+              OR EXISTS (
+                  SELECT 1 FROM unnest(%s::text[]) AS marker(key)
+                  WHERE (origin.document #> '{alert,labels}') -> marker.key
+                        NOT IN ('null', 'false', '0', '""', '[]', '{}')
+              )
+          )
+    )
+"""
 
 
 def _reviewed_proposals(result: dict, title: str, confirmed_cause: str | None) -> Iterator[dict]:
@@ -88,12 +103,15 @@ class InvestigationHistory:
         """Return distinct successful probe keys in reviewed case and probe order."""
         with _connection(self._connect) as connection, connection.cursor() as cursor:
             cursor.execute(
-                """
+                f"""
                 WITH prior_cases AS (
                     SELECT history.incident_id, history.recorded_at, history.result,
                            COALESCE(memory.document ->> 'outcome' = 'resolved', FALSE) AS resolved
                     FROM active_investigations AS history
                     JOIN incident_memories AS memory USING (incident_id)
+                    JOIN incident_memory_revisions AS revision
+                      ON revision.incident_id = memory.incident_id
+                     AND revision.revision = memory.revision
                     WHERE history.environment = %s AND history.cluster_id = %s
                       AND history.namespace = %s AND history.service = %s
                       AND history.symptom = %s AND history.incident_id <> %s
@@ -103,13 +121,15 @@ class InvestigationHistory:
                       AND memory.namespace = history.namespace
                       AND memory.service = history.service
                       AND memory.occurred_at < %s AND memory.reviewed_at < %s
+                      AND revision.changed_at < %s
+                      {_EXCLUDE_EXPERIMENT_ORIGINS}
                       AND jsonb_typeof(history.result -> 'probe_keys') = 'array'
                       AND history.result -> 'probe_keys' <> '[]'::jsonb
                     ORDER BY resolved DESC, history.recorded_at DESC, history.incident_id
                     LIMIT %s
                 ),
                 probes AS (
-                    SELECT probe.value #>> '{}' AS key,
+                    SELECT probe.value #>> '{{}}' AS key,
                            row_number() OVER (
                                ORDER BY cases.resolved DESC, cases.recorded_at DESC,
                                         cases.incident_id, probe.position
@@ -118,7 +138,7 @@ class InvestigationHistory:
                     CROSS JOIN LATERAL jsonb_array_elements(cases.result -> 'probe_keys')
                         WITH ORDINALITY AS probe(value, position)
                     WHERE jsonb_typeof(probe.value) = 'string'
-                      AND (probe.value #>> '{}') ~ '^[^:]+:.+$'
+                      AND (probe.value #>> '{{}}') ~ '^[^:]+:.+$'
                 )
                 SELECT key FROM probes
                 GROUP BY key
@@ -127,7 +147,8 @@ class InvestigationHistory:
                 """,
                 (
                     environment, cluster_id, namespace, service, symptom, incident_id,
-                    before, before, before, _MAX_PRIOR_CASES, _MAX_PRIOR_KEYS,
+                    before, before, before, before, list(EXPERIMENT_LABELS),
+                    _MAX_PRIOR_CASES, _MAX_PRIOR_KEYS,
                 ),
             )
             return [row[0] for row in cursor.fetchall()]
@@ -141,7 +162,7 @@ class InvestigationHistory:
         seen = set()
         with _connection(self._connect) as connection, connection.cursor() as cursor:
             cursor.execute(
-                """
+                f"""
                 SELECT history.result, memory.title, memory.document ->> 'confirmed_cause'
                 FROM active_investigations AS history
                 JOIN incident_memories AS memory USING (incident_id)
@@ -159,6 +180,7 @@ class InvestigationHistory:
                   AND memory.service = history.service
                   AND memory.occurred_at < %s AND memory.reviewed_at < %s
                   AND revision.changed_at < %s
+                  {_EXCLUDE_EXPERIMENT_ORIGINS}
                   AND jsonb_typeof(history.result -> 'proposals') = 'array'
                   AND history.result -> 'proposals' <> '[]'::jsonb
                   AND EXISTS (
@@ -177,14 +199,14 @@ class InvestigationHistory:
                         AND action.retracted_at IS NULL AND action.recorded_at < %s
                         AND verification.state = 'COMPLETED' AND verification.completed_at < %s
                         AND recovery.verdict = 'RECOVERED'
-                        AND recovery.document #>> '{entrypoint,cluster_id}' = history.cluster_id
-                        AND recovery.document #>> '{entrypoint,namespace}' = history.namespace
-                        AND recovery.document #>> '{entrypoint,service}' = history.service
+                        AND recovery.document #>> '{{entrypoint,cluster_id}}' = history.cluster_id
+                        AND recovery.document #>> '{{entrypoint,namespace}}' = history.namespace
+                        AND recovery.document #>> '{{entrypoint,service}}' = history.service
                   )
                 ORDER BY history.recorded_at DESC, history.incident_id
                 """,
                 (environment, cluster_id, namespace, service, symptom, incident_id,
-                 before, before, before, before, before, before),
+                 before, before, before, before, list(EXPERIMENT_LABELS), before, before),
             )
             for result, title, confirmed_cause in cursor:
                 for proposal in _reviewed_proposals(_decode_document(result), title, confirmed_cause):
