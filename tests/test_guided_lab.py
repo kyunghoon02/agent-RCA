@@ -94,8 +94,8 @@ class GuidedDockerTests(unittest.TestCase):
                     case "CPU throttling":
                         self.assertGreater(value(case_id, "worker:cpu_throttle"), 0)
                     case "Memory pressure":
-                        memory = by_case[case_id]["catalog"]["worker-memory:utilization"][0]
-                        self.assertGreater(memory["value"] - memory["baseline"], 0.5)
+                        memory = by_case[case_id]["catalog"]["worker-memory:anon_growth_bytes"][0]
+                        self.assertGreaterEqual(memory["value"] - memory["baseline"], 36 * 1024 * 1024)
                     case "Pool exhaustion and downstream request timeout":
                         self.assertEqual(value(case_id, "pool:utilization"), 1)
                         self.assertEqual(value(case_id, "profile:timeout_rate"), 1)

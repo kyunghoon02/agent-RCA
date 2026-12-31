@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 from datetime import timedelta
+from itertools import combinations
 import json
 import math
 import random
@@ -46,6 +47,43 @@ SCENARIOS = (
              "The offline resolver returned NXDOMAIN for the profile name", "Restore the profile record",
              omit=("resolver",)),
 )
+
+
+def expanded_scenarios():
+    pool, slow, lock, cpu, memory, dns, legacy_compound, *_ = SCENARIOS
+    faults = (pool, slow, lock, cpu, memory, dns)
+    # A full pool prevents queries from reaching PostgreSQL. NXDOMAIN prevents
+    # the HTTP call. Neither combination can demonstrate both failure modes.
+    masked_pairs = ({"pool", "lock"}, {"slow", "missing_name"})
+    omissions = {
+        (1, 2): ("profile",),
+        (0, 4, 5): ("resolver",),
+        (2, 3, 4): ("worker-memory",),
+        (1, 3, 4): ("worker",),
+        (2, 3, 5): ("postgres",),
+        (0, 1, 3): ("pool",),
+    }
+    for size in (2, 3):
+        for indices in combinations(range(len(faults)), size):
+            components = [faults[index] for index in indices]
+            options = {key: value for fault in components for key, value in fault.options.items()}
+            if options == legacy_compound.options or any(pair <= options.keys() for pair in masked_pairs):
+                continue
+            if cpu in components and memory in components:
+                options["resource"] = "cpu-memory"
+            yield Scenario(
+                options,
+                tuple(dict.fromkeys(service for fault in components for service in fault.services)),
+                " and ".join(fault.function for fault in components),
+                " and ".join(fault.mechanism for fault in components),
+                "; ".join(fault.cause for fault in components),
+                "; ".join(fault.recovery for fault in components),
+                omit=omissions.get(indices, ()),
+            )
+
+    yield Scenario({"concurrency": 1, "sample_count": 8}, (), "", "", "", "")
+    yield Scenario({"slow": 0.025}, (), "", "", "", "")
+    yield Scenario({"concurrency": 3, "sample_count": 15, "slow": 0.025}, (), "", "", "", "")
 
 
 def write_rows(path, rows):
@@ -102,6 +140,10 @@ def measurements(window):
         "worker:duration_ms": (p95([row["duration_ms"] for row in requests]), "worker-timer"),
         "worker-memory:utilization": (max(row["memory_utilization"] for row in requests), "cgroup-memory.current"),
         "worker-memory:duration_ms": (p95([row["duration_ms"] for row in requests]), "worker-timer"),
+        "worker-memory:anon_growth_bytes": (
+            p95([row["memory_anon_growth_bytes"] for row in requests if "memory_anon_growth_bytes" in row]),
+            "cgroup-memory.stat-anon",
+        ),
     }
 
 
@@ -156,15 +198,17 @@ HISTORY = (
 )
 
 
-def generate(output, seed):
+def generate(output, seed, expanded=False):
     if output.exists():
         raise FileExistsError(f"output already exists: {output}")
     randomizer = random.Random(seed)
-    scenarios = list(SCENARIOS)
+    scenarios = [(scenario, "original") for scenario in SCENARIOS]
+    if expanded:
+        scenarios.extend((scenario, "added") for scenario in expanded_scenarios())
     randomizer.shuffle(scenarios)
-    alerts, observations, truths = [], [], []
+    alerts, observations, truths, metadata = [], [], [], []
     with dependencies() as (connect, worker):
-        for scenario in scenarios:
+        for scenario, origin in scenarios:
             case_id = f"{randomizer.getrandbits(96):024x}"
             baseline = collect(connect, worker)
             current = collect(connect, worker, **scenario.options)
@@ -174,6 +218,10 @@ def generate(output, seed):
                 "case_id": case_id, "services": list(scenario.services), "function": scenario.function,
                 "mechanism": scenario.mechanism, "cause": scenario.cause, "recovery": scenario.recovery,
             })
+            if expanded:
+                metadata.append({
+                    "case_id": case_id, "origin": origin, "omitted_subjects": list(scenario.omit),
+                })
     output.mkdir(parents=True, exist_ok=False)
     for directory in ("public", "operator", "private"):
         (output / directory).mkdir()
@@ -186,3 +234,5 @@ def generate(output, seed):
     write_rows(output / "operator" / "observations.jsonl", observations)
     write_rows(output / "operator" / "history.jsonl", HISTORY)
     write_rows(output / "private" / "truth.jsonl", truths)
+    if expanded:
+        write_rows(output / "private" / "metadata.jsonl", metadata)

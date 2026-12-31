@@ -114,7 +114,7 @@ def endpoints(slow, missing_name):
     class Downstream(QuietHandler):
         def do_GET(self):
             if slow:
-                time.sleep(0.32)
+                time.sleep(0.32 if slow is True else slow)
             self.send_json(200, {})
 
     class Resolver(socketserver.BaseRequestHandler):
@@ -188,7 +188,8 @@ def elapsed_ms(start):
 
 
 def collect(connect, worker_port, *, pool=False, lock=False, slow=False,
-            missing_name=False, resource="normal", surge=False):
+            missing_name=False, resource="normal", surge=False, concurrency=None,
+            sample_count=None):
     from psycopg.errors import LockNotAvailable
 
     # Idle leases and the lock holder are real database sessions. All sessions
@@ -266,8 +267,8 @@ def collect(connect, worker_port, *, pool=False, lock=False, slow=False,
 
         at = datetime.now(UTC)
         start = time.perf_counter()
-        with ThreadPoolExecutor(max_workers=4 if surge else 2) as executor:
-            requests = list(executor.map(request, range(12 if surge else 4)))
+        with ThreadPoolExecutor(max_workers=concurrency or (4 if surge else 2)) as executor:
+            requests = list(executor.map(request, range(sample_count or (12 if surge else 4))))
         for session in held:
             available.put_nowait(session)
         return at, time.perf_counter() - start, requests
