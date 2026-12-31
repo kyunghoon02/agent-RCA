@@ -171,6 +171,7 @@ func serveRemote(ctx context.Context, config remoteConfig, server *mcp.Server) e
 }
 
 type remoteServerKey struct{}
+type remoteRequestKey struct{}
 
 func newRemoteHandler(config remoteConfig, server *mcp.Server) http.Handler {
 	stream := mcp.NewStreamableHTTPHandler(func(r *http.Request) *mcp.Server {
@@ -251,6 +252,7 @@ func newRemoteHandler(config remoteConfig, server *mcp.Server) http.Handler {
 		r.Body = io.NopCloser(bytes.NewReader(payload))
 		// The SDK and Viewer client do not need the team's credential.
 		r.Header.Del("Authorization")
+		r = r.WithContext(context.WithValue(r.Context(), remoteRequestKey{}, true))
 		if config.servers != nil {
 			selected := config.servers[digest]
 			if selected == nil {

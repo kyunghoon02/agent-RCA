@@ -42,11 +42,12 @@ type listQuery struct {
 // viewerClient performs the GET requests defined by viewer_http.py. Its errors
 // are safe to show: they never carry the origin or the bearer token.
 type viewerClient struct {
-	scope            *viewerScope
-	origin           string
-	token            string
-	http             *http.Client
-	maxResponseBytes int64
+	allowInvestigationDetail bool
+	scope                    *viewerScope
+	origin                   string
+	token                    string
+	http                     *http.Client
+	maxResponseBytes         int64
 }
 
 func newViewerClient(rawOrigin, token string) (*viewerClient, error) {
@@ -276,6 +277,10 @@ func (c *viewerClient) invalidQueryDetail(body io.Reader) string {
 // normalizeJSON requires a single JSON object and writes it back without the
 // \uXXXX escapes of the Viewer API, which make non-ASCII text hard to read.
 func normalizeJSON(body []byte) (string, error) {
+	return projectJSON(body, nil)
+}
+
+func projectJSON(body []byte, project func(any)) (string, error) {
 	invalid := errors.New("Viewer API returned an invalid JSON response")
 	decoder := json.NewDecoder(bytes.NewReader(body))
 	decoder.UseNumber()
@@ -285,6 +290,9 @@ func normalizeJSON(body []byte) (string, error) {
 	}
 	if _, err := decoder.Token(); err != io.EOF {
 		return "", invalid
+	}
+	if project != nil {
+		project(document)
 	}
 	var output bytes.Buffer
 	encoder := json.NewEncoder(&output)

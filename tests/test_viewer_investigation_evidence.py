@@ -15,6 +15,82 @@ def observation(evidence_id, service="api", subject="worker"):
 
 
 class ViewerInvestigationEvidenceTests(unittest.TestCase):
+    def test_projects_only_supported_attribution_from_primary_and_peer(self):
+        def evidence(service, subject):
+            support = f"{service}-lock"
+            candidate = {"resource": subject, "family": "contention", "level": "suspected",
+                         "support_ids": [support]}
+            return {
+                "findings": [{"subject": subject, "role": "direct", **candidate}],
+                "observations": [{
+                    **observation(support, service, subject), "signal": "lock_wait_ms",
+                    "source": "metrics", "at": "2026-08-25T03:05:00+00:00",
+                    "value": 2000, "baseline": 0,
+                }],
+                "attribution": {
+                    "investigated_service": service, "affected_services": ["checkout", "private"],
+                    "cause_candidates": [
+                        {**candidate, "raw": "private"},
+                        {**candidate, "level": "confirmed"},
+                        {**candidate, "support_ids": ["private"]},
+                    ],
+                },
+            }, candidate
+
+        primary, database = evidence("api", "database")
+        peer, cache = evidence("checkout", "cache")
+        assessment = {"sli_kind": "latency"}
+        targets = {"api": (1, None, {}), "checkout": (None, None, {})}
+        results = {"api": primary, "checkout": peer}
+        result = run_cross_service(assessment, targets, "api", lambda service, _: results[service])
+        result["selection"] = {"service": "api", "entrypoint": "checkout", "reason": "unique_leader"}
+        self.assertEqual(project(result)["attribution"], {
+            "investigated_service": "api", "affected_services": ["checkout"],
+            "cause_candidates": [database, cache],
+        })
+        peer["observations"][0]["service"] = "foreign"
+        self.assertEqual(project(result)["attribution"]["cause_candidates"], [database])
+        primary["observations"][0]["value"] = 0
+        self.assertEqual(project(result)["attribution"]["cause_candidates"], [])
+        self.assertNotIn("attribution", project({"findings": primary["findings"]}))
+
+    def test_memory_guidance_bounds_keys_and_omits_invalid_status(self):
+        self.assertNotIn("memory_guidance", project({}))
+        self.assertNotIn("memory_guidance", project({"memory_guidance": {"status": ["matched"]}}))
+        checks = [f"worker-{index}:wait_ms" for index in range(40)]
+        payload = project({
+            "stop_reason": "probe_budget",
+            "memory_guidance": {
+                "status": "shadow",
+                "suggested_keys": [
+                    "worker:wait_ms", "worker:wait_ms", "worker:private_alias",
+                    "checkout:deep_path_error_count",
+                ],
+                "used_keys": {"worker:wait_ms": True},
+                "countercheck_keys": checks,
+                "missing_keys": ["x" * 129 + ":wait_ms", "user:private:wait_ms", None],
+            },
+        })
+        self.assertEqual(payload["stop_reason"], "probe_budget")
+        self.assertEqual(payload["memory_guidance"], {
+            "status": "shadow",
+            "suggested_keys": ["worker:wait_ms", "checkout:deep_path_error_count"],
+            "used_keys": [],
+            "countercheck_keys": checks[:32],
+            "missing_keys": [],
+        })
+        cross_service = project({"cross_service": {"services": [
+            {"service": "api", "memory_guidance": {
+                "status": "review", "missing_keys": ["worker:wait_ms"], "raw": "private",
+            }},
+            {"service": "worker"},
+        ]}})["cross_service"]["services"]
+        self.assertEqual(cross_service[0]["memory_guidance"], {
+            "status": "review", "suggested_keys": [], "used_keys": [],
+            "countercheck_keys": [], "missing_keys": ["worker:wait_ms"],
+        })
+        self.assertNotIn("memory_guidance", cross_service[1])
+
     def test_projects_collection_segments_and_only_scoped_propagation(self):
         requests = [
             {"route": "/secret", "outcome": outcome, "segments": {"version": label}}

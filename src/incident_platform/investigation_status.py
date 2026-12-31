@@ -5,6 +5,7 @@ from collections.abc import Mapping
 
 _OUTCOMES = ("success", "failure", "missing")
 _LIMITS = ("time_budget", "cost_budget", "probe_budget")
+_STOPS = (*_LIMITS, "result_missing", "investigation_error", "probes_exhausted", "sufficient_evidence")
 _REASONS = (
     "result_missing", "investigation_error", "query_failure", "telemetry_missing", *_LIMITS,
     "insufficient_evidence",
@@ -24,7 +25,7 @@ def probe_summary(result, signal_status=None):
     stop = result.get("stop_reason") if result is not None else "result_missing"
     return {
         "queries": counts,
-        "stop": stop if stop in (*_LIMITS, "result_missing", "investigation_error", "probes_exhausted") else None,
+        "stop": stop if stop in _STOPS else None,
         "signal": signal_status if signal_status in _SLI_STATUSES else None,
     }
 

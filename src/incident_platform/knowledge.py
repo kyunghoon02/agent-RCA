@@ -23,6 +23,7 @@ import yaml
 from .contracts import validate_contract
 from .errors import ContractViolation, KnowledgeRepositoryError
 from .evidence import format_time, parse_time
+from .relevance import assess
 from .stategraph import stable_graph_id
 
 
@@ -179,16 +180,19 @@ class SemanticSearchCandidate:
 
 @dataclass(frozen=True)
 class SemanticSearchHit:
-    """One semantic rank returned by a bounded vector index."""
+    """One ranked hit with optional absolute cosine from the vector index."""
 
     reference_document_id: str
     content_hash: str
     score: float
+    cosine: Optional[float] = None
 
     def __post_init__(self) -> None:
         SemanticSearchCandidate(self.reference_document_id, self.content_hash)
         if not math.isfinite(float(self.score)):
             raise ContractViolation("semantic search score must be finite")
+        if self.cosine is not None and not -1.0 <= self.cosine <= 1.0:
+            raise ContractViolation("semantic search cosine must be between -1 and 1")
 
 
 class SemanticKnowledgeIndex(Protocol):
@@ -601,7 +605,7 @@ class BoundedKnowledgeRetriever:
         neighbours: Tuple[str, ...] = ()
         if self._retrieval_method != LEXICAL_METHOD:
             try:
-                # Without this a case that shares no word would never be ranked.
+                # Semantic retrieval can nominate candidates that share no words.
                 neighbours = self._past_incidents.semantic_neighbours(
                     " ".join(query["query_terms"]), scope=scope, limit=max(1, limit // 2)
                 )
@@ -811,9 +815,55 @@ class BoundedKnowledgeRetriever:
         method: Optional[str] = None,
     ) -> List[Tuple[float, ReferenceDocument, Tuple[str, ...]]]:
         method = method or self._retrieval_method
+        query_text = " ".join(query["query_terms"])
+        admitted = []
+        pending = {}
+        rejected: Dict[str, int] = {}
+        for document, matched_keys, lexical_score, entity_score in eligible:
+            metadata = document.metadata
+            if metadata["document_type"] == PAST_INCIDENT_TYPE:
+                service = metadata["past_incident"]["service"]
+                relevance = assess(query_text, document.content, service=service, verified=True)
+                if relevance.decision != "accept":
+                    self._increment(rejected, f"past_incident_relevance_{relevance.decision}")
+                    if method != LEXICAL_METHOD and relevance.can_use_semantic:
+                        pending[metadata["reference_document_id"]] = (
+                            document, matched_keys, lexical_score, entity_score
+                        )
+                    continue
+                # A recognized symptom can match across spelling and language.
+                lexical_score = max(lexical_score, 1)
+            admitted.append((document, matched_keys, lexical_score, entity_score))
+
+        semantic = []
+        if method != LEXICAL_METHOD:
+            cosines: Dict[str, float] = {}
+            semantic = self._semantic_candidates(
+                query, [*admitted, *pending.values()], cosines=cosines
+            )
+            accepted_semantic = []
+            for candidate in semantic:
+                _, document, _ = candidate
+                reference_id = document.metadata["reference_document_id"]
+                if reference_id in pending:
+                    cosine = cosines.get(reference_id)
+                    if cosine is None:
+                        continue
+                    service = document.metadata["past_incident"]["service"]
+                    relevance = assess(query_text, document.content, service=service,
+                                       verified=True, semantic_cosine=cosine)
+                    if relevance.decision != "accept":
+                        continue
+                    rejected["past_incident_relevance_review"] -= 1
+                accepted_semantic.append(candidate)
+            semantic = accepted_semantic
+        for reason, count in rejected.items():
+            if count:
+                excluded[reason] = excluded.get(reason, 0) + count
+
         lexical = [
             (lexical_score + entity_score, document, matched_keys)
-            for document, matched_keys, lexical_score, entity_score in eligible
+            for document, matched_keys, lexical_score, entity_score in admitted
             if lexical_score > 0
         ]
         lexical.sort(
@@ -823,12 +873,11 @@ class BoundedKnowledgeRetriever:
             )
         )
         if method == LEXICAL_METHOD:
-            for _, _, lexical_score, _ in eligible:
+            for _, _, lexical_score, _ in admitted:
                 if lexical_score == 0:
                     self._increment(excluded, "lexical")
             return lexical
 
-        semantic = self._semantic_candidates(query, eligible)
         if method == "entity-key+vector":
             return semantic
         return self._reciprocal_rank_fusion(lexical, semantic)
@@ -837,6 +886,8 @@ class BoundedKnowledgeRetriever:
         self,
         query: Mapping[str, Any],
         eligible: Sequence[Tuple[ReferenceDocument, Tuple[str, ...], int, int]],
+        *,
+        cosines: Dict[str, float],
     ) -> List[Tuple[float, ReferenceDocument, Tuple[str, ...]]]:
         if not eligible:
             return []
@@ -874,6 +925,8 @@ class BoundedKnowledgeRetriever:
                     "semantic Knowledge index returned a duplicate document"
                 )
             seen.add(hit.reference_document_id)
+            if hit.cosine is not None:
+                cosines[hit.reference_document_id] = hit.cosine
             ranked.append((float(hit.score), allowed_value[1], allowed_value[2]))
         ranked.sort(
             key=lambda item: (

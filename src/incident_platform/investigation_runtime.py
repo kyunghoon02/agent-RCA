@@ -10,8 +10,82 @@ from pathlib import Path
 from typing import Any, Callable, Mapping
 
 from .evidence import parse_time
+from .evidence_details import EvidenceDetails
+from .investigation_policy import needs_investigation
 
 _LOGGER = logging.getLogger(__name__)
+
+
+def investigation_memory_mode(environment: Mapping[str, str]) -> str:
+    mode = environment.get("ACTIVE_INVESTIGATION_MEMORY_MODE", "off").strip().lower()
+    if mode not in {"off", "shadow", "guided"}:
+        raise ValueError("ACTIVE_INVESTIGATION_MEMORY_MODE must be off, shadow or guided")
+    return mode
+
+
+def _memory_query(incident, assessment, service):
+    terms = [assessment["sli_kind"], service]
+    alert = incident.get("alert") or {}
+    entrypoint = assessment["entrypoint"]
+    if service == entrypoint["service"]:
+        annotations = alert.get("annotations") or {}
+        terms.extend((alert.get("name"), annotations.get("summary"), entrypoint.get("operation")))
+        signals = (assessment.get("impact") or {},)
+    else:
+        hops = [hop for hop in assessment.get("hops", ()) if hop["service"] == service]
+        terms.extend(hop.get("operation") for hop in hops)
+        signals = (hop.get("signal") or {} for hop in hops)
+    for signal in signals:
+        terms.extend((signal.get("kind"), signal.get("status"), *signal.get("reason_codes", ())))
+    return " ".join(dict.fromkeys(term[:160] for term in terms if isinstance(term, str)))[:512]
+
+
+def _memory_suggestions(history, identity, start, query, probes, **search):
+    lookup = getattr(history, "guided_keys", None)
+    if lookup is None:
+        return "unavailable", []
+    response = _optional_lookup(
+        lookup, None, **identity, before=start, query_text=query, available_keys=list(probes),
+        **search,
+    )
+    if not isinstance(response, Mapping):
+        return "unavailable", []
+    status = response.get("status")
+    if status in ("no_match", "review"):
+        return status, []
+    keys = response.get("keys")
+    if status != "matched" or not isinstance(keys, list):
+        return "unavailable", []
+    allowed = list(dict.fromkeys(key for key in keys if isinstance(key, str) and key in probes))
+    return ("matched", allowed) if allowed else ("no_match", [])
+
+
+def _evidence_refresher(history, identity, start, query, probes):
+    from .investigation_history import _observation_directions, _refresh_anchors
+
+    catalog = set(probes)
+    attempted = False
+
+    def directions_for(rows):
+        return _observation_directions(rows, identity["service"], catalog)
+
+    def ready(rows):
+        return bool(_refresh_anchors(directions_for(rows)))
+
+    def refresh(rows):
+        nonlocal attempted
+        if attempted:
+            return []
+        directions = directions_for(rows)
+        if not _refresh_anchors(directions):
+            return []
+        attempted = True
+        _, keys = _memory_suggestions(
+            history, identity, start, query, probes, observation_directions=directions
+        )
+        return [key for key in keys if key not in directions]
+
+    return refresh, ready
 
 
 def _ranked_service(assessment, localization, scope, services) -> str | None:
@@ -115,6 +189,7 @@ def investigation_from_environment(
     environment: Mapping[str, str],
     connect: Callable,
 ) -> Callable[[Mapping[str, Any], Mapping[str, Any]], None] | None:
+    memory_mode = investigation_memory_mode(environment)
     config_path = environment.get("ACTIVE_INVESTIGATION_CONFIG", "").strip()
     prometheus_url = environment.get("PROMETHEUS_URL", "").strip()
     if not config_path or not prometheus_url:
@@ -125,11 +200,13 @@ def investigation_from_environment(
     )
 
     def follow_up(incident: Mapping[str, Any], report: Mapping[str, Any]) -> None:
-        if not report.get("sli_assessment"):
+        if not needs_investigation(report):
             return
         config = json.loads(Path(config_path).read_text(encoding="utf-8"))
         _investigate(
-            incident, report, config, prometheus_url, connect, model_enabled
+            incident, report, config, prometheus_url, connect, model_enabled,
+            memory_mode=memory_mode,
+            evidence_details=environment.get("RCA_EVIDENCE_DETAILS") == "1",
         )
 
     return follow_up
@@ -143,6 +220,8 @@ def _investigate(
     connect: Callable,
     model_enabled: bool,
     *,
+    memory_mode: str = "off",
+    evidence_details: bool = False,
     history_factory: Callable | None = None,
     probe_factory: Callable | None = None,
     investigator: Callable | None = None,
@@ -150,9 +229,9 @@ def _investigate(
     signal_hint_factory: Callable | None = None,
     request_collector: Callable | None = None,
 ) -> None:
-    assessment = report.get("sli_assessment")
-    if not assessment or incident["status"] != "REPORTED":
+    if not needs_investigation(report) or incident["status"] != "REPORTED":
         return
+    assessment = report["sli_assessment"]
     alert = incident.get("alert")
     labels = alert.get("labels") if isinstance(alert, Mapping) else None
     calibration_labels = labels if isinstance(labels, dict) else None
@@ -220,6 +299,7 @@ def _investigate(
     if history.get(incident_id) is not None:
         return
     identity = dict(incident_id=incident_id, service=service, symptom=symptom, **scope)
+    default_probe_factory = probe_factory is None
     if probe_factory is None:
         from .investigation_probes import build_probes
 
@@ -250,31 +330,51 @@ def _investigate(
     correlation = config.get("code_correlation")
     correlate = isinstance(correlation, Mapping) and correlation.get("enabled") is True
     deep = config.get("deep_probes")
+    details = EvidenceDetails(service) if evidence_details else None
 
     def run(target, budget=None, cost_shares=1):
         target_identity = {**identity, "service": target}
-        prior_keys = _optional_lookup(history.prior_keys, [], **target_identity, before=start)
+        prior_keys = []
         prior_proposals = []
-        if hasattr(history, "prior_proposals"):
-            prior_proposals = _optional_lookup(
-                history.prior_proposals, [], **target_identity, before=start
-            )
+        if memory_mode != "guided":
+            prior_keys = _optional_lookup(history.prior_keys, [], **target_identity, before=start)
+            if hasattr(history, "prior_proposals"):
+                prior_proposals = _optional_lookup(
+                    history.prior_proposals, [], **target_identity, before=start
+                )
+        detail_options = {}
+        if details is not None:
+            capture = details if target == service else EvidenceDetails(target)
+            detail_options["detail_sink"] = capture.capture
         probes = probe_factory(
-            config, service=target, start=start, end=end, prometheus_url=prometheus_url
+            config, service=target, start=start, end=end, prometheus_url=prometheus_url,
+            **(detail_options if default_probe_factory else {}),
         )
         deep_keys = set()
         if isinstance(deep, Mapping) and deep.get("enabled") is True:
             from .deep_probes import build_deep_probes
 
-            extra = _optional_lookup(build_deep_probes, {}, config, service=target, start=start, end=end)
+            extra = _optional_lookup(
+                build_deep_probes, {}, config, service=target, start=start, end=end, **detail_options,
+            )
             deep_keys = extra.keys() - probes.keys()
             probes = {**probes, **{key: callback for key, callback in extra.items() if key in deep_keys}}
+        memory_status, suggested_keys = "off", []
+        if memory_mode != "off":
+            query = _memory_query(incident, assessment, target)
+            memory_status, suggested_keys = _memory_suggestions(
+                history, target_identity, start, query, probes
+            )
         hints = dict(prior_proposals=prior_proposals, signal_hints={})
+        if memory_mode == "guided":
+            prior_keys = suggested_keys
+            hints["memory_keys"] = suggested_keys
         if priority is not None:
             hints["priority_config"] = priority
             learning = priority.get("learning")
             if (
-                isinstance(learning, Mapping) and learning.get("enabled") is True
+                memory_mode != "guided"
+                and isinstance(learning, Mapping) and learning.get("enabled") is True
                 and accepts("priority_config") and accepts("learned_priority")
             ):
                 from .learned_priority import learn_priority
@@ -311,15 +411,46 @@ def _investigate(
                 **{key: signal for key in probes if key in deep_keys
                    and (signal := key.partition(":")[2]) in public_signals},
             }
+        if memory_mode == "guided" and accepts("evidence_refresh"):
+            hints["evidence_refresh"], hints["evidence_refresh_ready"] = _evidence_refresher(
+                history, target_identity, start, query, probes
+            )
         result = investigator(
             service=target, start=start, end=end, probes=probes,
             prior_keys=prior_keys, planner=planner_factory() if model_enabled else None,
             **{key: value for key, value in hints.items() if accepts(key)},
         )
+        if memory_mode != "off":
+            guidance = result.get("memory_guidance", {}) if memory_mode == "guided" else {}
+            refresh = result.get("evidence_refresh", {}) if memory_mode == "guided" else {}
+            suggested_keys = list(dict.fromkeys([
+                *suggested_keys,
+                *(key for source in (guidance, refresh) for key in source.get("suggested_keys", [])
+                  if isinstance(key, str) and key in probes),
+            ]))
+            used_keys = list(dict.fromkeys(
+                key for source in (guidance, refresh) for key in source.get("used_keys", [])
+                if isinstance(key, str) and key in suggested_keys
+            ))
+            if memory_mode == "guided" and suggested_keys:
+                memory_status = "matched"
+            result = {**result, "memory_guidance": {
+                "status": memory_status if memory_mode == "guided" else "shadow",
+                "suggested_keys": suggested_keys,
+                "used_keys": used_keys,
+                "countercheck_keys": guidance.get("countercheck_keys", []),
+                "missing_keys": guidance.get("missing_keys", []),
+            }}
         if isinstance(calibration, Mapping) and calibration.get("enabled") is True:
             result = _optional_lookup(
                 _calibrate_result, result, calibration, calibration_labels, target_identity, start, connect, result
             )
+            if "attribution" in result:
+                from .finding_attribution import attribute_findings
+
+                result = {**result, "attribution": attribute_findings(
+                    result["findings"], result["observations"], service=target, start=start, end=end,
+                )}
         if correlate:
             from .code_correlation import correlate_code
 
@@ -358,4 +489,22 @@ def _investigate(
             result = apply_differential(result, summary, comparisons)
     else:
         result = run(service)
-    history.save(**identity, result={**result, "selection": selection})
+    attribution = result.get("attribution")
+    if isinstance(attribution, Mapping):
+        impact = assessment.get("impact")
+        affected = (
+            [entrypoint]
+            if isinstance(impact, Mapping) and impact.get("status") == "DEGRADED"
+            and impact.get("kind") == symptom else []
+        )
+        result = {**result, "attribution": {**attribution, "affected_services": affected}}
+    result = {**result, "selection": selection}
+    result.pop("evidence_details", None)
+    if "report_id" in report:
+        result["source_report_id"] = report["report_id"]
+    if details is not None:
+        try:
+            result = details.attach(result)
+        except Exception:
+            _LOGGER.warning("Investigation evidence details unavailable")
+    history.save(**identity, result=result)

@@ -115,7 +115,7 @@ func TestStdioServerCallsViewerAPI(t *testing.T) {
 		}
 	}
 	slices.Sort(names)
-	if want := []string{"diff_discovery_graph", "get_discovery_graph", "get_incident", "get_incident_work", "get_recovery_verification", "list_incidents", "search_incident_memory"}; !slices.Equal(names, want) {
+	if want := []string{"diff_discovery_graph", "get_discovery_graph", "get_incident", "get_incident_investigation", "get_incident_work", "get_recovery_verification", "list_incidents", "search_incident_memory"}; !slices.Equal(names, want) {
 		t.Fatalf("tools = %v, want %v", names, want)
 	}
 
@@ -132,6 +132,8 @@ func TestStdioServerCallsViewerAPI(t *testing.T) {
 		}, "/api/v1/incidents?cursor=abc_-1&limit=5&namespace=app&search=a%26limit%3D1&severity=critical&status=REPORTED&status=PARTIAL"},
 		{"get_incident", map[string]any{"incident_id": testIncidentID}, "/api/v1/incidents/" + testIncidentID},
 		{"get_incident_work", map[string]any{"incident_id": testIncidentID}, "/api/v1/incidents/" + testIncidentID + "/work"},
+		{"get_incident_investigation", map[string]any{"incident_id": testIncidentID}, "/api/v1/incidents/" + testIncidentID + "/investigation"},
+		{"get_incident_investigation", map[string]any{"incident_id": testIncidentID, "raw_ref": testRawRef}, "/api/v1/incidents/" + testIncidentID + "/investigation/evidence/" + testRawRef},
 		{"get_recovery_verification", map[string]any{"incident_id": testIncidentID}, "/api/v1/incidents/" + testIncidentID + "/recovery"},
 		{"search_incident_memory", map[string]any{
 			"cluster_id": "east", "namespace": "app", "service": "api", "query": "a&limit=1",
@@ -165,6 +167,8 @@ func TestStdioServerCallsViewerAPI(t *testing.T) {
 	}
 }
 
+const testRawRef = "evref-0123456789abcdef0123456789abcdef"
+
 func TestInvalidArgumentsNeverReachViewerAPI(t *testing.T) {
 	var requests atomic.Int32
 	session := connectInMemory(t, newTestClient(t, func(http.ResponseWriter, *http.Request) { requests.Add(1) }))
@@ -189,6 +193,12 @@ func TestInvalidArgumentsNeverReachViewerAPI(t *testing.T) {
 		{"list_incidents", map[string]any{"offset": 1}},
 		{"get_recovery_verification", map[string]any{"incident_id": testIncidentID + "/../work"}},
 		{"get_recovery_verification", map[string]any{"incident_id": testIncidentID, "limit": 1}},
+		{"get_incident_investigation", map[string]any{"incident_id": "../healthz", "raw_ref": testRawRef}},
+		{"get_incident_investigation", map[string]any{"incident_id": testIncidentID, "raw_ref": ""}},
+		{"get_incident_investigation", map[string]any{"incident_id": testIncidentID, "raw_ref": nil}},
+		{"get_incident_investigation", map[string]any{"incident_id": testIncidentID, "raw_ref": "../work"}},
+		{"get_incident_investigation", map[string]any{"incident_id": testIncidentID, "raw_ref": testRawRef + "\n"}},
+		{"get_incident_investigation", map[string]any{"incident_id": testIncidentID, "raw_ref": strings.ToUpper(testRawRef)}},
 		{"search_incident_memory", map[string]any{"cluster_id": "east", "namespace": "app", "query": "x"}},
 		{"search_incident_memory", map[string]any{"cluster_id": "east", "namespace": "app", "service": "api", "query": ""}},
 		{"search_incident_memory", map[string]any{"cluster_id": "east", "namespace": "app", "service": "api", "query": strings.Repeat("x", 257)}},

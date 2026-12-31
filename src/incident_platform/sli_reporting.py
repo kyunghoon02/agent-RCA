@@ -20,6 +20,7 @@ from .agent_rca import (
     AgentRCAServiceRun,
     EvidenceCandidateSelector,
 )
+from .common_guidance import append_follow_up_checks
 from .contracts import validate_contract
 from .deterministic import DeterministicRCAEngine
 from .errors import ContractViolation, InvalidTransition
@@ -166,6 +167,7 @@ class SLIAwareRCAService(AgentRCAService):
         skip_related_sli_model: bool = False,
         incident_groups: Optional[PostgreSQLIncidentGroups] = None,
         feedback: Optional[PostgreSQLFeedbackRepository] = None,
+        include_past_incidents: bool = True,
     ) -> None:
         super().__init__(
             repository,
@@ -173,6 +175,7 @@ class SLIAwareRCAService(AgentRCAService):
             model_runner,  # type: ignore[arg-type]  # None never reaches the base run
             policy=policy,
             candidate_selector=SLIAwareEvidenceCandidateSelector(),
+            include_past_incidents=include_past_incidents,
         )
         self._state = _RunState()
         self._feedback = feedback
@@ -377,7 +380,7 @@ class SLIAwareRCAService(AgentRCAService):
     ) -> Tuple[Mapping[str, Any], ...]:
         """Past cases for a Report without a model; never a reason to fail it."""
 
-        if not self._retriever.searches_past_incidents:
+        if not self._include_past_incidents or not self._retriever.searches_past_incidents:
             return ()
         try:
             knowledge = self._state.knowledge
@@ -479,6 +482,7 @@ class SLIAwareRCAService(AgentRCAService):
             raise ContractViolation("Incident has no SLI Evidence to report")
         engine = DeterministicRCAEngine()
         completed_at = datetime.now(timezone.utc)
+        past_incidents = self._past_incidents(incident, context, evidence)
         report, markdown = FastPathReportBuilder().build_for_context(
             incident=incident,
             context=context,
@@ -497,11 +501,25 @@ class SLIAwareRCAService(AgentRCAService):
             fault_localization=fault_localization,
             sli_assessment=assessment,
             limitations=(reason,),
-            past_incidents=self._past_incidents(incident, context, evidence),
+            past_incidents=past_incidents,
         )
-        if self._feedback is not None and report.get("fault_localization"):
+        knowledge = self._state.knowledge
+        guidance_added = append_follow_up_checks(
+            report,
+            incident=incident,
+            evidence=evidence,
+            has_past_incidents=bool(past_incidents),
+            past_incident_relevance_review=bool(
+                knowledge is not None
+                and knowledge.audit.get("excluded_counts", {}).get(
+                    "past_incident_relevance_review", 0
+                )
+            ),
+        )
+        feedback_applies = self._feedback is not None and report.get("fault_localization")
+        if feedback_applies:
             self._feedback.adjust(incident, context, report)
-            validate_contract("rca-report.schema.json", report)
+        if guidance_added or feedback_applies:
             markdown = render_markdown(report)
         self._repository.store_report(report, markdown)
         reported = self._repository.transition(

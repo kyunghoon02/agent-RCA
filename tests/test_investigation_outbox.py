@@ -32,13 +32,20 @@ class InvestigationOutboxTests(unittest.TestCase):
         enqueue.assert_called_with(incident, report)
 
     def test_marker_is_exclusive_to_new_opted_in_sli_reports(self):
-        for enabled, inserted, assessment in (
-            (True, True, True),
-            (True, False, True),
-            (False, True, True),
-            (True, True, False),
+        for enabled, inserted, report_fields, expected_marker in (
+            (True, True, {"sli_assessment": {"sli_kind": "latency"}}, True),
+            (True, False, {"sli_assessment": {"sli_kind": "latency"}}, False),
+            (False, True, {"sli_assessment": {"sli_kind": "latency"}}, False),
+            (True, True, {}, False),
+            (True, True, {
+                "sli_assessment": {"impact": {"status": "DEGRADED"}},
+                "root_cause": {"cause_id": "cause"},
+            }, False),
+            (True, True, {"sli_assessment": {"impact": {"status": "NOT_DEGRADED"}}}, False),
+            (True, True, {"sli_assessment": {"outcome": "NO_SLI_REGRESSION"}}, False),
+            (True, True, {"sli_assessment": {"impact": {"status": "INSUFFICIENT_DATA"}}}, True),
         ):
-            with self.subTest(enabled=enabled, inserted=inserted, assessment=assessment):
+            with self.subTest(enabled=enabled, inserted=inserted, report_fields=report_fields):
                 self.cursor.execute.reset_mock()
                 report = {
                     "report_id": "report",
@@ -46,9 +53,8 @@ class InvestigationOutboxTests(unittest.TestCase):
                     "context_id": "context",
                     "status": "conclusive",
                     "generated_at": "2026-12-31T00:00:00Z",
+                    **report_fields,
                 }
-                if assessment:
-                    report["sli_assessment"] = {"sli_kind": "latency"}
                 self.cursor.fetchone.side_effect = [
                     ("incident", {"evidence_ids": []}),
                     ("report",) if inserted else None,
@@ -69,4 +75,4 @@ class InvestigationOutboxTests(unittest.TestCase):
                 statements = [call.args[0] for call in self.cursor.execute.call_args_list]
                 self.assertIn("INSERT INTO rca_reports", statements[1])
                 has_marker = any("INSERT INTO investigation_outbox" in sql for sql in statements)
-                self.assertEqual(has_marker, enabled and inserted and assessment)
+                self.assertEqual(has_marker, expected_marker)

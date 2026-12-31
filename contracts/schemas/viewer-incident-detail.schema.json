@@ -38,6 +38,39 @@
         }
       }
     },
+    "analysis_update": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["report_id", "status", "cause_candidates", "stop_reason"],
+      "properties": {
+        "report_id": {"type": "string", "pattern": "^rpt-[a-z0-9][a-z0-9-]{7,63}$"},
+        "status": {"enum": ["confirmed", "suspected", "inconclusive"]},
+        "cause_candidates": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["resource", "family", "level", "support_ids"],
+            "properties": {
+              "resource": {"$ref": "#/$defs/analysisIdentifier"},
+              "family": {"enum": ["exhaustion", "saturation", "contention", "availability", "performance"]},
+              "level": {"enum": ["suspected", "likely", "highly_likely", "confirmed"]},
+              "support_ids": {
+                "type": "array", "minItems": 1, "uniqueItems": true,
+                "items": {"$ref": "#/$defs/analysisIdentifier"}
+              }
+            }
+          }
+        },
+        "stop_reason": {
+          "enum": [
+            null, "time_budget", "cost_budget", "probe_budget", "probes_exhausted",
+            "sufficient_evidence"
+          ]
+        }
+      }
+    },
     "agent_runs": {
       "type": "array", "maxItems": 50,
       "items": {"$ref": "urn:agent-rca:schema:agent-run-audit"}
@@ -60,6 +93,9 @@
     }
   },
   "$defs": {
+    "analysisIdentifier": {
+      "type": "string", "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.:/@+<>-]{0,254}$"
+    },
     "timelineEvent": {
       "type": "object", "additionalProperties": false,
       "required": ["occurred_at", "stage", "event_type", "evidence_ids", "details"],

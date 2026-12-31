@@ -312,6 +312,11 @@ class PostgreSQLIncidentMemoryRepository:
 
         index = self._vector_index
         if index is None:
+            if not self._read(
+                f"SELECT 1 FROM incident_memories AS memory WHERE {_SCOPE_SQL} LIMIT 1",
+                _scope_parameters(scope),
+            ):
+                return ()
             raise KnowledgeRepositoryError("past Incident vector index is unavailable")
         source = f"""
             FROM incident_memories AS memory

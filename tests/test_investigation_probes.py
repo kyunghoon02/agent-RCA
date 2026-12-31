@@ -10,7 +10,7 @@ from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
 from incident_platform.active_investigation import investigate
-from incident_platform.investigation_probes import build_probes, signal_hints
+from incident_platform.investigation_probes import build_probes, discover_catalog, signal_hints
 
 
 class InvestigationProbeTests(unittest.TestCase):
@@ -68,6 +68,8 @@ class InvestigationProbeTests(unittest.TestCase):
                         "wait_ms": ("0", "25", "4"),
                         "queue_depth": ("0", "6", "2"),
                     }.get(entry["signal"], levels)
+                if test.mode == "extended":
+                    levels = ("0.3", "0.8", "0.6", "0.9", "0.7")
                 series = {
                     "metric": {
                         **{k: test.config[k] for k in ("cluster_id", "namespace", "environment")},
@@ -75,7 +77,7 @@ class InvestigationProbeTests(unittest.TestCase):
                         **entry,
                         "sensitive_returned_label": "SELECT secret FROM users",
                     },
-                    "values": [[first + offset, level] for offset, level in zip((0, 30, 60), levels)],
+                    "values": [[first + index * 30, level] for index, level in enumerate(levels)],
                 }
                 result = [series]
                 payload = {"status": "success", "data": {"resultType": "matrix", "result": result}}
@@ -133,10 +135,10 @@ class InvestigationProbeTests(unittest.TestCase):
         self.addCleanup(server.shutdown)
         self.url = f"http://127.0.0.1:{server.server_port}"
 
-    def build(self):
+    def build(self, **kwargs):
         return build_probes(
             self.config, service="checkoutservice", start=self.start, end=self.end,
-            prometheus_url=self.url,
+            prometheus_url=self.url, **kwargs,
         )
 
     def configure_discovery(self):
@@ -267,6 +269,106 @@ class InvestigationProbeTests(unittest.TestCase):
         }
         with self.assertRaisesRegex(ValueError, "reserved"):
             self.build()
+
+    def test_prefix_discovery_adds_and_removes_unregistered_signals(self):
+        self.configure_discovery()
+        self.config["discovery"]["signal_prefixes"] = ["custom_", "request_", "cache_"]
+        self.discovered = [
+            self.catalog_row("custom_jobs", "worker", origin="internal"),
+            self.catalog_row("custom_jobs", "other-service", service="paymentservice"),
+            self.catalog_row("custom_jobs", "other-env", environment="development"),
+            self.catalog_row("custom_jobs", "other-cluster", cluster_id="other"),
+            self.catalog_row("custom_jobs", "other-namespace", namespace="other"),
+            self.catalog_row("custom_jobs", "raw-label", message="private"),
+            self.catalog_row("custom_jobs", "noncanonical", __name__="another_metric"),
+            self.catalog_row("custom_jobs", "unsupported-kind", kind="sql"),
+            self.catalog_row("cache_hit_ratio", "wrong-kind", kind="trace"),
+            self.catalog_row("request_rate", "reserved"),
+            self.catalog_row("unmatched_jobs", "worker"),
+        ]
+        probes = self.build()
+        self.assertEqual(list(probes)[2:], ["worker:custom_jobs"])
+        query = self.calls[0][1]["query"][0]
+        self.assertIn('__name__=~"rca_investigation_(custom_|request_|cache_)[a-z0-9_]*"', query)
+        self.assertNotIn("worker:custom_jobs", signal_hints(self.config, "checkoutservice", list(probes)))
+        [observation] = probes["worker:custom_jobs"]()
+        self.assertEqual((observation["signal"], observation["value"]), ("custom_jobs", 0.8))
+        catalog = discover_catalog(
+            self.config, service="checkoutservice", start=self.start, end=self.end, prometheus_url=self.url,
+        )
+        self.assertFalse(catalog[0]["discovered"])
+        self.assertEqual(catalog[-1], {
+            "key": "worker:custom_jobs", "kind": "metric", "signal": "custom_jobs",
+            "subject": "worker", "discovered": True,
+        })
+        self.discovered.clear()
+        self.assertNotIn("worker:custom_jobs", self.build())
+        self.mode = "gap"
+        self.assertEqual(discover_catalog(
+            self.config, service="checkoutservice", start=self.start, end=self.end, prometheus_url=self.url,
+        ), [])
+
+    def test_prefix_discovery_requires_opt_in_and_a_configured_service(self):
+        self.configure_discovery()
+        self.config["discovery"] = {"enabled": False, "signal_prefixes": ["custom_"]}
+        self.discovered = [self.catalog_row("custom_jobs", "worker")]
+        self.assertNotIn("worker:custom_jobs", self.build())
+        self.config["discovery"]["enabled"] = True
+        self.config["services"].pop("checkoutservice")
+        self.config["open_signals"].clear()
+        self.assertEqual(self.build(), {})
+        self.assertEqual(self.calls, [])
+        for prefixes in ([], None, ["."], ["custom.*"], [""], ["a"], ["foo", "foo"]):
+            with self.subTest(prefixes=prefixes):
+                self.config["discovery"]["signal_prefixes"] = prefixes
+                with self.assertRaisesRegex(ValueError, "signal_prefixes"):
+                    self.build()
+
+    def test_prefix_candidates_fill_only_remaining_slots_after_registered_signals(self):
+        self.configure_discovery()
+        self.config["discovery"]["signal_prefixes"] = ["custom_"]
+        self.discovered = [
+            *[self.catalog_row("custom_jobs", f"aaa-{index:02}") for index in range(20)],
+            self.catalog_row("db_reads", "zzz"),
+        ]
+        self.assertEqual(list(self.build())[2:], [
+            "zzz:db_reads", *[f"aaa-{index:02}:custom_jobs" for index in range(9)],
+        ])
+        self.discovered *= 3
+        self.assertEqual(len(self.build()), 2)
+
+    def test_detail_sink_gets_once_only_bounded_successful_samples(self):
+        captured = []
+        probes = self.build(detail_sink=lambda *detail: captured.append(detail))
+        probe = probes["orders-pool:utilization"]
+        [observation] = probe()
+        self.assertEqual(probe(), [observation])
+        [detail] = captured
+        self.assertEqual(detail, (
+            observation,
+            {
+                "kind": "pool", "signal": "utilization", "aggregation": "max",
+                "sample_count": 3, "baseline_count": 3, "truncated": False,
+            },
+            [
+                {"at": (self.start + timedelta(seconds=offset)).isoformat(), "value": value}
+                for offset, value in ((0, 0.3), (30, 0.8), (60, 0.6))
+            ],
+        ))
+        self.mode = "gap"
+        self.assertEqual(probes["place-order:duration_ms"](), [])
+        self.assertEqual(len(captured), 1)
+
+    def test_detail_sink_keeps_only_three_extreme_incident_samples(self):
+        self.mode = "extended"
+        self.end += timedelta(minutes=1)
+        captured = []
+        self.build(detail_sink=lambda *detail: captured.append(detail))["orders-pool:utilization"]()
+        [(observation, attributes, samples)] = captured
+        self.assertEqual(observation["value"], 0.9)
+        self.assertEqual((attributes["sample_count"], attributes["baseline_count"]), (5, 5))
+        self.assertTrue(attributes["truncated"])
+        self.assertEqual([sample["value"] for sample in samples], [0.8, 0.9, 0.7])
 
     def test_scoped_read_with_separate_baseline_and_cached_result(self):
         probes = self.build()

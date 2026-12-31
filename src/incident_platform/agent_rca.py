@@ -33,6 +33,7 @@ import anthropic
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from .contracts import validate_contract
+from .common_guidance import append_follow_up_checks
 from .deterministic import (
     ROOT_CAUSE_EVIDENCE_REQUIREMENTS,
     DeterministicRCAEngine,
@@ -1594,6 +1595,7 @@ class AgentRCAService:
         evidence_gate: Optional[EvidenceGate] = None,
         candidate_selector: Optional[EvidenceCandidateSelector] = None,
         monotonic_clock=monotonic,
+        include_past_incidents: bool = True,
     ) -> None:
         self._repository = repository
         self._retriever = retriever
@@ -1602,6 +1604,7 @@ class AgentRCAService:
         self._gate = evidence_gate or EvidenceGate()
         self._candidate_selector = candidate_selector or EvidenceCandidateSelector()
         self._monotonic = monotonic_clock
+        self._include_past_incidents = include_past_incidents
 
     def run(
         self,
@@ -1708,6 +1711,7 @@ class AgentRCAService:
                 reason_code="REPORT_ACCEPTED",
                 investigation_view=investigation_view,
             )
+            past_incidents = reported_past_incidents(knowledge.references)
             report = self._build_report(
                 model_run.draft,
                 context,
@@ -1715,7 +1719,18 @@ class AgentRCAService:
                 completed_at,
                 symptom=symptom,
                 fault_localization=fault_localization,
-                past_incidents=reported_past_incidents(knowledge.references),
+                past_incidents=past_incidents,
+            )
+            append_follow_up_checks(
+                report,
+                incident=incident,
+                evidence=candidate_evidence,
+                has_past_incidents=bool(past_incidents),
+                past_incident_relevance_review=bool(
+                    knowledge.audit.get("excluded_counts", {}).get(
+                        "past_incident_relevance_review", 0
+                    )
+                ),
             )
             markdown = render_markdown(report)
             self._repository.store_agent_run(audit)
@@ -1780,8 +1795,9 @@ class AgentRCAService:
                 (alert["name"], alert.get("annotations", {}).get("summary", ""))
             ).split()
             terms.extend(word[:80] for word in words[:8])
-            document_types = (*document_types, PAST_INCIDENT_TYPE)
-            scope = PastIncidentScope.from_incident(incident, context)
+            if self._include_past_incidents:
+                document_types = (*document_types, PAST_INCIDENT_TYPE)
+                scope = PastIncidentScope.from_incident(incident, context)
         for item in evidence:
             terms.extend((item["kind"], item["source"], item["subject"]["name"]))
             terms.extend(str(item["summary"]).split()[:4])

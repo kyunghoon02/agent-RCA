@@ -1,0 +1,75 @@
+x-app-healthcheck: &app-healthcheck
+  test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=1).close()"]
+  interval: 2s
+  timeout: 2s
+  retries: 15
+
+services:
+  monolith:
+    image: agent-rca-live:local
+    build: ./app
+    profiles: [mono]
+    environment:
+      ROLE: monolith
+      PROFILE_DELAY_MS: ${PROFILE_DELAY_MS:-0}
+    ports:
+      - "127.0.0.1:18100:8000"
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck: *app-healthcheck
+
+  gateway:
+    image: agent-rca-live:local
+    build: ./app
+    profiles: [msa]
+    environment:
+      ROLE: gateway
+    ports:
+      - "127.0.0.1:18100:8000"
+    depends_on:
+      orders:
+        condition: service_healthy
+    healthcheck: *app-healthcheck
+
+  orders:
+    image: agent-rca-live:local
+    build: ./app
+    profiles: [msa]
+    environment:
+      ROLE: orders
+    depends_on:
+      db:
+        condition: service_healthy
+      cache:
+        condition: service_started
+      profile:
+        condition: service_healthy
+    healthcheck: *app-healthcheck
+
+  profile:
+    image: agent-rca-live:local
+    build: ./app
+    profiles: [msa]
+    environment:
+      ROLE: profile
+      PROFILE_DELAY_MS: ${PROFILE_DELAY_MS:-0}
+    healthcheck: *app-healthcheck
+
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: lab
+      POSTGRES_USER: lab
+      POSTGRES_PASSWORD: isolated-lab
+    ports:
+      - "127.0.0.1:18132:5432"
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "lab", "-d", "lab", "-h", "127.0.0.1"]
+      interval: 2s
+      timeout: 2s
+      retries: 15
+
+  cache:
+    image: redis:7-alpine
+    profiles: [msa]

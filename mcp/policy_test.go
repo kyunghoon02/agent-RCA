@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -37,7 +38,7 @@ func encodePolicy(t *testing.T, grants ...policyGrant) []byte {
 
 func TestPolicyStartupFailsClosed(t *testing.T) {
 	grant := policyGrant{remoteTestTokenA, "https://viewer-a.example.test", testToken,
-		"prod", "cluster", "default", []string{"checkout"}, []string{"get_incident"}}
+		"prod", "cluster", "default", []string{"checkout"}, []string{"get_incident"}, false}
 	valid := encodePolicy(t, grant)
 	for _, test := range []struct {
 		name      string
@@ -74,6 +75,7 @@ func TestScopedPolicyWithSDK(t *testing.T) {
 		token, upstreamToken, service, environment, cluster, id string
 		calls                                                   atomic.Int32
 		poison                                                  atomic.Bool
+		wrongDetailID                                           atomic.Bool
 	}
 	tenants := []*tenant{
 		{token: remoteTestTokenA, upstreamToken: "viewer-team-a-secret", service: "payments", environment: "prod", cluster: "cluster-a", id: "inc-aaaaaaaa"},
@@ -109,6 +111,17 @@ func TestScopedPolicyWithSDK(t *testing.T) {
 				fmt.Fprintf(w, `{"incident":%s}`, summary)
 			case incidentsPath + "/" + team.id + "/work", incidentsPath + "/" + team.id + "/recovery":
 				fmt.Fprintf(w, `{"incident_id":%q,"marker":%q}`, team.id, team.service)
+			case incidentsPath + "/" + team.id + "/investigation":
+				fmt.Fprintf(w, `{"incident_id":%q,"investigation":{"stop_reason":"probe_budget","findings":[],"observations":[{"raw_ref":%q,"attributes":{"sample":"masked"}}],"memory_guidance":{"status":"matched","suggested_keys":["worker:wait_ms"],"used_keys":[],"countercheck_keys":[],"missing_keys":[]}}}`, team.id, testRawRef)
+			case incidentsPath + "/" + team.id + "/investigation/evidence/" + testRawRef:
+				if r.Method != http.MethodGet || r.URL.RawQuery != "" {
+					t.Error("unexpected detail request")
+				}
+				id := team.id
+				if team.wrongDetailID.Load() {
+					id = tenants[0].id
+				}
+				fmt.Fprintf(w, `{"incident_id":%q,"sample":"masked"}`, id)
 			case "/api/v1/memory/search":
 				if q.Get("cluster_id") != team.cluster || q.Get("namespace") != namespace || q.Get("service") != team.service {
 					t.Error("unsafe memory query")
@@ -124,8 +137,9 @@ func TestScopedPolicyWithSDK(t *testing.T) {
 		if team == tenants[1] {
 			tools = tools[:len(tools)-1]
 		}
+		tools = append(slices.Clone(tools), "get_incident_investigation")
 		grants = append(grants, policyGrant{team.token, upstream.URL, team.upstreamToken,
-			team.environment, team.cluster, namespace, []string{team.service}, tools})
+			team.environment, team.cluster, namespace, []string{team.service}, tools, team == tenants[1]})
 	}
 
 	remote := httptest.NewUnstartedServer(nil)
@@ -171,15 +185,45 @@ func TestScopedPolicyWithSDK(t *testing.T) {
 			strings.Contains(got, "foreign") || strings.Contains(got, other.id) {
 			t.Fatalf("unexpected scoped list result: %q", got)
 		}
-		for _, tool := range []string{"get_incident", "get_incident_work", "get_recovery_verification"} {
+		for _, tool := range []string{"get_incident", "get_incident_work", "get_recovery_verification", "get_incident_investigation"} {
 			got, failed := call(t, session, tool, map[string]any{"incident_id": team.id})
 			if failed || !strings.Contains(got, team.id) || strings.Contains(got, other.id) {
 				t.Fatalf("%s did not return owned incident", tool)
+			}
+			if tool == "get_incident_investigation" && !strings.Contains(got, `"suggested_keys":["worker:wait_ms"]`) {
+				t.Fatalf("investigation did not preserve the Viewer guidance: %q", got)
+			}
+			if tool == "get_incident_investigation" {
+				allowed := grants[index].AllowInvestigationDetail
+				if strings.Contains(got, `"raw_ref"`) != allowed || strings.Contains(got, `"attributes"`) != allowed {
+					t.Fatalf("unexpected investigation detail visibility: %q", got)
+				}
 			}
 			got, failed = call(t, session, tool, map[string]any{"incident_id": other.id})
 			if !failed || got != errScope.Error() {
 				t.Fatalf("%s exposed a foreign lookup: %q", tool, got)
 			}
+		}
+		args := map[string]any{"incident_id": team.id, "raw_ref": testRawRef}
+		before = team.calls.Load()
+		got, failed = call(t, session, "get_incident_investigation", args)
+		if grants[index].AllowInvestigationDetail {
+			if failed || !strings.Contains(got, team.id) || !strings.Contains(got, `"sample":"masked"`) || team.calls.Load() != before+2 {
+				t.Fatalf("owned detail lookup failed: %q", got)
+			}
+			team.wrongDetailID.Store(true)
+			got, failed = call(t, session, "get_incident_investigation", args)
+			if !failed || got != errScope.Error() {
+				t.Fatalf("detail with wrong incident ID leaked: %q", got)
+			}
+			before = team.calls.Load()
+			args["incident_id"] = other.id
+			got, failed = call(t, session, "get_incident_investigation", args)
+			if !failed || got != errScope.Error() || team.calls.Load() != before+1 {
+				t.Fatalf("foreign incident reached detail lookup: %q", got)
+			}
+		} else if !failed || got != errScope.Error() || team.calls.Load() != before {
+			t.Fatalf("ungranted detail lookup reached Viewer: %q", got)
 		}
 		got, failed = call(t, session, "list_incidents", map[string]any{"cursor": "external_cursor"})
 		if !failed || got != errScope.Error() {
@@ -249,7 +293,7 @@ func TestScopedDiscoveryWithSDK(t *testing.T) {
 	}))
 	t.Cleanup(upstream.Close)
 	grant := policyGrant{remoteTestTokenA, upstream.URL, testToken, "prod", "east", "app",
-		[]string{"payments", "ledger"}, []string{"get_discovery_graph", "diff_discovery_graph"}}
+		[]string{"payments", "ledger"}, []string{"get_discovery_graph", "diff_discovery_graph"}, false}
 	var config remoteConfig
 	if err := config.loadPolicy(writePolicy(t, encodePolicy(t, grant)), "", ""); err != nil {
 		t.Fatal(err)

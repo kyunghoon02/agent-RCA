@@ -28,6 +28,7 @@ import type { InvestigationResponse } from "@/lib/investigation";
 import { RefreshControls } from "@/components/incidents/refresh-controls";
 import { hasKoreanProse, type ProseLanguage } from "@/lib/report-language";
 import { deriveDiagnosis } from "@/lib/diagnosis";
+import { readAnalysisUpdate } from "@/lib/analysis-update";
 import { DiagnosisPanel } from "./diagnosis-panel";
 import { LifecycleStepper } from "./lifecycle-stepper";
 import { InvestigationPanel } from "./investigation-panel";
@@ -114,6 +115,12 @@ export function IncidentDetailView({ incidentId }: { incidentId: string }) {
   }, [complete, detail.error, work.data, work.error]);
 
   const data = detail.data;
+  const analysisUpdate = React.useMemo(
+    () => data?.incident.incident_id === incidentId
+      ? readAnalysisUpdate(data.analysis_update, data.reports)
+      : undefined,
+    [data, incidentId],
+  );
   const workData = work.data;
   const lifecycle = React.useMemo(() => data && deriveLifecycle(
     data.incident.status,
@@ -208,6 +215,9 @@ export function IncidentDetailView({ incidentId }: { incidentId: string }) {
         work={work.data}
         reports={data.reports}
         diagnosis={diagnosis}
+        analysisUpdate={analysisUpdate}
+        updateLanguage={language}
+        evidence={data.evidence}
         language={tab === "report" && data.reports[0] && hasKoreanProse(data.reports[0].report) ? language : "en"}
         onOpenReport={tab !== "report" ? openReport : undefined}
         onFocusEvidence={focusEvidence}
@@ -266,6 +276,8 @@ export function IncidentDetailView({ incidentId }: { incidentId: string }) {
       {investigation.data?.incident_id === incidentId &&
         (investigation.data.investigation || (complete && investigation.data.status)) && (
         <InvestigationPanel
+          key={incidentId}
+          language={language}
           result={investigation.data.investigation}
           status={investigation.data.status}
           evidenceIds={data.evidence.map((item) => item.evidence_id)}

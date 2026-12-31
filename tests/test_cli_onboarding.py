@@ -56,10 +56,10 @@ class InteractiveOnboardingTest(unittest.TestCase):
               }),
               patch.dict(os.environ, {"ANTHROPIC_API_KEY": "model-secret"}),
               patch("builtins.input", side_effect=["", "", "", "1", "y", str(repository),
-                                                  "y", "python", "anthropic", "", "y"]) as read):
+                                                  "y", "python", "anthropic", "", "", "y"]) as read):
             self.assertEqual(cli.main(["init", "--interactive", "--project-dir", str(self.project),
                                        "--prometheus-url", "http://metrics.test/private-path"]), 0)
-            self.assertEqual(read.call_count, 11)
+            self.assertEqual(read.call_count, 12)
         transcript = prompts.getvalue()
         for explanation, question in (
             ("읽기 전용", "Git 저장소를 연결할까요"),
@@ -309,7 +309,7 @@ class InteractiveOnboardingTest(unittest.TestCase):
                                                else "unix:///var/run/docker.sock")
 
         with (patch.dict(os.environ, {"DISCOVERY_TOKEN": "foreign-secret"}),
-              patch.object(cli, "integration", side_effect=lambda target, **_: setups[target]),
+              patch.object(cli, "integration", side_effect=lambda target, **_: setups.get(target)),
               patch.object(cli, "docker_call", side_effect=docker)):
             config, adapter = cli.load_project(self.project)
             command, env = cli.compose_command(self.project, cli.runtime_env(self.project, config, adapter))

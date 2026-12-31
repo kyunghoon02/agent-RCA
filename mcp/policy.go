@@ -29,14 +29,15 @@ type policyFile struct {
 }
 
 type policyGrant struct {
-	Token             string   `json:"token"`
-	ViewerOrigin      string   `json:"viewer_origin"`
-	ViewerBearerToken string   `json:"viewer_bearer_token"`
-	Environment       string   `json:"environment"`
-	ClusterID         string   `json:"cluster_id"`
-	Namespace         string   `json:"namespace"`
-	Services          []string `json:"services"`
-	Tools             []string `json:"tools"`
+	Token                    string   `json:"token"`
+	ViewerOrigin             string   `json:"viewer_origin"`
+	ViewerBearerToken        string   `json:"viewer_bearer_token"`
+	Environment              string   `json:"environment"`
+	ClusterID                string   `json:"cluster_id"`
+	Namespace                string   `json:"namespace"`
+	Services                 []string `json:"services"`
+	Tools                    []string `json:"tools"`
+	AllowInvestigationDetail bool     `json:"allow_investigation_detail,omitempty"`
 }
 
 type viewerScope struct {
@@ -48,6 +49,7 @@ var scopedTools = []string{
 	"list_incidents", "get_incident", "get_incident_work",
 	"get_recovery_verification", "search_incident_memory",
 	"get_discovery_graph", "diff_discovery_graph",
+	"get_incident_investigation",
 }
 
 func (config *remoteConfig) loadPolicy(path, legacyOrigin, legacyToken string) error {
@@ -102,6 +104,7 @@ func (config *remoteConfig) loadPolicy(path, legacyOrigin, legacyToken string) e
 		origins[originKey] = true
 		credentials[grant.Token], credentials[grant.ViewerBearerToken] = true, true
 		client.scope = &viewerScope{grant.Environment, grant.ClusterID, grant.Namespace, grant.Services}
+		client.allowInvestigationDetail = grant.AllowInvestigationDetail
 		server, err := newServer(client)
 		if err != nil {
 			return errPolicy
@@ -199,7 +202,7 @@ func policyField(name string, depth int) bool {
 		return name == "version" || name == "grants"
 	case 2:
 		switch name {
-		case "token", "viewer_origin", "viewer_bearer_token", "environment", "cluster_id", "namespace", "services", "tools":
+		case "token", "viewer_origin", "viewer_bearer_token", "environment", "cluster_id", "namespace", "services", "tools", "allow_investigation_detail":
 			return true
 		}
 	}

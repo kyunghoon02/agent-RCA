@@ -4,6 +4,7 @@ import { IncidentDetailView } from "@/components/incident-detail/incident-detail
 import { FixtureViewerAdapter, getViewerAdapter } from "@/lib/adapter";
 import { deriveDiagnosis } from "@/lib/diagnosis";
 import type { InvestigationFinding, InvestigationResponse } from "@/lib/investigation";
+import type { AnalysisUpdate, IncidentDetail } from "@/lib/types";
 
 vi.mock("@/lib/adapter", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/adapter")>();
@@ -44,7 +45,7 @@ async function renderDetail(id: string, investigation?: InvestigationResponse["i
   render(<IncidentDetailView incidentId={id} />);
   await advance();
   expect(screen.getByRole("heading", { name: detail.incident.alert.name })).toBeVisible();
-  return { fetchDetail, fetchWork, work };
+  return { detail, fetchDetail, fetchWork, work };
 }
 
 function setHidden(value: boolean) {
@@ -71,6 +72,116 @@ describe("incident detail request counts", () => {
   it("keeps the existing detail layout when there is no investigation", async () => {
     await renderDetail(activeId, null);
     expect(screen.queryByRole("heading", { name: "Additional investigation" })).not.toBeInTheDocument();
+  });
+
+  it("shows the initial diagnosis immediately and picks up a verdict through regular polling", async () => {
+    const { detail, fetchDetail } = await renderDetail("inc-frontend-0003");
+    expect(screen.getByRole("button", { name: "Open RCA Report" })).toBeVisible();
+    expect(screen.queryByRole("heading", { name: "최신 진단" })).not.toBeInTheDocument();
+
+    const update: AnalysisUpdate = {
+      report_id: detail.reports[0].report.report_id,
+      status: "suspected",
+      cause_candidates: [{
+        resource: "redis",
+        family: "saturation",
+        level: "likely",
+        support_ids: [detail.evidence[0].evidence_id, "investigation-observation"],
+      }],
+      stop_reason: "time_budget",
+    };
+    fetchDetail.mockResolvedValue({ ...detail, analysis_update: update });
+    await advance(baseline ? 2_000 : 15_000);
+
+    const diagnosis = within(screen.getByRole("heading", { name: "최신 진단" }).closest("section")!);
+    expect(diagnosis.getByText("최초 분석")).toBeVisible();
+    expect(diagnosis.getByText("의심")).toBeVisible();
+    expect(diagnosis.getByText("redis")).toBeVisible();
+    expect(diagnosis.getByText("시간 한도 도달")).toBeVisible();
+    expect(diagnosis.getByText("investigation-observation")).toBeVisible();
+    expect(diagnosis.getByRole("button", { name: detail.evidence[0].evidence_id })).toBeVisible();
+    expect(fetchDetail).toHaveBeenCalledTimes(2);
+
+    fetchDetail.mockResolvedValue({
+      ...detail,
+      analysis_update: { ...update, status: "inconclusive", cause_candidates: [] },
+    });
+    await advance(baseline ? 2_000 : 15_000);
+    expect(diagnosis.getByText("판정 보류")).toBeVisible();
+    expect(diagnosis.queryByText("redis")).not.toBeInTheDocument();
+    expect(fetchDetail).toHaveBeenCalledTimes(3);
+
+    fetchDetail.mockResolvedValue({
+      ...detail,
+      analysis_update: {
+        ...update,
+        status: "confirmed",
+        cause_candidates: [{ ...update.cause_candidates[0], level: "confirmed" }],
+        stop_reason: "sufficient_evidence",
+      },
+    });
+    await advance(baseline ? 2_000 : 15_000);
+    expect(diagnosis.getByText("확정", { exact: true })).toBeVisible();
+    expect(diagnosis.getByText("최초 분석")).toBeVisible();
+    expect(diagnosis.getByText("충분한 근거 확보")).toBeVisible();
+    expect(diagnosis.getByText(/직접 관측한 장애 기전/)).toHaveAttribute("lang", "ko");
+    expect(diagnosis.queryByText("시간 한도 도달")).not.toBeInTheDocument();
+    expect(fetchDetail).toHaveBeenCalledTimes(4);
+  });
+
+  it.each(["mismatched report", "malformed candidate", "existing root cause"])(
+    "keeps the initial diagnosis for an inapplicable update (%s)",
+    async (scenario) => {
+      const { detail, fetchDetail } = await renderDetail(
+        scenario === "existing root cause" ? completedId : "inc-frontend-0003",
+      );
+      const analysis_update = {
+        report_id: scenario === "mismatched report" ? "older-report" : detail.reports[0].report.report_id,
+        status: "confirmed",
+        cause_candidates: [{
+          resource: scenario === "malformed candidate" ? {} : "redis",
+          family: "dependency",
+          level: "confirmed",
+          support_ids: ["investigation-observation"],
+        }],
+        stop_reason: null,
+      };
+      fetchDetail.mockResolvedValue({ ...detail, analysis_update } as IncidentDetail);
+      await advance(baseline ? 2_000 : 15_000);
+      expect(screen.queryByRole("heading", { name: "최신 진단" })).not.toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Open RCA Report" })).toBeVisible();
+    },
+  );
+
+  it.each([
+    { status: "confirmed", levels: [], supportIds: [] },
+    { status: "confirmed", levels: ["likely"], supportIds: ["observation"] },
+    { status: "confirmed", levels: ["confirmed"], supportIds: [] },
+    { status: "confirmed", levels: ["confirmed", "likely"], supportIds: ["observation"] },
+    { status: "confirmed", levels: ["confirmed", "confirmed"], supportIds: ["observation"] },
+    { status: "suspected", levels: ["confirmed"], supportIds: ["observation"] },
+    { status: "inconclusive", levels: ["confirmed"], supportIds: ["observation"] },
+  ] as const)("keeps the initial diagnosis for conflicting verdicts ($status, $levels, $supportIds)", async ({
+    status, levels, supportIds,
+  }) => {
+    const { detail, fetchDetail } = await renderDetail("inc-frontend-0003");
+    fetchDetail.mockResolvedValue({
+      ...detail,
+      analysis_update: {
+        report_id: detail.reports[0].report.report_id,
+        status,
+        cause_candidates: levels.map((level, index) => ({
+          resource: index === 0 ? "redis" : "database",
+          family: "saturation",
+          level,
+          support_ids: [...supportIds],
+        })),
+        stop_reason: null,
+      },
+    });
+    await advance(baseline ? 2_000 : 15_000);
+    expect(screen.queryByRole("heading", { name: "최신 진단" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Open RCA Report" })).toBeVisible();
   });
 
   it("shows separate findings and lets readers inspect counterevidence", async () => {

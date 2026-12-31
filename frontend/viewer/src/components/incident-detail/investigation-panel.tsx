@@ -1,15 +1,24 @@
+"use client";
+
+import { useState } from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { formatTimestamp } from "@/lib/format";
+import { isInvestigationStopReason, isMemoryGuidance, readInvestigationAttribution, sameMemoryGuidance } from "@/lib/investigation";
+import type { ProseLanguage } from "@/lib/report-language";
+import { MemoryGuidanceSummary } from "./memory-guidance-summary";
 import { RequestComparison } from "./request-comparison";
 import type {
   CodeOverlap,
   CrossServiceInvestigation,
+  InvestigationAttribution,
   InvestigationFinding,
   InvestigationObservation,
   InvestigationResponse,
   InvestigationStatus,
+  InvestigationStopReason,
+  MemoryGuidance,
   RequestComparisonSummary,
 } from "@/lib/investigation";
 
@@ -85,8 +94,39 @@ const reasonDetails: Record<InvestigationStatus["reasons"][number], [string, str
   insufficient_evidence: ["증거 부족", "장애 전후의 독립 지표와 로그를 대조하세요."],
 };
 
-function StatusSummary({ status }: { status: InvestigationStatus }) {
+const stopDetails = {
+  en: {
+    time_budget: ["Time limit reached", "Query the remaining signals for the incident window."],
+    cost_budget: ["Cost limit reached", "Check query costs and the remaining budget."],
+    probe_budget: ["Probe limit reached", "Check the highest-priority remaining signals first."],
+    result_missing: ["Investigation result missing", "Check the job queue and result storage."],
+    investigation_error: ["Investigation failed", "Check the worker logs for the error."],
+    probes_exhausted: ["Available probes completed", "If evidence is insufficient, check for additional telemetry."],
+    sufficient_evidence: ["Sufficient evidence collected", "The investigation verified a directly observed failure mechanism and ended early."],
+  },
+  ko: {
+    time_budget: ["시간 한도 도달", "장애 시간대의 남은 신호를 조회하세요."],
+    cost_budget: ["비용 한도 도달", "조회 비용과 남은 예산을 확인하세요."],
+    probe_budget: ["조회 횟수 한도 도달", "남은 신호를 우선순위 순으로 확인하세요."],
+    result_missing: ["조사 결과 없음", "작업 대기열과 결과 저장소를 확인하세요."],
+    investigation_error: ["조사 실행 오류", "워커 로그에서 오류를 확인하세요."],
+    probes_exhausted: ["준비된 조회 완료", "증거가 부족하면 추가 계측 데이터를 확인하세요."],
+    sufficient_evidence: ["충분한 근거 확보", "직접 관측한 장애 기전을 확인해 조사를 조기에 종료했습니다."],
+  },
+} satisfies Record<ProseLanguage, Record<InvestigationStopReason, [string, string]>>;
+
+export function StopReason({ reason, language }: { reason: InvestigationStopReason; language: ProseLanguage }) {
+  const [label, next] = stopDetails[language][reason];
+  return (
+    <p lang={language} className="text-xs text-muted-foreground">
+      <span className="font-medium text-foreground">{label}</span>{" · "}{next}
+    </p>
+  );
+}
+
+function StatusSummary({ status, stopReason }: { status: InvestigationStatus; stopReason?: InvestigationStopReason }) {
   const { queries } = status;
+  const reasons = status.reasons.filter((reason) => reason !== stopReason);
   return (
     <div lang="ko" className="space-y-1 text-xs">
       <div className="flex flex-wrap gap-2">
@@ -98,9 +138,9 @@ function StatusSummary({ status }: { status: InvestigationStatus }) {
           ? `조회 성공 ${queries.success}건 · 실패 ${queries.failure}건 · 누락 ${queries.missing}건`
           : "조회 건수 기록 없음"}
       </p>
-      {status.reasons.length > 0 && (
+      {reasons.length > 0 && (
         <ul className="space-y-1 text-muted-foreground" aria-label="조사 사유와 다음 확인 방법">
-          {status.reasons.map((reason) => {
+          {reasons.map((reason) => {
             const details = reasonDetails[reason];
             if (!details) return null;
             const [label, next] = details;
@@ -124,17 +164,23 @@ export function InvestigationPanel({
   evidenceIds,
   onFocusEvidence,
   stale,
+  language = "en",
 }: {
   result: InvestigationResponse["investigation"];
   status?: InvestigationStatus;
   evidenceIds: string[];
   onFocusEvidence: (id: string) => void;
   stale: boolean;
+  language?: ProseLanguage;
 }) {
   const crossService = result?.cross_service;
   const overlaps = result?.code_correlations;
+  const attribution = readInvestigationAttribution(result?.attribution);
+  const guidance = result?.memory_guidance;
+  const hasGuidance = isMemoryGuidance(guidance);
+  const stopReason = isInvestigationStopReason(result?.stop_reason) ? result.stop_reason : undefined;
   const hasOriginal = result && (result.selection || result.findings.length || result.observations.length);
-  if (!status && !hasOriginal && !crossService && !overlaps?.length) return null;
+  if (!status && !hasOriginal && !crossService && !overlaps?.length && !hasGuidance && !stopReason && !attribution) return null;
 
   const lookup: EvidenceLookup = {
     observations: new Map(result?.observations.map((item) => [item.evidence_id, item])),
@@ -158,35 +204,98 @@ export function InvestigationPanel({
             </p>
           )}
         </div>
-        {status && <StatusSummary status={status} />}
-        {crossService && <ServiceReassessment result={crossService} />}
+        {status && <StatusSummary status={status} stopReason={stopReason} />}
+        {stopReason && <StopReason reason={stopReason} language={language} />}
+        {attribution && <AttributionSummary attribution={attribution} lookup={lookup} />}
+        {hasGuidance && <MemoryGuidanceSummary guidance={guidance} language={language} />}
+        {crossService && (
+          <ServiceReassessment
+            result={crossService}
+            language={language}
+            originalService={result?.selection?.service}
+            originalGuidance={hasGuidance ? guidance : undefined}
+            originalStopReason={stopReason}
+          />
+        )}
         {overlaps && <CodeOverlaps overlaps={overlaps} lookup={lookup} />}
         {result && Boolean(hasOriginal) && (crossService ? (
           <details className="text-xs">
             <summary className="cursor-pointer font-medium">Original investigation evidence</summary>
             <div className="mt-2 space-y-3">
-              <OriginalInvestigation result={result} lookup={lookup} />
+              <OriginalInvestigation result={result} lookup={lookup} investigatedService={attribution?.investigated_service} />
             </div>
           </details>
-        ) : <OriginalInvestigation result={result} lookup={lookup} />)}
+        ) : <OriginalInvestigation result={result} lookup={lookup} investigatedService={attribution?.investigated_service} />)}
       </Card>
     </section>
   );
 }
 
-function OriginalInvestigation({ result, lookup }: {
+function AttributionSummary({ attribution, lookup }: {
+  attribution: InvestigationAttribution;
+  lookup: EvidenceLookup;
+}) {
+  const { investigated_service, affected_services, cause_candidates } = attribution;
+  return (
+    <div className="space-y-2 text-xs">
+      {(investigated_service || affected_services.length > 0) && (
+        <dl className="space-y-1 break-words">
+          {investigated_service && (
+            <div>
+              <dt className="inline font-medium">Service investigated</dt>{" "}
+              <dd className="inline">{investigated_service}</dd>
+            </div>
+          )}
+          {affected_services.length > 0 && (
+            <div>
+              <dt className="inline font-medium">Affected services</dt>{" "}
+              <dd className="inline">{affected_services.join(", ")}</dd>
+            </div>
+          )}
+        </dl>
+      )}
+      {cause_candidates.length > 0 && (
+        <div className="space-y-2">
+          <h3 className="font-semibold">Cause resource candidates</h3>
+          <p className="text-muted-foreground">
+            Confidence applies to supporting findings. Cause attribution remains provisional.
+          </p>
+          <ul className="space-y-2">
+            {cause_candidates.map(({ resource, family, level, support_ids }, index) => (
+              <li key={index} className="space-y-1 rounded-md border border-border p-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="break-all font-medium">{resource}</span>
+                  {family && <span className="break-all text-muted-foreground">{family}</span>}
+                  {Object.hasOwn(levels, level) && (
+                    <Badge tone="outline">Finding confidence: {levels[level as keyof typeof levels]}</Badge>
+                  )}
+                </div>
+                <EvidenceReferences label="Supporting evidence" ids={support_ids} lookup={lookup} />
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function OriginalInvestigation({ result, lookup, investigatedService }: {
   result: NonNullable<InvestigationResponse["investigation"]>;
   lookup: EvidenceLookup;
+  investigatedService?: string;
 }) {
   const { selection } = result;
   return (
     <>
       {selection && (
         <dl className="space-y-1 break-words text-xs">
-          <div>
-            <dt className="inline font-medium">Service investigated</dt>{" "}
-            <dd className="inline">{selection.service}</dd>
-          </div>
+          {selection.service !== investigatedService && (
+            <div>
+              <dt className="inline font-medium">{investigatedService ? "Initially selected service" : "Service investigated"}</dt>{" "}
+              <dd className="inline">{selection.service}</dd>
+            </div>
+          )}
           <div>
             <dt className="inline font-medium">Alert entry point</dt>{" "}
             <dd className="inline">{selection.entrypoint}</dd>
@@ -239,7 +348,16 @@ function OriginalInvestigation({ result, lookup }: {
   );
 }
 
-function ServiceReassessment({ result }: { result: CrossServiceInvestigation }) {
+function ServiceReassessment({
+  result, language, originalService, originalGuidance, originalStopReason,
+}: {
+  result: CrossServiceInvestigation;
+  language: ProseLanguage;
+  originalService?: string;
+  originalGuidance?: MemoryGuidance;
+  originalStopReason?: InvestigationStopReason;
+}) {
+  const [selectedService, setSelectedService] = useState<string>();
   const services = [...result.services].sort(
     (left, right) => (left.rank ?? Infinity) - (right.rank ?? Infinity),
   );
@@ -247,10 +365,29 @@ function ServiceReassessment({ result }: { result: CrossServiceInvestigation }) 
   for (const { rank } of services) {
     if (rank !== null) rankCounts.set(rank, (rankCounts.get(rank) ?? 0) + 1);
   }
+  const hasScopedDetails = services.some(({ memory_guidance, stop_reason }) =>
+    isMemoryGuidance(memory_guidance) || isInvestigationStopReason(stop_reason),
+  );
+  const activeService = services.find(({ service }) => service === selectedService)
+    ?? services.find(({ service }) => service === originalService)
+    ?? services[0];
+  const selectLabel = language === "ko" ? "조사 세부 정보를 볼 서비스" : "Service for investigation details";
 
   return (
     <div className="space-y-2 text-xs">
       <h3 className="font-semibold">Cross-service reassessment</h3>
+      {hasScopedDetails && services.length > 1 && (
+        <label lang={language} className="flex flex-wrap items-center gap-2">
+          {selectLabel}
+          <select
+            className="max-w-full rounded-md border border-border bg-background p-1"
+            value={activeService?.service}
+            onChange={(event) => setSelectedService(event.target.value)}
+          >
+            {services.map(({ service }) => <option key={service} value={service}>{service}</option>)}
+          </select>
+        </label>
+      )}
       {result.differential && <ComparisonCollectionStatus summary={result.differential} />}
       {result.relations.length > 0 && (
         <div className="space-y-1">
@@ -265,8 +402,16 @@ function ServiceReassessment({ result }: { result: CrossServiceInvestigation }) 
         </div>
       )}
       <ul className="space-y-2">
-        {services.map(({ service, rank, original_rank, onset, role, findings, observations, code_correlations, status, ranking, differential }) => {
+        {services.map(({
+          service, rank, original_rank, onset, role, findings, observations,
+          code_correlations, status, ranking, differential, memory_guidance, stop_reason,
+        }) => {
           const tied = rank !== null && (rankCounts.get(rank) ?? 0) > 1;
+          const selected = service === activeService?.service;
+          const isOriginalService = service === originalService;
+          const stopReason = selected && isInvestigationStopReason(stop_reason) ? stop_reason : undefined;
+          const showGuidance = selected && isMemoryGuidance(memory_guidance) &&
+            !(isOriginalService && originalGuidance && sameMemoryGuidance(originalGuidance, memory_guidance));
           const lookup: EvidenceLookup = {
             observations: new Map(observations.map((item) => [item.evidence_id, item])),
             // Service-local IDs cannot be resolved against the incident evidence index.
@@ -287,7 +432,11 @@ function ServiceReassessment({ result }: { result: CrossServiceInvestigation }) 
                   {onset && <span>Onset {formatTimestamp(onset)}</span>}
                 </p>
               )}
-              {status && <StatusSummary status={status} />}
+              {status && <StatusSummary status={status} stopReason={stopReason} />}
+              {stopReason && !(isOriginalService && stopReason === originalStopReason) && (
+                <StopReason reason={stopReason} language={language} />
+              )}
+              {showGuidance && <MemoryGuidanceSummary guidance={memory_guidance} language={language} />}
               {(ranking || differential) && <RequestComparison ranking={ranking} differential={differential} />}
               <CodeOverlaps overlaps={code_correlations} lookup={lookup} />
               {(findings.length > 0 || observations.length > 0) && (

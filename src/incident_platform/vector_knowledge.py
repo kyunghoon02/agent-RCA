@@ -527,6 +527,7 @@ class PostgreSQLVectorKnowledgeIndex:
                 reference_document_id=str(row[0]),
                 content_hash=str(row[1]),
                 score=float(row[2]),
+                cosine=max(-1.0, min(1.0, float(row[2]))),
             )
             for row in rows
         )

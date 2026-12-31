@@ -33,6 +33,7 @@ from .collection_commit import prepare_collection_commit
 from .contracts import validate_contract
 from .evidence import EvidenceWindow, parse_time
 from .errors import InvalidTransition, WorkLeaseLost
+from .investigation_policy import needs_investigation
 from .localization_collection import (
     LOCALIZATION_COLLECTION_EVENT,
     prepare_localization_collection,
@@ -841,7 +842,7 @@ class PostgreSQLIncidentRepository:
                     ),
                 )
                 if cursor.fetchone() is not None:
-                    if self._investigation_outbox and candidate.get("sli_assessment"):
+                    if self._investigation_outbox and needs_investigation(candidate):
                         # Capture the worker input in the report transaction.
                         # The queue retains this snapshot through relay
                         # acknowledgement and retries.

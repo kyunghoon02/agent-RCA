@@ -100,6 +100,58 @@ Anthropic을 선택한 경우 실행할 셸에서 `ANTHROPIC_API_KEY`를 제공�
   연결을 해제해도 이미 실행 중인 앱과 수신기는 그대로 남는다. 앱을 원래 명령으로 다시 실행하고
   해당 프로젝트의 `discovery`와 `discovery-api` 컨테이너를 정리한다.
 
+### 앱을 수정하지 않고 계측 준비하기
+
+`init`을 마친 뒤 앱 디렉터리를 지정한다. 아래의 `../checkout`은 실제 앱 경로로 바꾼다.
+Windows에서는 `./agent-rca` 대신 `.\agent-rca.cmd`를 쓴다.
+
+```sh
+./agent-rca instrument plan --app-dir ../checkout --otel --postgres
+./agent-rca instrument apply --app-dir ../checkout --otel --postgres --approve
+./agent-rca instrument status
+```
+
+필요한 항목만 선택한다. `plan`은 파일을 쓰지 않는다. `apply`는 전용 프로젝트 디렉터리 아래
+`instrumentation/`에 실행 도우미와 설정 예시를 만든다. 원본 소스, 패키지 목록, 기존 배포 설정은
+건드리지 않는다. 앱 실행과 재시작, Prometheus 설정 반영은 별도 작업이다.
+
+- Java는 `--java-agent`로 검토한 로컬 JAR을 지정할 수 있다. Python과 Node는 안내에 따라
+  계측 의존성을 준비한다. .NET은 프로파일러 환경을 준비하고 Go와 Rust는 SDK 안내를 따른다.
+- 이미 `connect otel`로 만든 로컬 수신기를 사용하려면 실행 도우미에 `--use-project-otel`을
+  지정한다. 예를 들어 Python 계측 환경을 준비한 뒤 기존 실행을 대체할 때만
+  `python .agent-rca/instrumentation/launch.py --use-project-otel -- python app.py`를 실행한다.
+  계측 토큰을 로그나 명령줄에 붙이지 않는다.
+- `--postgres`는 로컬 exporter 실행 도우미와 스크레이프 예시를 만든다. 모니터링 전용 계정과
+  exporter 실행 파일은 별도로 준비한다. DB 지표만으로 앱 내부 풀 대기를 측정할 수는 없다.
+- 해제할 때는 실행 중인 도우미와 별도 exporter를 중지하고 앱을 기존 명령으로 실행한다.
+  `./agent-rca instrument remove --approve`는 관리 파일을 검사하고 사용자 변경이 있으면 중단한다.
+
+#### Python과 Node 계측 패키지를 오프라인으로 설치하기
+
+검토한 ZIP과 신뢰할 수 있는 배포처에서 받은 SHA-256 값이 있으면 앱과 분리해 설치할 수 있다.
+아래 예시의 `$SHA256`은 해당 값으로 바꾼다.
+
+```sh
+./agent-rca instrument plan --runtime python --otel --offline-bundle bundle.zip --bundle-sha256 "$SHA256"
+./agent-rca instrument apply --runtime python --otel --offline-bundle bundle.zip --bundle-sha256 "$SHA256" --approve
+./agent-rca instrument status
+```
+
+ZIP 최상위에 `bundle.json`을 둔다. Python은 순수 Python 패키지와 의존성을 설치한 디렉터리의
+내용을 압축한다. 아래는 Python용 `bundle.json` 예시다.
+
+```json
+{"version":1,"runtime":"python","entry":"opentelemetry/instrumentation/auto_instrumentation/__init__.py"}
+```
+
+Node는 명령에 `--runtime node`를 쓰고 `runtime`을 `node`로 바꾼다. 의존성을 포함한
+`node_modules`를 ZIP 최상위에 넣고 `entry`에 `node_modules/@opentelemetry/auto-instrumentations-node/`
+아래 실제 등록 파일 경로를 지정한다.
+
+설치 중에는 번들 코드를 실행하지 않는다. 실행 도우미로 앱을 시작하면
+`.agent-rca/instrumentation/offline/`의 파일을 검사한 뒤 계측 코드를 앱 권한으로 실행한다.
+해시 일치는 파일이 같은지를 확인하므로 번들 출처와 내용은 별도로 검토한다.
+
 ### 명령 인자로 초기화하기
 
 기존 자동화에서는 `init --non-interactive`로 질문을 건너뛴다. 여러 설정을 한 번에 적용하려면
@@ -342,11 +394,29 @@ Neo4j를 쓰던 이전 구성에서 올릴 때는 `docker compose up --detach --
 
 `docker compose down`은 데이터를 남긴다. `--volumes`를 붙이면 Incident와 Report도 지워진다.
 
-## SLI 보고서 저장 후 추가 조사
+## SLI 최초 보고와 추가 조사 결과
 
 주문 API의 지연이 늘었다면 연결 풀에 빈자리가 있었는지, 실제로 요청이 줄을 섰는지까지
-확인할 수 있다. 워커는 기존 SLI 보고서를 저장하고 작업을 완료한 뒤 추가 조사를 실행한다.
-결과는 기존 보고서와 분리해 저장한다. 이 단계가 실패해도 원래 보고서는 유지된다.
+확인할 수 있다. 워커는 먼저 SLI 보고서를 저장한다. 원인이 이미 확정됐거나 진입점 SLI가
+정상으로 판정되면 추가 조회를 생략한다. 원인이 불분명하면 설정된 조회 범위와 예산 안에서
+가설을 검증한다. 관측값이 없다는 이유로 정상이라고 판단하지 않는다.
+
+Viewer 장애 상세와 MCP `get_incident`는 최초 보고서와 함께 최신 판정을 제공한다.
+응답의 `analysis_update.report_id`는 조사에 사용한 보고서를 가리킨다.
+최신 보고서와 연결할 수 없는 과거 조사 결과는 새 판정에 반영하지 않는다.
+
+- `confirmed`는 독립적인 관측으로 확인한 장애 현상을 나타낸다. 예를 들어 DB 잠금 충돌을
+  확인해도 어떤 배포나 쿼리 때문에 잠금이 생겼는지는 별도 근거가 필요하다.
+- `suspected`는 추가 확인이 필요한 후보를 나타낸다.
+- `inconclusive`는 조사 결과로 원인을 좁히지 못했다는 뜻이다.
+
+직접 증거가 충분하고 확인할 경쟁 가설이나 반증이 남지 않으면 남은 조회를 생략한다.
+이때 `stop_reason`은 `sufficient_evidence`다. 시간·비용·횟수 제한으로 끝난 경우에는
+최신 판정을 확정으로 올리지 않는다.
+
+조사 설정이 없거나 결과가 아직 도착하지 않으면 `analysis_update`가 없을 수 있다.
+최초 보고서와 Markdown은 그대로 남으므로 추가 조사에 실패해도 당시 판단을 확인할 수 있다.
+세부 관측과 조사 종료 사유는 MCP `get_incident_investigation`에서 조회한다.
 
 1. [조회 설정 예시](../../config/examples/investigation-probes.json)를 복사해 환경, 클러스터,
    네임스페이스와 진입 서비스 이름을 맞춘다. 알림에 범위가 빠졌다면 기본적으로 조사하지 않는다.
@@ -359,6 +429,62 @@ Neo4j를 쓰던 이전 구성에서 올릴 때는 `docker compose up --detach --
 3. Compose의 `.env`에 `ACTIVE_INVESTIGATION_CONFIG`로 호스트의 JSON 절대 경로를 지정하고
    `PROMETHEUS_URL`에 워커에서 접근 가능한 주소를 넣는다. 기본 수집용 `PROMETHEUS_BASE_URL`과
    별도 설정이다. Compose를 다시 적용한다.
+
+장애 당시의 컨테이너·Pod 상태와 DB 잠금 대기를 비교하려면 조사 설정 JSON의 최상위에
+다음 항목을 추가한다. 예시의 `orders`는 기존 `services`에도 등록해야 한다.
+
+```json
+{
+  "runtime_probes": {
+    "enabled": true,
+    "services": {
+      "orders": [
+        {"kind": "docker", "subject": "cache", "origin": "docker-exporter"},
+        {"kind": "kubernetes", "subject": "profile", "origin": "kube-exporter"},
+        {"kind": "postgresql", "subject": "db", "origin": "pg-exporter"}
+      ]
+    }
+  }
+}
+```
+
+워커는 Prometheus에서 장애 구간과 기준 구간을 조회한다. 이 설정으로 수집기가 설치되지는 않는다.
+Docker 실행 여부와 Kubernetes 준비 여부는 `rca_investigation_unavailable`에 정상 0,
+중지 또는 준비 실패 1로 기록하고, PostgreSQL 잠금 대기는 `rca_investigation_lock_wait_ms`에
+밀리초로 기록한다. 위의 여덟 라벨을 정확히 맞추고 수집 실패 시에는 값을 생략한다.
+현재 컨테이너 상태로 과거의 빈 구간을 채우지 않는다.
+
+단일 범위 전용 CLI 프로젝트에서는 다음 명령으로 조사 설정을 관리할 수 있다.
+이미 수집 중인 조사 지표가 있어야 한다. 수집할 지표를 직접 지정하려면
+`--catalog`로 해당 서비스의 조회 설정 JSON을 제공한다.
+
+```sh
+./agent-rca connect investigation --discovery --memory-mode shadow --preview
+./agent-rca connect investigation --discovery --memory-mode shadow --yes
+./agent-rca doctor
+```
+
+미리보기에서 범위와 서비스를 확인한다. CLI 설정은 `single_scope`를 활성화하므로
+여러 환경의 알림을 받는 워커에는 위의 수동 설정을 사용한다. `doctor`의 `verified`는 호스트에서
+두 구간의 샘플을 조회했다는 뜻이다. 워커 연결과 실제 장애 판정은 별도로 확인한다.
+연결을 해제하려면 `./agent-rca disconnect investigation`을 사용한다.
+실행 중인 구성의 변경은 운영자가 `./agent-rca start`로 반영한다.
+
+`ACTIVE_INVESTIGATION_MEMORY_MODE`는 추가 조사에서 과거 사례를 쓰는 방식을 정한다.
+
+- `off`는 기본값으로 기존 조사 순서를 유지한다.
+- `shadow`는 기존 조사를 유지하면서 검토된 사례의 추천 검사만 기록한다.
+- `guided`는 후속 조사가 설정된 경우 최초 보고에서 과거 사례를 빼고, 복구가 검증된 승인 사례에서
+  지지 또는 반증에 쓰인 검사 중 현재 서비스에서 허용된 항목만 가져온다. 정보 이득과 비용이
+  같은 후보의 순서를 정할 때 참고한다. 판정에는 이번 장애에서 얻은 관측만 사용한다.
+
+`guided`에서는 조사 도중 커넥션 풀 대기 시간처럼 원인을 좁힐 지표가 평소와 다르게
+나타나고 추가 조회 여력이 있으면 과거 이력을 한 번 더 검색한다. 오류율이나 응답 시간
+변화만으로는 재검색하지 않는다. 같은 지표가 같은 방향으로 변한 사례에서 아직 확인하지
+않은 검사를 추천한다. 일치하는 사례가 없으면 남은 예산 안에서 기존 조사를 계속한다.
+
+Viewer의 조사 상세와 MCP의 `get_incident_investigation`에서 추천 검사, 실제 사용한 검사,
+반증 검사와 관측 누락을 구분할 수 있다. 누락은 정상 관측으로 간주하지 않는다.
 
 워커는 장애 구간과 그 시작 90초 전에 끝나는 같은 길이의 구간에서 기본적으로 최댓값을 비교한다.
 기본 조사 한도는 8개 항목과 20초다. 같은 범위·서비스·증상의 승인된 과거 장애에서
@@ -654,6 +780,37 @@ DB 호출 횟수에 따라 오류나 지연이 집중되는지 비교한다. 각
 `n-plus-one-loop` 가설을 제시한다. 설정과 기능 플래그는 `revisions`에 등록한
 키의 변경 기록과 이후 실행 버전을 대조한다. 원본 SQL이나 설정값을 넣지 말고
 리비전 ID만 제공한다. GitHub와 GitLab 저장소는 로컬에 있는 커밋을 사용한다.
+
+### 수집 가능한 증거 확인
+
+장애 시간과 서비스 이름을 지정하면 현재 설정에서 조사 구간과 기준 구간을 모두
+읽을 수 있는 Prometheus 신호를 확인할 수 있다. 아래 시간은 실제 장애 시간으로 바꾼다.
+
+```sh
+agent-rca evidence-catalog --service app-server --start 2026-01-01T00:00:00Z --end 2026-01-01T00:01:00Z --metadata-candidates --metric-prefix http_ --json
+```
+
+`--metadata-candidates`와 `--metric-prefix`를 함께 지정하면 범위에 맞는 일반 지표
+이름도 조회한다. 이 목록에 나타나도 자동으로 수집을 허용하지 않는다. Loki와 Tempo는
+설정에 등록한 별칭만 표시한다. 명령은 설정 파일을 변경하지 않는다.
+
+조사 설정에 `"discovery": {"enabled": true, "signal_prefixes": ["custom_"]}`를
+지정하면 워커가 조사할 때마다 해당 접두사에 맞는 새 기록 지표도 찾는다.
+예를 들어 `rca_investigation_custom_jobs`는 `signal="custom_jobs"`와 범위 및
+대상 레이블을 갖춰야 한다. 접두사로 허용하는 이름에는 개인정보를 넣지 않는다.
+새 지표가 조사 후보에 들어가도 그 자체로 원인을 확정하지 않는다.
+
+### 장애 증거 표본 조회
+
+기본값은 `RCA_EVIDENCE_DETAILS=0`이다. 독립 실행 환경의 `.env`에서 값을 `1`로
+바꾸고 조사 워커를 다시 생성하면 이후 조사부터 관측값별로 허용한 속성과
+장애 구간 표본을 최대 3개까지 조사 이력에 함께 저장한다. 기존 이력은 바뀌지 않는다.
+로그 전문, 임의 메시지와 스택은 저장하지 않는다. 표본에는 추적 ID가 포함될 수 있다.
+
+MCP에서 `get_incident_investigation`에 `incident_id`를 전달하고, 관측값에
+`raw_ref`가 있으면 같은 도구에 두 값을 함께 전달한다. 이 참조로 볼 수 있는 범위는
+해당 조사에 저장한 표본까지다. 원격 MCP는 해당 도구를 허용한 정책에
+`"allow_investigation_detail": true`도 지정해야 상세 정보를 제공한다.
 
 ### 미등록 원인 조사
 

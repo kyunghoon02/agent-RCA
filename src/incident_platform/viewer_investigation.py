@@ -1,15 +1,19 @@
 """Public projection of the stored additional investigation."""
 
 import re
+from collections import Counter
 from collections.abc import Mapping
-from datetime import datetime
+from datetime import datetime, timezone
 from math import isfinite
 from sys import float_info
 from typing import Any
 
+from .deep_probes import _SIGNALS as _DEEP_SIGNALS
 from .errors import ContractViolation
 from .evidence import parse_time
+from .finding_attribution import attribute_findings
 from .hypothesis_gate import _RULES, _SIGNALS
+from .investigation_probes import _IDENTIFIER as _PROBE_SUBJECT
 from .investigation_status import aggregate_status, investigation_status, probe_summary
 
 
@@ -32,7 +36,15 @@ _COLLECTION_STATUSES = (
 )
 _MAX_COMPARISON_ROUTES = 16
 _MAX_COMPARISON_SERVICES = 16
+_MAX_MEMORY_KEYS = 32
+_MEMORY_STATUSES = ("matched", "no_match", "review", "unavailable", "shadow")
+_MEMORY_SIGNALS = _SIGNALS | {signal for signals in _DEEP_SIGNALS.values() for signal in signals}
+_STOP_REASONS = (
+    "time_budget", "cost_budget", "probe_budget", "result_missing",
+    "investigation_error", "probes_exhausted", "sufficient_evidence",
+)
 _IDENTIFIER = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.:/@+<>-]{0,254}")
+EVIDENCE_REF_PATTERN = r"evref-[0-9a-f]{32}"
 _SEGMENT_CATEGORIES = {
     "version": (), "region": (), "datastore_instance": (), "external_dependency": (),
     "cache_hit": ("hit", "miss"), "db_call_count": ("0", "1", "2-3", "4-7", "8+"),
@@ -50,6 +62,24 @@ def _text(value: Any) -> str:
 
 def _text_list(value: Any) -> list[str]:
     return [item for item in value if isinstance(item, str)] if isinstance(value, list) else []
+
+
+def _memory_guidance(value: Any) -> dict | None:
+    if not isinstance(value, Mapping) or value.get("status") not in _MEMORY_STATUSES:
+        return None
+    projected = {"status": value["status"]}
+    for field in ("suggested_keys", "used_keys", "countercheck_keys", "missing_keys"):
+        keys = value.get(field)
+        valid = {}
+        if isinstance(keys, list):
+            for key in keys[:_MAX_MEMORY_KEYS]:
+                if not isinstance(key, str) or len(key) > 128 + 1 + 64:
+                    continue
+                subject, _, signal = key.partition(":")
+                if _PROBE_SUBJECT.fullmatch(subject) and signal in _MEMORY_SIGNALS:
+                    valid[key] = None
+        projected[field] = list(valid)
+    return projected
 
 
 def _measurement(value: Any) -> str | float | int | bool | None:
@@ -513,6 +543,11 @@ def _cross_service(result: Mapping) -> dict | None:
             "code_correlations": _code_overlaps(row, service, ids),
             "status": investigation_status(summary, evidence),
         }
+        if summary.get("stop") in _STOP_REASONS:
+            services[service]["stop_reason"] = summary["stop"]
+        guidance = _memory_guidance(row.get("memory_guidance"))
+        if guidance is not None:
+            services[service]["memory_guidance"] = guidance
         crosscheck = _model_crosscheck(row, evidence["observations"], ids)
         if crosscheck is not None:
             services[service]["model_crosscheck"] = crosscheck
@@ -540,29 +575,121 @@ def _cross_service(result: Mapping) -> dict | None:
     return projected
 
 
+def _cause_candidates(value: Any, service: str, evidence: Mapping) -> list[dict]:
+    if not isinstance(value, Mapping) or value.get("investigated_service") != service:
+        return []
+    supported = attribute_findings(
+        evidence["findings"], evidence["observations"], service=service,
+        start=datetime.min.replace(tzinfo=timezone.utc),
+        end=datetime.max.replace(tzinfo=timezone.utc),
+    )
+    reported = _rows(value, "cause_candidates")
+    return [
+        candidate for candidate in supported["cause_candidates"]
+        if any(all(row.get(key) == item for key, item in candidate.items()) for row in reported)
+    ]
+
+
+def _attribution(result: Mapping, investigation: Mapping, service: str) -> dict | None:
+    value = result.get("attribution")
+    if not service or not isinstance(value, Mapping) or value.get("investigated_service") != service:
+        return None
+    entrypoint = investigation.get("selection", {}).get("entrypoint")
+    affected = [entrypoint] if entrypoint in _text_list(value.get("affected_services")) else []
+    candidates = _cause_candidates(value, service, investigation)
+    raw_cross = result.get("cross_service")
+    if isinstance(raw_cross, Mapping):
+        public_rows = {
+            row["service"]: row
+            for row in investigation.get("cross_service", {}).get("services", [])
+        }
+        for row in _rows(raw_cross, "services"):
+            peer = _text(row.get("service"))
+            if peer != service and peer in public_rows:
+                for candidate in _cause_candidates(row.get("attribution"), peer, public_rows.pop(peer)):
+                    if candidate not in candidates:
+                        candidates.append(candidate)
+    return {
+        "investigated_service": service,
+        "affected_services": affected,
+        "cause_candidates": candidates,
+    }
+
+
+def _selection(result: Mapping) -> dict | None:
+    selection = result.get("selection")
+    if isinstance(selection, Mapping):
+        service, entrypoint, reason = (
+            _text(selection.get(field)) for field in ("service", "entrypoint", "reason")
+        )
+        if service.strip() and entrypoint.strip() and reason in ("unique_leader", "entrypoint"):
+            return {"service": service, "entrypoint": entrypoint, "reason": reason}
+    return None
+
+
+def _primary_scope(observations: list[dict], selection: dict | None) -> tuple[str, set[str]]:
+    owners = {item["service"] for item in observations if item["service"]}
+    service = selection["service"] if selection else ""
+    if not service and len(owners) == 1:
+        service, = owners
+    foreign_ids = {item["evidence_id"] for item in observations if item["service"] != service}
+    ids = {item["evidence_id"] for item in observations if item["evidence_id"]} - foreign_ids
+    return service, ids
+
+
+def _public_details(
+    result: Mapping, observations: list[dict], service: str, ids: set[str],
+) -> dict:
+    if not service.strip() or not ids or "evidence_details" not in result:
+        return {}
+
+    from .evidence_details import safe_details
+
+    id_counts = Counter(row["evidence_id"] for row in observations)
+    details = safe_details(result, service)
+    ref_counts = Counter(detail["raw_ref"] for detail in details.values())
+    return {
+        evidence_id: detail for evidence_id, detail in details.items()
+        if evidence_id in ids and id_counts[evidence_id] == 1
+        and ref_counts[detail["raw_ref"]] == 1
+        and re.fullmatch(EVIDENCE_REF_PATTERN, detail["raw_ref"])
+    }
+
+
+def investigation_evidence_detail(result: dict | None, raw_ref: str) -> dict | None:
+    if result is None or "evidence_details" not in result:
+        return None
+    if not re.fullmatch(EVIDENCE_REF_PATTERN, raw_ref):
+        return None
+    observations = _evidence(result)["observations"]
+    service, ids = _primary_scope(observations, _selection(result))
+    for evidence_id, detail in _public_details(result, observations, service, ids).items():
+        if detail["raw_ref"] == raw_ref:
+            return {
+                "evidence_id": evidence_id,
+                "raw_ref": raw_ref,
+                "attributes": detail["attributes"],
+                "samples": detail["samples"],
+            }
+    return None
+
+
 def investigation_payload(incident_id: str, result: dict | None) -> dict:
     investigation = None
     status = None
     if result is not None:
         investigation = _evidence(result)
-        selection = result.get("selection")
-        if isinstance(selection, Mapping):
-            service = _text(selection.get("service"))
-            entrypoint = _text(selection.get("entrypoint"))
-            reason = _text(selection.get("reason"))
-            if service.strip() and entrypoint.strip() and reason in ("unique_leader", "entrypoint"):
-                investigation["selection"] = {
-                    "service": service, "entrypoint": entrypoint, "reason": reason,
-                }
+        guidance = _memory_guidance(result.get("memory_guidance"))
+        if guidance is not None:
+            investigation["memory_guidance"] = guidance
+        if result.get("stop_reason") in _STOP_REASONS:
+            investigation["stop_reason"] = result["stop_reason"]
+        selection = _selection(result)
+        if selection is not None:
+            investigation["selection"] = selection
 
         observations = investigation["observations"]
-        owners = {item["service"] for item in observations if item["service"]}
-        selection = investigation.get("selection")
-        service = selection["service"] if selection else ""
-        if not service and len(owners) == 1:
-            service, = owners
-        foreign_ids = {item["evidence_id"] for item in observations if item["service"] != service}
-        ids = {item["evidence_id"] for item in observations if item["evidence_id"]} - foreign_ids
+        service, ids = _primary_scope(observations, selection)
         overlaps = _code_overlaps(result, service, ids)
         if overlaps:
             investigation["code_correlations"] = overlaps
@@ -577,12 +704,21 @@ def investigation_payload(incident_id: str, result: dict | None) -> dict:
                 investigation["cross_service"] = projected
                 status = aggregate_status([row["status"] for row in projected["services"]])
 
+        attribution = _attribution(result, investigation, service)
+        if attribution is not None:
+            investigation["attribution"] = attribution
+
         if status is None and ("steps" in result or "stop_reason" in result):
             scoped_evidence = {
                 **investigation,
                 "observations": [row for row in observations if row["evidence_id"] in ids],
             }
             status = investigation_status(probe_summary(result), scoped_evidence)
+
+        details = _public_details(result, observations, service, ids)
+        for observation in observations:
+            if detail := details.get(observation["evidence_id"]):
+                observation.update(raw_ref=detail["raw_ref"], attributes=detail["attributes"])
     else:
         status = investigation_status(probe_summary(None), {"findings": [], "observations": []})
 

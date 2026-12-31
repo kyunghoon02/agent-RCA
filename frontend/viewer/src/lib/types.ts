@@ -546,6 +546,18 @@ export interface TruncationFlags {
   timeline: boolean;
 }
 
+export interface AnalysisUpdate {
+  report_id: string;
+  status: "confirmed" | "suspected" | "inconclusive";
+  cause_candidates: {
+    resource: string;
+    family: string;
+    level: string;
+    support_ids: string[];
+  }[];
+  stop_reason: string | null;
+}
+
 /** contracts/schemas/viewer-incident-detail.schema.json */
 export interface IncidentDetail {
   schema_version: "1.0.0";
@@ -553,6 +565,7 @@ export interface IncidentDetail {
   evidence: EvidenceItem[];
   contexts: ContextPackage[];
   reports: ReportBundle[];
+  analysis_update?: AnalysisUpdate;
   agent_runs: AgentRunAudit[];
   timeline: TimelineEvent[];
   truncated: TruncationFlags;

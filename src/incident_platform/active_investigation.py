@@ -7,13 +7,16 @@ import math
 import os
 import re
 import time
+from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Future, wait
+from copy import deepcopy
 from datetime import datetime
 from threading import Thread
 from typing import TYPE_CHECKING
 
-from .hypothesis_discrimination import choose_discriminating_probe
+from .finding_attribution import attribute_findings
+from .hypothesis_discrimination import choose_discriminating_probe, is_independent_probe
 from .model_crosscheck import HypothesisCrosscheck
 from .probe_priority import ProbePriority
 
@@ -152,6 +155,57 @@ def _direction_hints(observations):
     return {key: next(iter(values)) for key, values in directions.items() if len(values) == 1}
 
 
+def _has_anomalous_observation(rows):
+    from .hypothesis_gate import _measurement, _Observation
+    from .open_hypotheses import _direction
+
+    for row in rows:
+        signal = row["signal"]
+        try:
+            value = _measurement(row["value"], signal)
+            baseline = _measurement(row["baseline"], signal)
+        except (ValueError, OverflowError):
+            continue
+        observation = _Observation(
+            row["evidence_id"], row["service"], row["subject"], signal,
+            row["source"], datetime.fromisoformat(row["at"]), value, baseline,
+        )
+        if _direction(observation) in {"rise", "fall"}:
+            return True
+    return False
+
+
+def _refresh_keys(callback, observations, eligible, ready):
+    rows = deepcopy(list(observations))
+    if ready is not None and not ready(rows):
+        return None
+    suggested = callback(rows)
+    if not isinstance(suggested, Sequence) or isinstance(suggested, (str, bytes, bytearray)):
+        return []
+    return list(dict.fromkeys(
+        key for key in suggested if isinstance(key, str) and key in eligible
+    ))
+
+
+def _has_sufficient_evidence(findings, observations, remaining, signal_hints, *, service, start, end):
+    contenders = [
+        finding for finding in findings
+        if finding.get("level") not in {"unknown", "rejected"}
+    ]
+    if len(contenders) != 1:
+        return False
+    finding = contenders[0]
+    if (
+        finding.get("level") != "confirmed" or finding.get("role") != "direct"
+        or finding.get("counter_ids") != [] or finding.get("missing_signals") != []
+        or choose_discriminating_probe(remaining, findings, signal_hints)
+    ):
+        return False
+    return bool(attribute_findings(
+        findings, observations, service=service, start=start, end=end,
+    )["cause_candidates"])
+
+
 def investigate(
     *,
     service: str,
@@ -167,12 +221,18 @@ def investigate(
     priority_config: dict | None = None,
     priority_cost_shares: int = 1,
     learned_priority: LearnedPriority | None = None,
+    memory_keys: Sequence[str] | None = None,
+    evidence_refresh: Callable[[list[dict]], Sequence[str]] | None = None,
+    evidence_refresh_ready: Callable[[list[dict]], bool] | None = None,
 ) -> dict:
     """Collect scoped evidence and optionally rank probes by estimated information gain.
 
-    After gated evidence appears, fallback can prefer a catalog check for a
-    competing explanation or conflicting evidence. Accepted model plans and
-    reserved open checks retain precedence.
+    Fallback can prefer a catalog check for an observed symptom, a competing
+    explanation, or conflicting evidence. Accepted model plans and reserved
+    open checks retain precedence.
+
+    A single uncontested, confirmed direct finding can end collection early
+    once remaining probes have no competing signature or verification work.
 
     An accepted registered model hypothesis is collected blind to the engine
     assessment. Conflicting candidates receive scoped follow-up checks within
@@ -185,6 +245,16 @@ def investigate(
     selected for exploration from a mixed affordable catalog. Set it to 0 to
     disable this preference. Failed and empty attempts still consume cost.
     Concurrent services each receive one equal share of the incident cost cap.
+    Passing memory_keys enables guided scheduling, even for an empty sequence.
+    Reviewed keys can order equally ranked fallback probes. Model plans and
+    current evidence still determine checks and findings.
+    Guidance lists the catalog matches, suggested probes selected as ordinary
+    fallback, attempted counterchecks, and attempts without usable observations.
+    Evidence refresh receives a copy of collected rows once a baseline deviation
+    is observed and another probe is affordable. An optional readiness predicate
+    can defer that call until the collected rows contain the required evidence.
+    Ordered suggestions can select ordinary fallback probes. The result tracks
+    suggestions and attempts attributed to the refresh.
     """
     if start.utcoffset() is None or end.utcoffset() is None or start > end:
         raise ValueError("investigation requires an ordered timezone-aware window")
@@ -202,8 +272,24 @@ def investigate(
         if key.partition(":")[0] and key.partition(":")[2]
     }
     remaining = dict.fromkeys([key for key in prior_keys if key in catalog] + sorted(catalog))
+    memory_order = None
+    guidance = None
+    if memory_keys is not None:
+        suggested = list(dict.fromkeys(
+            key for key in memory_keys if isinstance(key, str) and key in catalog
+        ))
+        memory_order = {key: index for index, key in enumerate(suggested)}
+        guidance = {
+            "status": "matched" if suggested else "no_match",
+            "suggested_keys": suggested,
+            "used_keys": [],
+            "countercheck_keys": [],
+            "missing_keys": [],
+        }
     priority = (
-        ProbePriority(remaining, prior_keys, priority_config, learned_priority)
+        ProbePriority(remaining, prior_keys, {"max_exploration_probes": 0, **(priority_config or {})})
+        if guidance is not None
+        else ProbePriority(remaining, prior_keys, priority_config, learned_priority)
         if priority_config is not None and priority_config.get("enabled") is True
         else None
     )
@@ -216,14 +302,20 @@ def investigate(
     steps = []
     rounds = 0
     had_error = False
+    had_missing = False
+    planner_failed = False
     independent_of = None
     crosscheck = None
     stop_reason = "probes_exhausted"
     proposals = []
     pending_checks = []
     open_method = "fallback"
-    prior = iter(prior_proposals)
+    prior = deque(prior_proposals)
     assessment_scope = dict(service=service, start=start, end=end, allowed_keys=tuple(catalog))
+    refresh = (
+        {"status": "not_called", "suggested_keys": [], "used_keys": []}
+        if evidence_refresh is not None else None
+    )
 
     while remaining and rounds < max_probes:
         if time.monotonic() >= deadline:
@@ -232,14 +324,35 @@ def investigate(
         eligible = remaining
         ranking = {}
         if priority is not None:
-            ranking = priority.rank(remaining, _direction_hints(by_id.values()))
+            ranking = priority.rank(
+                remaining, _direction_hints(by_id.values()),
+                memory_order={} if guidance is not None else None,
+            )
             eligible = {key: None for key in ranking if priority.affordable((key,))}
             if not eligible:
                 stop_reason = "cost_budget"
                 break
+        if (
+            refresh is not None and refresh["status"] == "not_called"
+            and _has_anomalous_observation(by_id.values())
+        ):
+            try:
+                suggested = _bounded_call(
+                    _refresh_keys, deadline, evidence_refresh, by_id.values(), eligible,
+                    evidence_refresh_ready,
+                )
+                if suggested is not None:
+                    refresh["suggested_keys"] = suggested
+                    refresh["status"] = "matched" if suggested else "no_match"
+            except Exception:
+                refresh["status"] = "error"
+            if time.monotonic() >= deadline:
+                stop_reason = "time_budget"
+                break
         selected = None
         if not pending_checks and independent_of is None:
-            for raw in prior:
+            while prior:
+                raw = prior.popleft()
                 proposal = _open_proposal(
                     raw, remaining, proposals, max_probes - rounds, assessment_scope,
                 )
@@ -288,6 +401,7 @@ def investigate(
                 else:
                     selected = _planned_probe(plan, eligible)
             except Exception:
+                planner_failed = True
                 selected = None
             if selected is None and not pending_checks:
                 planner = None
@@ -296,6 +410,7 @@ def investigate(
             break
 
         discriminator = None
+        guided_countercheck = False
         crosscheck_key = (
             crosscheck.next_probe(eligible, findings)
             if crosscheck is not None and not pending_checks else None
@@ -319,10 +434,40 @@ def investigate(
         else:
             family = None
             method = "fallback"
-            discriminator = choose_discriminating_probe(
-                eligible, findings, signal_hints or {}, independent_of,
-            )
-            if discriminator is not None:
+            refreshed_key = None
+            if refresh is not None and independent_of is None:
+                refreshed_key = next(
+                    (key for key in refresh["suggested_keys"] if key in eligible), None,
+                )
+            if guidance is not None:
+                ranked = priority.rank(eligible, _direction_hints(by_id.values()),
+                                       memory_order=memory_order)
+                eligible = dict.fromkeys(ranked)
+                if guidance["used_keys"] and not guidance["countercheck_keys"]:
+                    reference = guidance["used_keys"][0]
+                    alternatives = {key: None for key in ranking
+                                    if key in eligible and is_independent_probe(key, reference)}
+                    if alternatives and (
+                        max_probes - rounds == 1
+                        or not priority.affordable((
+                            refreshed_key or next(iter(eligible)), min(alternatives, key=priority.cost),
+                        ))
+                    ):
+                        eligible = alternatives
+                        guided_countercheck = True
+                        refreshed_key = None
+            if refreshed_key is None:
+                discriminator = choose_discriminating_probe(
+                    eligible, findings, signal_hints or {}, independent_of,
+                    guided=guidance is not None,
+                    observations=by_id.values(),
+                    cost=priority.cost if priority is not None else None,
+                )
+            if refreshed_key is not None:
+                key = refreshed_key
+                refresh["used_keys"].append(key)
+                reason = "evidence_refresh"
+            elif discriminator is not None:
                 key = discriminator.key
                 reason = "hypothesis_discrimination"
             elif priority is None:
@@ -340,6 +485,14 @@ def investigate(
                     reason = ("information_gain_per_cost"
                               if ranking[key]["expected_information_gain_bits"] > 0
                               else "history_and_cost")
+            if guidance is not None:
+                if guided_countercheck:
+                    reason = "guided_countercheck"
+                if (guided_countercheck or discriminator is not None
+                        or (independent_of is not None and key.partition(":")[0] != independent_of)):
+                    guidance["countercheck_keys"].append(key)
+                elif refreshed_key is None and key in memory_order:
+                    guidance["used_keys"].append(key)
             independent_of = None
         del remaining[key]
         rounds += 1
@@ -365,15 +518,27 @@ def investigate(
             if rows:
                 probe_keys.append(key)
                 outcome = "success"
+            else:
+                had_missing = True
         except Exception:
             had_error = True
             outcome = "failure"
         step = {"family": family, "key": key, "method": method, "outcome": outcome}
+        if refresh is not None and key in refresh["used_keys"]:
+            step["decision_reason"] = "evidence_refresh"
         if discriminator is not None:
             step.update(decision_reason=reason, discrimination=discriminator.rationale)
         if crosscheck_key is not None:
             step["decision_reason"] = reason
             crosscheck.record_check(key, new_ids)
+        if guidance is not None:
+            if crosscheck_key is not None or (family == "open" and any(
+                check["key"] == key and check["role"] == "refute"
+                for check in proposals[-1]["checks"]
+            )):
+                guidance["countercheck_keys"].append(key)
+            if outcome != "success":
+                guidance["missing_keys"].append(key)
         if priority is not None:
             step.update(ranking[key], decision_reason=reason,
                         measured_probe_elapsed_seconds=time.monotonic() - started)
@@ -391,6 +556,24 @@ def investigate(
             crosscheck.observe(findings)
         if time.monotonic() >= deadline:
             stop_reason = "time_budget"
+            break
+        if (
+            remaining and rounds < max_probes
+            and (priority is None or any(priority.affordable((key,)) for key in remaining))
+            and not (had_error or had_missing or planner_failed or prior or proposals)
+            and independent_of is None
+            and (crosscheck is None or crosscheck.result(findings)["decision"] != "hold")
+            and (guidance is None or not guidance["used_keys"] or guidance["countercheck_keys"])
+            and (refresh is None or (
+                refresh["status"] in {"matched", "no_match"}
+                and not remaining.keys() & set(refresh["suggested_keys"])
+            ))
+            and _has_sufficient_evidence(
+                findings, by_id.values(), remaining, signal_hints or {},
+                service=service, start=start, end=end,
+            )
+        ):
+            stop_reason = "time_budget" if time.monotonic() >= deadline else "sufficient_evidence"
             break
     else:
         if remaining:
@@ -434,10 +617,14 @@ def investigate(
             if finding["level"] in {"confirmed", "highly_likely"} else finding
             for finding in findings
         ]
+    observations = list(by_id.values())
     result = {
         "findings": findings,
+        "attribution": attribute_findings(
+            findings, observations, service=service, start=start, end=end,
+        ),
         "proposals": proposals,
-        "observations": list(by_id.values()),
+        "observations": observations,
         "probe_keys": probe_keys,
         "rounds": rounds,
         "steps": steps,
@@ -445,6 +632,10 @@ def investigate(
     }
     if priority is not None:
         result["measurement"] = {"incident_started_at": start.isoformat()}
+    if guidance is not None:
+        result["memory_guidance"] = guidance
+    if refresh is not None:
+        result["evidence_refresh"] = refresh
     if crosscheck_result is not None:
         result["model_crosscheck"] = crosscheck_result
     if priority is not None and learned_priority is not None:

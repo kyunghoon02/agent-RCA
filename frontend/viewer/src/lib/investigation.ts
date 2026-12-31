@@ -88,6 +88,8 @@ export interface CrossServiceInvestigation {
     onset: string | null;
     role: string;
     status?: InvestigationStatus;
+    stop_reason?: InvestigationStopReason;
+    memory_guidance?: MemoryGuidance;
     ranking?: ServiceRanking;
     differential?: RequestDifferential;
     findings: InvestigationFinding[];
@@ -97,10 +99,48 @@ export interface CrossServiceInvestigation {
   relations: { source: string; target: string; reason: string }[];
 }
 
+const investigationStopReasons = [
+  "time_budget", "cost_budget", "probe_budget", "result_missing", "investigation_error", "probes_exhausted",
+  "sufficient_evidence",
+] as const;
+
+export type InvestigationStopReason = (typeof investigationStopReasons)[number];
+
+export function isInvestigationStopReason(value: unknown): value is InvestigationStopReason {
+  return investigationStopReasons.some((reason) => reason === value);
+}
+
+const memoryGuidanceStatuses = ["matched", "no_match", "review", "unavailable", "shadow"] as const;
+const memoryGuidanceKeyFields = ["suggested_keys", "used_keys", "countercheck_keys", "missing_keys"] as const;
+
+export type MemoryGuidance = {
+  status: (typeof memoryGuidanceStatuses)[number];
+} & Record<(typeof memoryGuidanceKeyFields)[number], string[]>;
+
+export function sameMemoryGuidance(left: MemoryGuidance, right: MemoryGuidance): boolean {
+  return left.status === right.status && memoryGuidanceKeyFields.every((field) =>
+    left[field].length === right[field].length && left[field].every((key, index) => key === right[field][index]),
+  );
+}
+
+export function isMemoryGuidance(value: unknown): value is MemoryGuidance {
+  if (!value || typeof value !== "object" || !("status" in value)) return false;
+  if (!memoryGuidanceStatuses.some((status) => status === value.status)) return false;
+
+  const fields = value as Record<string, unknown>;
+  return memoryGuidanceKeyFields.every((field) => {
+    const keys = fields[field];
+    return Array.isArray(keys) && keys.every((key) => typeof key === "string");
+  });
+}
+
 export interface InvestigationResponse {
   incident_id: string;
   status?: InvestigationStatus;
   investigation: {
+    attribution?: InvestigationAttribution;
+    memory_guidance?: MemoryGuidance;
+    stop_reason?: InvestigationStopReason;
     findings: InvestigationFinding[];
     observations: InvestigationObservation[];
     cross_service?: CrossServiceInvestigation;
@@ -111,4 +151,48 @@ export interface InvestigationResponse {
       reason: "unique_leader" | "entrypoint";
     };
   } | null;
+}
+
+export interface InvestigationAttribution {
+  investigated_service: string;
+  affected_services: string[];
+  cause_candidates: {
+    resource: string;
+    family: string;
+    level: string;
+    support_ids: string[];
+  }[];
+}
+
+function attributionText(value: unknown): string {
+  return typeof value === "string" ? value.trim() : "";
+}
+
+function attributionList(value: unknown): string[] {
+  return Array.isArray(value) ? [...new Set(value.map(attributionText).filter(Boolean))] : [];
+}
+
+export function readInvestigationAttribution(value: unknown): InvestigationAttribution | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return;
+
+  const raw = value as Record<string, unknown>;
+  const investigated_service = attributionText(raw.investigated_service);
+  const affected_services = attributionList(raw.affected_services);
+  const cause_candidates = Array.isArray(raw.cause_candidates) ? raw.cause_candidates.flatMap((entry: unknown) => {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) return [];
+    const candidate = entry as Record<string, unknown>;
+    const resource = attributionText(candidate.resource);
+    if (!resource) return [];
+
+    return [{
+      resource,
+      family: attributionText(candidate.family),
+      level: attributionText(candidate.level),
+      support_ids: attributionList(candidate.support_ids),
+    }];
+  }) : [];
+
+  if (investigated_service || affected_services.length || cause_candidates.length) {
+    return { investigated_service, affected_services, cause_candidates };
+  }
 }

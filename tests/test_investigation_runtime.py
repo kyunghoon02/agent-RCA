@@ -1,7 +1,7 @@
 from datetime import datetime, timezone
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from incident_platform.investigation_runtime import (
     _investigate,
@@ -9,6 +9,7 @@ from incident_platform.investigation_runtime import (
 )
 from tests.test_agent_worker_runtime import NOW, config
 from tools.run_agent_worker import AgentWorker
+from tools.run_investigation_worker import _process_one
 
 
 class InvestigationRuntimeTests(unittest.TestCase):
@@ -74,8 +75,14 @@ class InvestigationRuntimeTests(unittest.TestCase):
             **identity, result={
                 "outcome": "unresolved",
                 "selection": dict(service="checkout", entrypoint="checkout", reason="entrypoint"),
+                "source_report_id": "rpt-test",
             },
         )
+
+    def test_history_result_omits_source_for_report_without_id(self):
+        del self.report["report_id"]
+        self.run_investigation()
+        self.assertNotIn("source_report_id", self.history.save.call_args.kwargs["result"])
 
     def ranked_report(self):
         from incident_platform.fault_localization import association_localization
@@ -163,6 +170,26 @@ class InvestigationRuntimeTests(unittest.TestCase):
         self.assertEqual(self.investigator.call_count, 3)
         self.history.save.assert_called_once()
 
+    def test_attribution_distinguishes_degraded_entrypoint_from_investigated_service(self):
+        assessment, _ = self.ranked_report()
+        self.investigator.return_value = {"attribution": {
+            "investigated_service": "payments", "affected_services": [],
+            "cause_candidates": [],
+        }}
+        for status, kind, expected in (
+            ("DEGRADED", "latency", ["checkout"]),
+            ("INSUFFICIENT_DATA", "latency", []),
+            ("DEGRADED", "failure_rate", []),
+        ):
+            with self.subTest(status=status, kind=kind):
+                assessment["impact"] = {"status": status, "kind": kind}
+                self.run_investigation()
+                attribution = self.history.save.call_args.kwargs["result"]["attribution"]
+                self.assertEqual(attribution, {
+                    "investigated_service": "payments", "affected_services": expected,
+                    "cause_candidates": [],
+                })
+
     def test_ranking_falls_back_for_ineligible_or_conflicting_leaders(self):
         for case in ("disabled", "tie", "unconfigured", "insufficient", "scope", "report_tie"):
             with self.subTest(case=case):
@@ -238,6 +265,65 @@ class InvestigationRuntimeTests(unittest.TestCase):
         for environment in ({}, {"ACTIVE_INVESTIGATION_CONFIG": "absent.json"},
                             {"PROMETHEUS_URL": "http://prometheus:9090"}):
             self.assertIsNone(investigation_from_environment(environment, Mock()))
+
+    def test_queued_reports_apply_current_policy(self):
+        follow_up = investigation_from_environment(
+            {
+                "ACTIVE_INVESTIGATION_CONFIG": "scope.json",
+                "PROMETHEUS_URL": "http://prometheus:9090",
+            },
+            Mock(),
+        )
+        for status, root_cause, eligible in (
+            ("DEGRADED", {"cause_id": "cause"}, False),
+            ("NOT_DEGRADED", None, False),
+            ("INSUFFICIENT_DATA", None, True),
+        ):
+            with self.subTest(status=status, root_cause=root_cause):
+                self.report["sli_assessment"]["impact"] = {"status": status}
+                self.report["root_cause"] = root_cause
+                queue = Mock()
+                queue.claim.return_value = {
+                    "incident_id": "inc-test", "token": "lease", "attempt": 1,
+                    "incident": self.incident, "report": self.report,
+                }
+                with (
+                    patch("tools.run_investigation_worker._emit"),
+                    patch("incident_platform.investigation_runtime.Path.read_text", return_value="{}") as read,
+                    patch("incident_platform.investigation_runtime._investigate") as investigate,
+                ):
+                    self.assertTrue(_process_one(queue, follow_up, "worker"))
+                queue.complete.assert_called_once_with("inc-test", "lease")
+                queue.fail.assert_not_called()
+                self.assertEqual(read.call_count, int(eligible))
+                self.assertEqual(investigate.call_count, int(eligible))
+
+    def test_synchronous_follow_up_preserves_completed_report(self):
+        for async_enabled, status, root_cause, eligible in (
+            (False, "DEGRADED", {"cause_id": "cause"}, False),
+            (False, "NOT_DEGRADED", None, False),
+            (False, "INSUFFICIENT_DATA", None, True),
+            (True, "INSUFFICIENT_DATA", None, False),
+        ):
+            with self.subTest(async_enabled=async_enabled, status=status, root_cause=root_cause):
+                self.report["sli_assessment"]["impact"] = {"status": status}
+                self.report["root_cause"] = root_cause
+                agent, work, investigation = Mock(), Mock(), Mock()
+                agent.run.return_value = SimpleNamespace(
+                    report=self.report, audit=None, incident=self.incident,
+                )
+                claim = SimpleNamespace(incident_id="inc-test", context_id="ctx-test", attempt_count=1)
+                worker = AgentWorker(
+                    config(investigation_async=async_enabled), work, agent,
+                    clock=lambda: NOW, investigation=investigation,
+                )
+
+                result = worker._process_claim(claim, reaped=0)
+
+                self.assertEqual(result["status"], "PROCESSED")
+                self.assertEqual(result["report_id"], "rpt-test")
+                work.complete.assert_called_once_with(claim, now=NOW, outcome="SUCCEEDED")
+                self.assertEqual(investigation.call_count, int(eligible))
 
     def test_follow_up_failure_cannot_fail_completed_work(self):
         work = Mock()

@@ -105,7 +105,7 @@ class GitSetupTest(unittest.TestCase):
         connect = object()
         run = investigation_from_environment(env, connect)
         with patch("incident_platform.investigation_runtime._investigate") as investigate:
-            run({}, {"sli_assessment": True})
+            run({}, {"sli_assessment": {"impact": {"status": "DEGRADED"}}})
             self.assertEqual(investigate.call_args.args[2], config)
 
         deployments = [

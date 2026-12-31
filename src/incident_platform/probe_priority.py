@@ -36,6 +36,8 @@ class ProbePriority:
     Admitted open proposals model stable, rise, and fall separately. Support
     checks favor the expected direction and refutation checks disfavor it.
     These probabilities are assumptions for scheduling, not assessment inputs.
+    Ranking deprioritizes probes whose registered groups all have a rising
+    alternative. A key can still cover a new group in another family.
     """
 
     def __init__(self, keys, prior_keys, config, learned=None):
@@ -56,6 +58,7 @@ class ProbePriority:
         self.candidate_families = [None]
         self.open_keys = set()
         self.modeled_keys = set()
+        self.signal_groups = {}
         keys_by_subject = {}
         for key in keys:
             subject, _, signal = key.partition(":")
@@ -72,6 +75,11 @@ class ProbePriority:
                     self.candidates.append(dict.fromkeys(related, None))
                     self.candidate_families.append(family)
                     self.modeled_keys.update(related)
+                    for group in groups:
+                        alternatives = frozenset(subject_keys[signal] for signal in group
+                                                 if signal in subject_keys)
+                        for key in alternatives:
+                            self.signal_groups.setdefault(key, []).append(alternatives)
 
     def admit_open(self, proposal):
         checks = {check["key"]: (check["expect"], check["role"]) for check in proposal["checks"]}
@@ -115,8 +123,9 @@ class ProbePriority:
         reliability = self.learned.signal_reliability.get(key.partition(":")[2], 1)
         return Fraction(self.learned.weights.get(key, 1) * (1 + family_delta) * reliability)
 
-    def rank(self, keys, directions):
+    def rank(self, keys, directions, *, memory_order=None):
         weights = [1 / len(self.candidates)] * len(self.candidates)
+        rising = {key for key, direction in directions.items() if direction == "rise"}
         for key, direction in directions.items():
             if key not in self.modeled_keys or direction not in _DIRECTIONS:
                 continue
@@ -136,10 +145,18 @@ class ProbePriority:
                             for probabilities in zip(*outcomes)]
                 conditional = fsum(weight * _entropy(probs) for weight, probs in zip(weights, outcomes))
                 gain = max(0.0, _entropy(marginal) - conditional)
-            history_weight = 1.25 if key in self.historical else 1.0
-            learned_weight = self._learned_weight(key, weights)
-            scores[key] = (Fraction(gain * history_weight) * learned_weight / self.cost(key),
+            history_weight = 1.25 if memory_order is None and key in self.historical else 1.0
+            learned_weight = self._learned_weight(key, weights) if memory_order is None else 1
+            groups = self.signal_groups.get(key, ())
+            redundant = (
+                bool(groups) and key not in self.open_keys
+                and all((group - {key}) & rising for group in groups)
+            )
+            ranked_gain = 0.0 if redundant else gain
+            scores[key] = (Fraction(ranked_gain * history_weight) * learned_weight / self.cost(key),
                            Fraction(history_weight) * learned_weight / self.cost(key))
+            if memory_order is not None:
+                scores[key] += (-memory_order.get(key, len(memory_order)),)
             details[key] = {
                 "expected_information_gain_bits": gain,
                 "history_weight": history_weight,
