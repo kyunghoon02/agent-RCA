@@ -33,10 +33,11 @@ const (
 )
 
 type remoteConfig struct {
-	addr   string
-	origin string
-	host   string
-	tokens map[[sha256.Size]byte]*rate.Limiter
+	addr    string
+	origin  string
+	host    string
+	tokens  map[[sha256.Size]byte]*rate.Limiter
+	servers map[[sha256.Size]byte]*mcp.Server
 }
 
 func loadRemoteConfig(getenv func(string) string, viewerToken string) (remoteConfig, error) {
@@ -55,14 +56,38 @@ func loadRemoteConfig(getenv func(string) string, viewerToken string) (remoteCon
 	if config.origin == "" && address.IsLoopback() {
 		config.origin = "http://" + config.addr
 	}
-	origin, err := parseOrigin(config.origin)
-	invalidOrigin := errors.New("MCP_HTTP_ORIGIN must be an exact HTTPS origin or a loopback HTTP origin, without a trailing slash")
-	if err != nil || origin != config.origin {
-		return config, invalidOrigin
+	config.host, err = remoteAuthority(config.origin)
+	if err != nil {
+		return config, errors.New("MCP_HTTP_ORIGIN " + err.Error())
+	}
+	tokenFile, policyPath := getenv("MCP_HTTP_TOKENS_FILE"), getenv("MCP_HTTP_POLICY_FILE")
+	switch getenv("MCP_HTTP_AUTH_MODE") {
+	case "policy":
+		if policyPath == "" || tokenFile != "" {
+			return config, errors.New("policy mode requires MCP_HTTP_POLICY_FILE only")
+		}
+		err = config.loadPolicy(policyPath, getenv("VIEWER_API_ORIGIN"), viewerToken)
+		return config, err
+	case "", "tokens":
+		if policyPath != "" {
+			return config, errors.New("MCP_HTTP_POLICY_FILE requires MCP_HTTP_AUTH_MODE=policy")
+		}
+	default:
+		return config, errors.New("MCP_HTTP_AUTH_MODE must be tokens or policy")
+	}
+	config.tokens, err = loadRemoteTokens(tokenFile, viewerToken)
+	return config, err
+}
+
+func remoteAuthority(raw string) (string, error) {
+	origin, err := parseOrigin(raw)
+	invalidOrigin := errors.New("must be an exact HTTPS origin or a loopback HTTP origin, without a trailing slash")
+	if err != nil || origin != raw {
+		return "", invalidOrigin
 	}
 	parsed, _ := url.Parse(origin) // parseOrigin already validated URL syntax.
 	hostname := parsed.Hostname()
-	port = parsed.Port()
+	port := parsed.Port()
 	hostIP, ipErr := netip.ParseAddr(hostname)
 	ipHost := ipErr == nil && hostIP.Zone() == ""
 	authority := hostname
@@ -75,11 +100,9 @@ func loadRemoteConfig(getenv func(string) string, viewerToken string) (remoteCon
 	if parsed.Host != authority || (port != "" && !validRemotePort(port)) ||
 		(!ipHost && (len(hostname) > 253 || !remoteDNSName.MatchString(hostname))) ||
 		(parsed.Scheme == "http" && hostname != "localhost" && (!ipHost || !hostIP.IsLoopback())) {
-		return config, invalidOrigin
+		return "", invalidOrigin
 	}
-	config.host = authority
-	config.tokens, err = loadRemoteTokens(getenv("MCP_HTTP_TOKENS_FILE"), viewerToken)
-	return config, err
+	return authority, nil
 }
 
 var remoteDNSName = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$`)
@@ -147,8 +170,16 @@ func serveRemote(ctx context.Context, config remoteConfig, server *mcp.Server) e
 	return err
 }
 
+type remoteServerKey struct{}
+
 func newRemoteHandler(config remoteConfig, server *mcp.Server) http.Handler {
-	stream := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server },
+	stream := mcp.NewStreamableHTTPHandler(func(r *http.Request) *mcp.Server {
+		if config.servers != nil {
+			selected, _ := r.Context().Value(remoteServerKey{}).(*mcp.Server)
+			return selected
+		}
+		return server
+	},
 		&mcp.StreamableHTTPOptions{
 			Stateless: true, JSONResponse: true,
 			MaxRequestBodyBytes:          maxRequestBytes,
@@ -169,11 +200,13 @@ func newRemoteHandler(config remoteConfig, server *mcp.Server) http.Handler {
 			return
 		}
 		authorization := r.Header.Values("Authorization")
+		var digest [sha256.Size]byte
 		var limiter *rate.Limiter
 		if len(authorization) == 1 {
 			scheme, token, _ := strings.Cut(authorization[0], " ")
 			if strings.EqualFold(scheme, "Bearer") && len(token) == remoteTokenLength {
-				limiter = config.tokens[sha256.Sum256([]byte(token))]
+				digest = sha256.Sum256([]byte(token))
+				limiter = config.tokens[digest]
 			}
 		}
 		if limiter == nil {
@@ -218,6 +251,14 @@ func newRemoteHandler(config remoteConfig, server *mcp.Server) http.Handler {
 		r.Body = io.NopCloser(bytes.NewReader(payload))
 		// The SDK and Viewer client do not need the team's credential.
 		r.Header.Del("Authorization")
+		if config.servers != nil {
+			selected := config.servers[digest]
+			if selected == nil {
+				http.Error(w, "Forbidden", http.StatusForbidden)
+				return
+			}
+			r = r.WithContext(context.WithValue(r.Context(), remoteServerKey{}, selected))
+		}
 		stream.ServeHTTP(w, r)
 	})
 }

@@ -27,25 +27,31 @@ func run() int {
 		return 2
 	}
 
-	client, err := newViewerClient(os.Getenv("VIEWER_API_ORIGIN"), os.Getenv("VIEWER_BEARER_TOKEN"))
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "agent-rca-mcp: configuration error:", err)
-		return 2
-	}
-	server, err := newServer(client)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "agent-rca-mcp: tool registration failed")
-		return 1
-	}
-
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	var config remoteConfig
+	var server *mcp.Server
+	var err error
 	if transport == "http" {
-		config, err := loadRemoteConfig(os.Getenv, client.token)
+		config, err = loadRemoteConfig(os.Getenv, os.Getenv("VIEWER_BEARER_TOKEN"))
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "agent-rca-mcp: configuration error:", err)
 			return 2
 		}
+	}
+	if config.servers == nil {
+		client, err := newViewerClient(os.Getenv("VIEWER_API_ORIGIN"), os.Getenv("VIEWER_BEARER_TOKEN"))
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "agent-rca-mcp: configuration error:", err)
+			return 2
+		}
+		server, err = newServer(client)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "agent-rca-mcp: tool registration failed")
+			return 1
+		}
+	}
+	if transport == "http" {
 		if serveRemote(ctx, config, server) != nil {
 			fmt.Fprintln(os.Stderr, "agent-rca-mcp: HTTP server ended with an error")
 			return 1
