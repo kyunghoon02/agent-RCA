@@ -221,6 +221,8 @@ class ActiveInvestigationWireTests(unittest.TestCase):
         expected_investigation = {
             "findings": result["findings"],
             "observations": result["observations"],
+            "attribution": result["attribution"],
+            "stop_reason": result["stop_reason"],
         }
         if "selection" in result:
             expected_investigation["selection"] = {

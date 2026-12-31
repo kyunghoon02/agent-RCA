@@ -174,6 +174,8 @@ def run_cross_service(assessment, targets, primary, run, *, include_correlations
             row["code_correlations"] = result.get("code_correlations", [])
         if "memory_guidance" in result:
             row["memory_guidance"] = result["memory_guidance"]
+        if "attribution" in result:
+            row["attribution"] = result["attribution"]
         if "model_crosscheck" in result:
             row["model_crosscheck"] = result["model_crosscheck"]
             row["steps"] = [
@@ -197,4 +199,8 @@ def run_cross_service(assessment, targets, primary, run, *, include_correlations
         primary_result = _empty_result("result_missing")
     if include_correlations and "code_correlations" not in primary_result:
         primary_result["code_correlations"] = []
+    if "attribution" not in primary_result and any("attribution" in row for row in ranked):
+        primary_result = {**primary_result, "attribution": {
+            "investigated_service": primary, "affected_services": [], "cause_candidates": [],
+        }}
     return {**primary_result, "cross_service": {"services": ranked, "relations": relations}}

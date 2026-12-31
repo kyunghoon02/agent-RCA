@@ -432,6 +432,12 @@ def _investigate(
             result = _optional_lookup(
                 _calibrate_result, result, calibration, calibration_labels, target_identity, start, connect, result
             )
+            if "attribution" in result:
+                from .finding_attribution import attribute_findings
+
+                result = {**result, "attribution": attribute_findings(
+                    result["findings"], result["observations"], service=target, start=start, end=end,
+                )}
         if correlate:
             from .code_correlation import correlate_code
 
@@ -470,4 +476,13 @@ def _investigate(
             result = apply_differential(result, summary, comparisons)
     else:
         result = run(service)
+    attribution = result.get("attribution")
+    if isinstance(attribution, Mapping):
+        impact = assessment.get("impact")
+        affected = (
+            [entrypoint]
+            if isinstance(impact, Mapping) and impact.get("status") == "DEGRADED"
+            and impact.get("kind") == symptom else []
+        )
+        result = {**result, "attribution": {**attribution, "affected_services": affected}}
     history.save(**identity, result={**result, "selection": selection})

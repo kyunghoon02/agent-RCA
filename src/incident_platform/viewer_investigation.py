@@ -2,7 +2,7 @@
 
 import re
 from collections.abc import Mapping
-from datetime import datetime
+from datetime import datetime, timezone
 from math import isfinite
 from sys import float_info
 from typing import Any
@@ -10,6 +10,7 @@ from typing import Any
 from .deep_probes import _SIGNALS as _DEEP_SIGNALS
 from .errors import ContractViolation
 from .evidence import parse_time
+from .finding_attribution import attribute_findings
 from .hypothesis_gate import _RULES, _SIGNALS
 from .investigation_probes import _IDENTIFIER as _PROBE_SUBJECT
 from .investigation_status import aggregate_status, investigation_status, probe_summary
@@ -572,6 +573,47 @@ def _cross_service(result: Mapping) -> dict | None:
     return projected
 
 
+def _cause_candidates(value: Any, service: str, evidence: Mapping) -> list[dict]:
+    if not isinstance(value, Mapping) or value.get("investigated_service") != service:
+        return []
+    supported = attribute_findings(
+        evidence["findings"], evidence["observations"], service=service,
+        start=datetime.min.replace(tzinfo=timezone.utc),
+        end=datetime.max.replace(tzinfo=timezone.utc),
+    )
+    reported = _rows(value, "cause_candidates")
+    return [
+        candidate for candidate in supported["cause_candidates"]
+        if any(all(row.get(key) == item for key, item in candidate.items()) for row in reported)
+    ]
+
+
+def _attribution(result: Mapping, investigation: Mapping, service: str) -> dict | None:
+    value = result.get("attribution")
+    if not service or not isinstance(value, Mapping) or value.get("investigated_service") != service:
+        return None
+    entrypoint = investigation.get("selection", {}).get("entrypoint")
+    affected = [entrypoint] if entrypoint in _text_list(value.get("affected_services")) else []
+    candidates = _cause_candidates(value, service, investigation)
+    raw_cross = result.get("cross_service")
+    if isinstance(raw_cross, Mapping):
+        public_rows = {
+            row["service"]: row
+            for row in investigation.get("cross_service", {}).get("services", [])
+        }
+        for row in _rows(raw_cross, "services"):
+            peer = _text(row.get("service"))
+            if peer != service and peer in public_rows:
+                for candidate in _cause_candidates(row.get("attribution"), peer, public_rows.pop(peer)):
+                    if candidate not in candidates:
+                        candidates.append(candidate)
+    return {
+        "investigated_service": service,
+        "affected_services": affected,
+        "cause_candidates": candidates,
+    }
+
+
 def investigation_payload(incident_id: str, result: dict | None) -> dict:
     investigation = None
     status = None
@@ -613,6 +655,10 @@ def investigation_payload(incident_id: str, result: dict | None) -> dict:
             if projected:
                 investigation["cross_service"] = projected
                 status = aggregate_status([row["status"] for row in projected["services"]])
+
+        attribution = _attribution(result, investigation, service)
+        if attribution is not None:
+            investigation["attribution"] = attribution
 
         if status is None and ("steps" in result or "stop_reason" in result):
             scoped_evidence = {

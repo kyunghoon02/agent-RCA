@@ -163,6 +163,26 @@ class InvestigationRuntimeTests(unittest.TestCase):
         self.assertEqual(self.investigator.call_count, 3)
         self.history.save.assert_called_once()
 
+    def test_attribution_distinguishes_degraded_entrypoint_from_investigated_service(self):
+        assessment, _ = self.ranked_report()
+        self.investigator.return_value = {"attribution": {
+            "investigated_service": "payments", "affected_services": [],
+            "cause_candidates": [],
+        }}
+        for status, kind, expected in (
+            ("DEGRADED", "latency", ["checkout"]),
+            ("NOT_DEGRADED", "latency", []),
+            ("DEGRADED", "failure_rate", []),
+        ):
+            with self.subTest(status=status, kind=kind):
+                assessment["impact"] = {"status": status, "kind": kind}
+                self.run_investigation()
+                attribution = self.history.save.call_args.kwargs["result"]["attribution"]
+                self.assertEqual(attribution, {
+                    "investigated_service": "payments", "affected_services": expected,
+                    "cause_candidates": [],
+                })
+
     def test_ranking_falls_back_for_ineligible_or_conflicting_leaders(self):
         for case in ("disabled", "tie", "unconfigured", "insufficient", "scope", "report_tie"):
             with self.subTest(case=case):

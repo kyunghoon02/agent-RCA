@@ -186,6 +186,14 @@ class IncidentViewerHTTPAPITests(unittest.TestCase):
                     "raw_memory": "private",
                 },
                 "selection": dict(selection, private=True),
+                "attribution": {
+                    "investigated_service": "cart", "affected_services": ["checkout", "private"],
+                    "cause_candidates": [{
+                        "resource": "cart", "family": "open", "level": "confirmed",
+                        "support_ids": ["ev-1"],
+                    }],
+                    "raw": "private",
+                },
                 "findings": [
                     dict(finding, title="Private for non-open findings", private=True),
                     dict(open_finding, level="confirmed", role="direct", private=True),
@@ -201,6 +209,10 @@ class IncidentViewerHTTPAPITests(unittest.TestCase):
             "incident_id": "inc-viewerhttp01",
             "investigation": {
                 "selection": selection,
+                "attribution": {
+                    "investigated_service": "cart", "affected_services": ["checkout"],
+                    "cause_candidates": [],
+                },
                 "memory_guidance": {
                     "status": "matched",
                     "suggested_keys": ["worker:wait_ms"],
