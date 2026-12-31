@@ -4,6 +4,7 @@
   "environment": "dev",
   "code_correlation": {
     "enabled": false,
+    "lookback_seconds": 1800,
     "services": {
       "checkoutservice": {
         "cluster_id": "dev-krca",
