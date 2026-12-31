@@ -163,43 +163,61 @@ def _investigate(
     if history.get(incident_id) is not None:
         return
     identity = dict(incident_id=incident_id, service=service, symptom=symptom, **scope)
-    prior_keys = _optional_lookup(history.prior_keys, [], **identity, before=start)
-    prior_proposals = []
-    if hasattr(history, "prior_proposals"):
-        prior_proposals = _optional_lookup(history.prior_proposals, [], **identity, before=start)
-
     if probe_factory is None:
         from .investigation_probes import build_probes
 
         probe_factory = build_probes
-    probes = probe_factory(
-        config, service=service, start=start, end=end, prometheus_url=prometheus_url
-    )
     if signal_hint_factory is None:
         from . import investigation_probes
 
         signal_hint_factory = getattr(investigation_probes, "signal_hints", None)
-    signal_hints = {}
-    if signal_hint_factory is not None:
-        signal_hints = _optional_lookup(signal_hint_factory, {}, config, service, list(probes))
     if investigator is None:
         from .active_investigation import investigate
 
         investigator = investigate
-    planner = None
-    if model_enabled:
-        if planner_factory is None:
-            from .active_investigation import make_planner_from_environment
+    if model_enabled and planner_factory is None:
+        from .active_investigation import make_planner_from_environment
 
-            planner_factory = make_planner_from_environment
-        planner = planner_factory()
+        planner_factory = make_planner_from_environment
     # Older investigators still accept the original runtime arguments.
     parameters = signature(investigator).parameters
     accepts_kwargs = any(param.kind == Parameter.VAR_KEYWORD for param in parameters.values())
-    hints = dict(signal_hints=signal_hints, prior_proposals=prior_proposals)
-    result = investigator(
-        service=service, start=start, end=end, probes=probes,
-        prior_keys=prior_keys, planner=planner,
-        **{key: value for key, value in hints.items() if accepts_kwargs or key in parameters},
-    )
+    def run(target, budget=None):
+        target_identity = {**identity, "service": target}
+        prior_keys = _optional_lookup(history.prior_keys, [], **target_identity, before=start)
+        prior_proposals = []
+        if hasattr(history, "prior_proposals"):
+            prior_proposals = _optional_lookup(
+                history.prior_proposals, [], **target_identity, before=start
+            )
+        probes = probe_factory(
+            config, service=target, start=start, end=end, prometheus_url=prometheus_url
+        )
+        hints = dict(prior_proposals=prior_proposals, signal_hints={})
+        if budget is not None:
+            if accepts_kwargs or "max_probes" in parameters:
+                hints["max_probes"] = budget
+            else:
+                ordered = dict.fromkeys([key for key in prior_keys if key in probes] + sorted(probes))
+                probes = {key: probes[key] for key in list(ordered)[:budget]}
+        if signal_hint_factory is not None:
+            hints["signal_hints"] = _optional_lookup(
+                signal_hint_factory, {}, config, target, list(probes)
+            )
+        return investigator(
+            service=target, start=start, end=end, probes=probes,
+            prior_keys=prior_keys, planner=planner_factory() if model_enabled else None,
+            **{key: value for key, value in hints.items() if accepts_kwargs or key in parameters},
+        )
+
+    multi_service = config.get("multi_service")
+    if isinstance(multi_service, Mapping) and multi_service.get("enabled") is True:
+        from .cross_service_investigation import run_cross_service, select_targets
+
+        targets = select_targets(
+            assessment, report.get("fault_localization"), scope, services, service, entrypoint
+        )
+        result = run_cross_service(assessment, targets, service, run)
+    else:
+        result = run(service)
     history.save(**identity, result={**result, "selection": selection})

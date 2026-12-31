@@ -105,6 +105,64 @@ class InvestigationRuntimeTests(unittest.TestCase):
         })
         self.investigator.assert_called_once()
 
+    def test_multi_service_uses_report_ranking_and_isolates_probe_failures(self):
+        from incident_platform.fault_localization import association_localization
+
+        assessment, _ = self.ranked_report()
+        self.config["multi_service"] = {"enabled": True}
+        self.config["services"].update(inventory=[], foreign=[], catalog=[])
+        impact = dict(status="DEGRADED", kind="latency", onset_at="2026-08-25T03:02:00Z")
+        assessment["impact"] = impact
+        payments = assessment["hops"][0]
+        payments["signal"] = {**impact, "onset_at": "2026-08-25T03:00:00Z"}
+        for service in ("foreign", "inventory", "catalog"):
+            assessment["hops"].append({**payments, "service": service})
+        assessment["propagation"] = {
+            "onset_tolerance_seconds": 30,
+            "links": [{
+                "caller": assessment["entrypoint"],
+                "callee": {"service": "payments", "operation": payments["operation"]},
+                "relation": "CALLEE_BEFORE_CALLER",
+            }],
+        }
+        localization = association_localization(assessment, {"state_paths": [], "source_entity": {}})
+        localization["candidates"][1]["entity"] = {"name": "foreign", "cluster_id": "west"}
+        self.report["fault_localization"] = localization
+
+        def investigate(**kwargs):
+            service = kwargs["service"]
+            if service == "inventory":
+                raise OSError("unavailable")
+            return {
+                "findings": [{"level": "likely", "title": service}],
+                "observations": [{"peak_at": "2026-08-25T03:14:00Z"}],
+                "probe_keys": [service],
+            }
+
+        self.investigator.side_effect = investigate
+        with self.assertLogs("incident_platform.cross_service_investigation", level="WARNING"):
+            self.run_investigation()
+        budgets = {
+            call.kwargs["service"]: call.kwargs["max_probes"]
+            for call in self.investigator.call_args_list
+        }
+        self.assertEqual(budgets, {"payments": 3, "checkout": 3, "inventory": 2})
+        result = self.history.save.call_args.kwargs["result"]
+        self.assertEqual(result["probe_keys"], ["payments"])
+        self.assertEqual([finding["title"] for finding in result["findings"]], ["payments"])
+        rows = {row["service"]: row for row in result["cross_service"]["services"]}
+        self.assertEqual(rows["payments"]["rank"], 1)
+        self.assertEqual(rows["payments"]["onset"], "2026-08-25T03:00:00+00:00")
+        self.assertEqual(rows["checkout"]["role"], "possible_propagation")
+        self.assertEqual(rows["inventory"]["findings"], [])
+        self.assertEqual(result["cross_service"]["relations"], [{
+            "source": "payments", "target": "checkout", "reason": "earlier_callee_onset",
+        }])
+        self.history.get.return_value = result
+        self.run_investigation()
+        self.assertEqual(self.investigator.call_count, 3)
+        self.history.save.assert_called_once()
+
     def test_ranking_falls_back_for_ineligible_or_conflicting_leaders(self):
         for case in ("disabled", "tie", "unconfigured", "insufficient", "scope", "report_tie"):
             with self.subTest(case=case):
