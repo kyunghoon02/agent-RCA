@@ -1,7 +1,88 @@
 import { fireEvent, render, screen, within } from "@testing-library/react";
 
 import { InvestigationPanel } from "@/components/incident-detail/investigation-panel";
-import type { InvestigationObservation, InvestigationStopReason, MemoryGuidance } from "@/lib/investigation";
+import type { InvestigationAttribution, InvestigationObservation, InvestigationStopReason, MemoryGuidance } from "@/lib/investigation";
+
+it("separates attribution candidates, affected services, and the investigated service", () => {
+  const onFocusEvidence = vi.fn();
+  render(<InvestigationPanel
+    result={{
+      findings: [],
+      observations: [],
+      attribution: {
+        investigated_service: "checkout",
+        affected_services: ["payments", "cart"],
+        cause_candidates: [{
+          resource: "deployment/db",
+          family: "pool_saturation",
+          level: "confirmed",
+          support_ids: ["pool.queue", "unindexed"],
+        }],
+      },
+    }}
+    evidenceIds={["pool.queue"]}
+    onFocusEvidence={onFocusEvidence}
+    stale={false}
+  />);
+
+  expect(screen.getByText("Service investigated").nextElementSibling).toHaveTextContent("checkout");
+  expect(screen.getByText("Affected services").nextElementSibling).toHaveTextContent("payments, cart");
+  expect(screen.getByRole("heading", { name: "Cause resource candidates" })).toBeVisible();
+  expect(screen.getByText(/Cause attribution remains provisional/)).toBeVisible();
+  expect(screen.getByText("deployment/db")).toBeVisible();
+  expect(screen.getByText("pool_saturation")).toBeVisible();
+  expect(screen.getByText("Finding confidence: Confirmed")).toBeVisible();
+  fireEvent.click(screen.getByText("Supporting evidence (2)"));
+  fireEvent.click(screen.getByRole("button", { name: "pool.queue" }));
+  expect(onFocusEvidence).toHaveBeenCalledWith("pool.queue");
+  expect(screen.getByText("unindexed")).toBeVisible();
+  expect(screen.queryByRole("button", { name: "unindexed" })).toBeNull();
+});
+
+it("keeps usable attribution fields when some optional data is malformed", () => {
+  render(<InvestigationPanel
+    result={{
+      findings: [],
+      observations: [],
+      selection: { service: "checkout", entrypoint: "gateway", reason: "unique_leader" },
+      attribution: {
+        investigated_service: "checkout",
+        affected_services: [null, "cart", "cart", {}],
+        cause_candidates: [null, { resource: {} }, { resource: "db", level: "constructor", support_ids: {} }],
+      } as unknown as InvestigationAttribution,
+    }}
+    evidenceIds={[]}
+    onFocusEvidence={vi.fn()}
+    stale={false}
+  />);
+
+  expect(screen.getByText("Service investigated").nextElementSibling).toHaveTextContent("checkout");
+  expect(screen.getByText("Alert entry point").nextElementSibling).toHaveTextContent("gateway");
+  expect(screen.getByText("Affected services").nextElementSibling?.textContent).toBe("cart");
+  expect(screen.getByText("db")).toBeVisible();
+  expect(screen.queryByText(/Finding confidence:|Supporting evidence/)).toBeNull();
+});
+
+it.each([undefined, null, [], { affected_services: "cart" }])(
+  "preserves legacy selection when attribution has no usable fields (%j)",
+  (attribution) => {
+    render(<InvestigationPanel
+      result={{
+        findings: [],
+        observations: [],
+        selection: { service: "checkout", entrypoint: "gateway", reason: "unique_leader" },
+        attribution: attribution as unknown as InvestigationAttribution,
+      }}
+      evidenceIds={[]}
+      onFocusEvidence={vi.fn()}
+      stale={false}
+    />);
+
+    expect(screen.getByText("Service investigated").nextElementSibling).toHaveTextContent("checkout");
+    expect(screen.queryByText("Affected services")).toBeNull();
+    expect(screen.queryByRole("heading", { name: "Cause resource candidates" })).toBeNull();
+  },
+);
 
 const memoryGuidance: MemoryGuidance = {
   status: "matched",

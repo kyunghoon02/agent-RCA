@@ -137,6 +137,7 @@ export interface InvestigationResponse {
   incident_id: string;
   status?: InvestigationStatus;
   investigation: {
+    attribution?: InvestigationAttribution;
     memory_guidance?: MemoryGuidance;
     stop_reason?: InvestigationStopReason;
     findings: InvestigationFinding[];
@@ -149,4 +150,48 @@ export interface InvestigationResponse {
       reason: "unique_leader" | "entrypoint";
     };
   } | null;
+}
+
+export interface InvestigationAttribution {
+  investigated_service: string;
+  affected_services: string[];
+  cause_candidates: {
+    resource: string;
+    family: string;
+    level: string;
+    support_ids: string[];
+  }[];
+}
+
+function attributionText(value: unknown): string {
+  return typeof value === "string" ? value.trim() : "";
+}
+
+function attributionList(value: unknown): string[] {
+  return Array.isArray(value) ? [...new Set(value.map(attributionText).filter(Boolean))] : [];
+}
+
+export function readInvestigationAttribution(value: unknown): InvestigationAttribution | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return;
+
+  const raw = value as Record<string, unknown>;
+  const investigated_service = attributionText(raw.investigated_service);
+  const affected_services = attributionList(raw.affected_services);
+  const cause_candidates = Array.isArray(raw.cause_candidates) ? raw.cause_candidates.flatMap((entry: unknown) => {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) return [];
+    const candidate = entry as Record<string, unknown>;
+    const resource = attributionText(candidate.resource);
+    if (!resource) return [];
+
+    return [{
+      resource,
+      family: attributionText(candidate.family),
+      level: attributionText(candidate.level),
+      support_ids: attributionList(candidate.support_ids),
+    }];
+  }) : [];
+
+  if (investigated_service || affected_services.length || cause_candidates.length) {
+    return { investigated_service, affected_services, cause_candidates };
+  }
 }

@@ -5,13 +5,14 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { formatTimestamp } from "@/lib/format";
-import { isInvestigationStopReason, isMemoryGuidance, sameMemoryGuidance } from "@/lib/investigation";
+import { isInvestigationStopReason, isMemoryGuidance, readInvestigationAttribution, sameMemoryGuidance } from "@/lib/investigation";
 import type { ProseLanguage } from "@/lib/report-language";
 import { MemoryGuidanceSummary } from "./memory-guidance-summary";
 import { RequestComparison } from "./request-comparison";
 import type {
   CodeOverlap,
   CrossServiceInvestigation,
+  InvestigationAttribution,
   InvestigationFinding,
   InvestigationObservation,
   InvestigationResponse,
@@ -172,11 +173,12 @@ export function InvestigationPanel({
 }) {
   const crossService = result?.cross_service;
   const overlaps = result?.code_correlations;
+  const attribution = readInvestigationAttribution(result?.attribution);
   const guidance = result?.memory_guidance;
   const hasGuidance = isMemoryGuidance(guidance);
   const stopReason = isInvestigationStopReason(result?.stop_reason) ? result.stop_reason : undefined;
   const hasOriginal = result && (result.selection || result.findings.length || result.observations.length);
-  if (!status && !hasOriginal && !crossService && !overlaps?.length && !hasGuidance && !stopReason) return null;
+  if (!status && !hasOriginal && !crossService && !overlaps?.length && !hasGuidance && !stopReason && !attribution) return null;
 
   const lookup: EvidenceLookup = {
     observations: new Map(result?.observations.map((item) => [item.evidence_id, item])),
@@ -202,6 +204,7 @@ export function InvestigationPanel({
         </div>
         {status && <StatusSummary status={status} stopReason={stopReason} />}
         {stopReason && <StopReason reason={stopReason} language={language} />}
+        {attribution && <AttributionSummary attribution={attribution} lookup={lookup} />}
         {hasGuidance && <MemoryGuidanceSummary guidance={guidance} language={language} />}
         {crossService && (
           <ServiceReassessment
@@ -217,28 +220,80 @@ export function InvestigationPanel({
           <details className="text-xs">
             <summary className="cursor-pointer font-medium">Original investigation evidence</summary>
             <div className="mt-2 space-y-3">
-              <OriginalInvestigation result={result} lookup={lookup} />
+              <OriginalInvestigation result={result} lookup={lookup} investigatedService={attribution?.investigated_service} />
             </div>
           </details>
-        ) : <OriginalInvestigation result={result} lookup={lookup} />)}
+        ) : <OriginalInvestigation result={result} lookup={lookup} investigatedService={attribution?.investigated_service} />)}
       </Card>
     </section>
   );
 }
 
-function OriginalInvestigation({ result, lookup }: {
+function AttributionSummary({ attribution, lookup }: {
+  attribution: InvestigationAttribution;
+  lookup: EvidenceLookup;
+}) {
+  const { investigated_service, affected_services, cause_candidates } = attribution;
+  return (
+    <div className="space-y-2 text-xs">
+      {(investigated_service || affected_services.length > 0) && (
+        <dl className="space-y-1 break-words">
+          {investigated_service && (
+            <div>
+              <dt className="inline font-medium">Service investigated</dt>{" "}
+              <dd className="inline">{investigated_service}</dd>
+            </div>
+          )}
+          {affected_services.length > 0 && (
+            <div>
+              <dt className="inline font-medium">Affected services</dt>{" "}
+              <dd className="inline">{affected_services.join(", ")}</dd>
+            </div>
+          )}
+        </dl>
+      )}
+      {cause_candidates.length > 0 && (
+        <div className="space-y-2">
+          <h3 className="font-semibold">Cause resource candidates</h3>
+          <p className="text-muted-foreground">
+            Confidence applies to supporting findings. Cause attribution remains provisional.
+          </p>
+          <ul className="space-y-2">
+            {cause_candidates.map(({ resource, family, level, support_ids }, index) => (
+              <li key={index} className="space-y-1 rounded-md border border-border p-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="break-all font-medium">{resource}</span>
+                  {family && <span className="break-all text-muted-foreground">{family}</span>}
+                  {Object.hasOwn(levels, level) && (
+                    <Badge tone="outline">Finding confidence: {levels[level as keyof typeof levels]}</Badge>
+                  )}
+                </div>
+                <EvidenceReferences label="Supporting evidence" ids={support_ids} lookup={lookup} />
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function OriginalInvestigation({ result, lookup, investigatedService }: {
   result: NonNullable<InvestigationResponse["investigation"]>;
   lookup: EvidenceLookup;
+  investigatedService?: string;
 }) {
   const { selection } = result;
   return (
     <>
       {selection && (
         <dl className="space-y-1 break-words text-xs">
-          <div>
-            <dt className="inline font-medium">Service investigated</dt>{" "}
-            <dd className="inline">{selection.service}</dd>
-          </div>
+          {selection.service !== investigatedService && (
+            <div>
+              <dt className="inline font-medium">{investigatedService ? "Initially selected service" : "Service investigated"}</dt>{" "}
+              <dd className="inline">{selection.service}</dd>
+            </div>
+          )}
           <div>
             <dt className="inline font-medium">Alert entry point</dt>{" "}
             <dd className="inline">{selection.entrypoint}</dd>
