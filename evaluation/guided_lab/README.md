@@ -63,3 +63,39 @@ require one answer per case per mode. A memory observation measures cgroup
 occupancy and request work; the experiment does not force OOM or establish
 kernel reclaim behavior. The recovery fields give the grading rubric;
 generation does not execute recovery.
+
+## Expanded shadow study
+
+Use a fresh directory. The expanded run measures 32 fault windows and four
+healthy controls, each with a fresh baseline. It includes the original nine
+scenarios. The additional cases combine the same fault families and vary
+signal coverage. They are correlated variants, so report the original and
+added subsets separately. The worker also samples anonymous memory growth
+during a request because total cgroup usage includes other memory such as
+the file cache.
+
+```powershell
+$env:PYTHONPATH = 'src'
+$d = 'C:/temp/guided-expanded'
+python -m evaluation.guided_lab generate --expanded --seed 7319 --output $d
+python -m evaluation.guided_lab export-shadow-study --root $d --output "$d/blind.jsonl" --budget 4
+```
+
+The export replays each snapshot in three modes. Only guided passes history
+keys to the investigation engine. Shadow records recommendations privately.
+Export fails if shadow and existing (off) would show different evidence to
+the evaluator. Independent model answers can still differ on identical inputs.
+Keep `private/metadata.jsonl`, `private/truth.jsonl` and
+`private/shadow-study-audit.jsonl` out of the diagnostic sessions.
+
+Run `python -m evaluation.guided_lab.packets split --root $d`. Assign each
+file under `packets/` to a separate evaluator. Each contains 12 distinct
+cases with four rows per mode. Save answers under `answers/` with matching
+filenames, using the prediction format above with `id` in place of `case_id`.
+
+```powershell
+python -m evaluation.guided_lab.packets join --root $d
+python -m tools.alert_grade prepare --root $d --shadow-study
+# Give only grading.jsonl to an independent grader. Save grades.jsonl under $d.
+python -m tools.alert_grade summarize --root $d --shadow-study
+```
