@@ -48,9 +48,10 @@ type edgeRow struct {
 type batch struct {
 	ID string `json:"batch_id"`
 	scope
-	ObservedAt time.Time `json:"observed_at"`
-	APIs       []apiRow  `json:"apis"`
-	Edges      []edgeRow `json:"edges"`
+	ObservedAt    time.Time      `json:"observed_at"`
+	APIs          []apiRow       `json:"apis"`
+	Edges         []edgeRow      `json:"edges"`
+	CriticalPaths []criticalPath `json:"critical_paths,omitempty"`
 }
 
 type spanKey struct {
@@ -63,6 +64,9 @@ type observation struct {
 	api         api
 	kind        trace.Span_SpanKind
 	start       time.Time
+	end         int64
+	failed      bool
+	database    bool
 	published   bool
 }
 
@@ -72,6 +76,7 @@ type store struct {
 	closedBefore time.Time
 	interval     time.Duration
 	ttl          time.Duration
+	critical     bool
 }
 
 func newStore(interval time.Duration) *store {
@@ -79,6 +84,7 @@ func newStore(interval time.Duration) *store {
 		spans:    make(map[spanKey]observation),
 		interval: interval,
 		ttl:      max(5*time.Minute, 3*interval),
+		critical: criticalEnabled(),
 	}
 }
 
@@ -254,6 +260,7 @@ type partition struct {
 	apis  map[api]int
 	seen  map[spanKey]struct{}
 	edges map[edge]*edgeAggregate
+	paths []criticalCandidate
 }
 
 func newPartition() *partition {
@@ -311,6 +318,9 @@ func (p *partition) batch(sc scope, observed time.Time) batch {
 	for key, row := range p.edges {
 		b.Edges = append(b.Edges, edgeRow{key, row.count, len(row.traces)})
 	}
+	for _, candidate := range p.paths {
+		b.CriticalPaths = append(b.CriticalPaths, candidate.path)
+	}
 	return b
 }
 
@@ -323,6 +333,10 @@ func (s *store) collect(now time.Time, sc scope, capacity int) (batches []batch,
 	}
 	s.closedBefore = cutoff
 	windows := make(map[time.Time]*partition)
+	var traces map[[16]byte]*criticalTrace
+	if s.critical {
+		traces = indexCriticalTraces(s.spans)
+	}
 	for key, target := range s.spans {
 		if target.published || target.api.Operation == "" || !target.start.Before(cutoff) {
 			continue
@@ -347,6 +361,9 @@ func (s *store) collect(now time.Time, sc scope, capacity int) (batches []batch,
 			windows[window] = part
 		}
 		part.add(target, source, relation, linked)
+		if tr := traces[key.traceID]; tr != nil && tr.isRoot(target, s.spans) {
+			part.offerCritical(tr, target, len(s.spans))
+		}
 	}
 	for window, part := range windows {
 		if len(batches) < capacity {
