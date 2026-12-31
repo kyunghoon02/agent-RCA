@@ -43,7 +43,7 @@ class _Observation:
     baseline: float
 
 
-def _measurement(value: object, signal: str | None = None) -> float:
+def _measurement(value: object, signal: str) -> float:
     if type(value) not in (int, float):
         raise ValueError("measurement must be numeric")
     number = float(value)
@@ -67,7 +67,7 @@ def _parse(raw: dict, evidence_id: str) -> _Observation:
         raise ValueError("timestamp must be timezone aware")
     return _Observation(
         evidence_id, service, subject, signal, source, at,
-        _measurement(raw["value"], signal), _measurement(raw["baseline"]),
+        _measurement(raw["value"], signal), _measurement(raw["baseline"], signal),
     )
 
 
@@ -102,12 +102,16 @@ def _positive(observation: _Observation, family: str) -> bool:
         return value >= (0.95 if family == "exhaustion" else 0.90)
     if signal in _RATES:
         return value - baseline >= 0.01 and value >= baseline * 1.5
+    if family == "exhaustion" and value < 1:
+        return False
     return value > baseline and value >= baseline * 1.5
 
 
 def _negative(observation: _Observation, family: str) -> bool:
     if observation.signal == "utilization":
         return observation.value < (0.90 if family == "exhaustion" else 0.85)
+    if family == "exhaustion":
+        return not _positive(observation, family)
     return observation.value == 0 or observation.value <= observation.baseline
 
 
@@ -135,11 +139,14 @@ def _episode(family: str, rules: tuple, window: list[_Observation], observations
             groups[0] = [obs for obs in groups[0] if obs.at < last_effect]
     support = {obs for group in groups for obs in group}
     missing = sorted({signal for signals, group in zip(rules, groups) if not group for signal in signals})
-    # Compare negative readings only with same-signal support in the same
-    # episode. An earlier healthy interval does not refute a later incident.
+    # Match negative readings to same-signal support, or to primary pool
+    # utilization when checking for concurrent waiting.
     support_times = defaultdict(list)
     for obs in support:
         support_times[obs.signal].append(obs.at)
+    if family == "exhaustion":
+        for signal in ("wait_ms", "queue_depth"):
+            support_times[signal].extend(obs.at for obs in groups[0])
     counters = {
         obs for obs in observations
         if not _positive(obs, family) and _negative(obs, family)
@@ -167,7 +174,13 @@ def _assess_family(family: str, subject: str, observations: list[_Observation]):
         if _independently_corroborated(groups):
             level = "likely"
             if not missing and not counters and family not in {"regression", "traffic"}:
-                level = "confirmed" if family == "exhaustion" else "highly_likely"
+                level = "highly_likely"
+                if family == "exhaustion":
+                    exhausted = [obs for obs in groups[0] if obs.value == 1]
+                    confirmed_groups = [exhausted, *groups[1:]]
+                    if exhausted and _independently_corroborated(confirmed_groups):
+                        level = "confirmed"
+                        support = {obs for group in confirmed_groups for obs in group}
         if counters:
             level = "suspected"
         score = (_LEVELS.index(level), sum(bool(group) for group in groups), not counters, len(support))
@@ -185,7 +198,7 @@ def _assess_family(family: str, subject: str, observations: list[_Observation]):
         _, level, support, missing, counters = best
 
     explanation = {
-        "confirmed": "Near-capacity utilization, elevated wait and elevated queue were observed together with independent corroboration.",
+        "confirmed": "Full pool utilization, elevated wait and queued work were observed together with independent corroboration. The observations do not establish root cause.",
         "highly_likely": "Independent sources corroborate the full signal pattern in one episode.",
         "likely": "Independent sources corroborate the hypothesis in one episode. The observations do not establish causation.",
         "suspected": "The episode contains an indicator, with incomplete, dependent or conflicting corroboration.",
