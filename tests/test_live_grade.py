@@ -44,9 +44,9 @@ class LiveGradeTests(unittest.TestCase):
     def read(self, path):
         return [json.loads(line) for line in (self.root / path).read_text(encoding="utf-8").splitlines()]
 
-    def cli(self, command):
+    def cli(self, command, *options):
         return subprocess.run(
-            [sys.executable, "-m", "evaluation.live_lab.grade", command, "--root", str(self.root)],
+            [sys.executable, "-m", "evaluation.live_lab.grade", command, "--root", str(self.root), *options],
             capture_output=True, text=True,
         )
 
@@ -77,7 +77,7 @@ class LiveGradeTests(unittest.TestCase):
         result = self.cli("summarize")
         self.assertEqual(result.returncode, 0, result.stderr)
         summary = json.loads(result.stdout)
-        self.assertEqual(set(summary), set(grade.MODES))
+        self.assertEqual(list(summary), ["gpt", "rca", "memory", "active"])
         self.assertEqual(set(summary["gpt"]), {"mono"})
         gpt = summary["gpt"]["mono"]
         self.assertEqual(gpt["partial_cause_accuracy"], 0.5)
@@ -87,6 +87,33 @@ class LiveGradeTests(unittest.TestCase):
         self.assertEqual(gpt["unobservable"], 1)
         self.assertEqual(summary["rca"]["mono"]["full_cause_accuracy"], 1)
         self.assertEqual(summary["rca"]["mono"]["abstentions"], 1)
+
+    def test_cli_includes_integrated_only_when_requested(self):
+        self.write("pred/integrated.jsonl", self.predictions)
+        grade.prepare(self.root)
+        self.write("grades.jsonl", self.make_grades())
+        baseline = grade.summarize(self.root)
+        with self.assertRaisesRegex(ValueError, "missing IDs.*integrated"):
+            grade.summarize(self.root, include_integrated=True)
+
+        prepared = self.cli("prepare", "--include-integrated")
+        self.assertEqual(prepared.returncode, 0, prepared.stderr)
+        groups = self.read("grading.jsonl")
+        self.assertEqual([len(group["answers"]) for group in groups], [5, 5])
+        answers = [answer for group in groups for answer in group["answers"]]
+        self.assertEqual(len({answer["id"] for answer in answers}), 10)
+        for answer in answers:
+            self.assertEqual(answer.keys(), {"id", *alert_grade.PREDICTION_SCHEMA})
+
+        self.write("grades.jsonl", self.make_grades())
+        result = self.cli("summarize", "--include-integrated")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        summary = json.loads(result.stdout)
+        self.assertEqual(list(summary), [*baseline, "integrated"])
+        self.assertEqual(summary.pop("integrated"), baseline["active"])
+        self.assertEqual(summary, baseline)
+        with self.assertRaisesRegex(ValueError, "invalid 'mode'"):
+            grade.summarize(self.root)
 
     def test_prepare_rejects_missing_and_duplicate_predictions(self):
         for rows, message in [

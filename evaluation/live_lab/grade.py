@@ -13,6 +13,8 @@ from the case observations. Repeat the same total and unobservable count
 for every answer to a case.
 
 Run python -m evaluation.live_lab.grade summarize --root DIR to print JSON.
+Pass --include-integrated to both commands to include pred/integrated.jsonl
+as a fifth mode.
 Full accuracy requires the cause boolean and every truth cause to match.
 Partial accuracy divides total hits by total truth causes. Both include
 unobservable causes in their denominators and report null when undefined.
@@ -30,6 +32,7 @@ from tools import alert_grade
 
 
 MODES = ("gpt", "rca", "memory", "active")
+INTEGRATED_MODES = (*MODES, "integrated")
 ENVIRONMENTS = ("mono", "msa", "k8s")
 CASE_SCHEMA = {
     "case_id": str,
@@ -37,7 +40,6 @@ CASE_SCHEMA = {
     "alert": lambda value: isinstance(value, (str, dict)),
     "observations": lambda value: isinstance(value, (str, list, dict)),
 }
-MAP_SCHEMA = {**alert_grade.MAP_SCHEMA, "mode": MODES.__contains__}
 
 
 def nonnegative_integer(value):
@@ -50,13 +52,14 @@ GRADE_SCHEMA = {
 }
 
 
-def prepare(root):
+def prepare(root, *, include_integrated=False):
+    modes = INTEGRATED_MODES if include_integrated else MODES
     cases = alert_grade.read_rows(root / "cases.jsonl", CASE_SCHEMA, "case_id")
     truth_path = root / "private" / "truth.jsonl"
     truth = alert_grade.read_rows(truth_path, alert_grade.TRUTH_SCHEMA, "case_id")
     alert_grade.require_same_keys(truth_path, truth.keys(), cases.keys())
     predictions = {}
-    for mode in MODES:
+    for mode in modes:
         path = root / "pred" / f"{mode}.jsonl"
         predictions[mode] = alert_grade.read_rows(path, alert_grade.PREDICTION_SCHEMA, "case_id")
         alert_grade.require_same_keys(path, predictions[mode].keys(), cases.keys())
@@ -84,10 +87,12 @@ def prepare(root):
     alert_grade.write_rows(root / "grading.jsonl", groups)
 
 
-def summarize(root):
+def summarize(root, *, include_integrated=False):
+    expected_modes = INTEGRATED_MODES if include_integrated else MODES
     cases = alert_grade.read_rows(root / "cases.jsonl", CASE_SCHEMA, "case_id")
     map_path = root / "private" / "grading-map.jsonl"
-    mapping = alert_grade.read_rows(map_path, MAP_SCHEMA, "id")
+    map_schema = {**alert_grade.MAP_SCHEMA, "mode": expected_modes.__contains__}
+    mapping = alert_grade.read_rows(map_path, map_schema, "id")
     grades_path = root / "grades.jsonl"
     grades = alert_grade.read_rows(grades_path, GRADE_SCHEMA, "id")
     alert_grade.require_same_keys(grades_path, grades.keys(), mapping.keys())
@@ -110,9 +115,9 @@ def summarize(root):
             raise ValueError(f"{grades_path}: inconsistent cause totals for case {case_id!r}")
     alert_grade.require_same_keys(map_path, case_modes.keys(), cases.keys())
     for case_id, modes in case_modes.items():
-        alert_grade.require_same_keys(f"{map_path}: case {case_id!r}", modes, set(MODES))
+        alert_grade.require_same_keys(f"{map_path}: case {case_id!r}", modes, set(expected_modes))
 
-    summary = {mode: {} for mode in MODES}
+    summary = {mode: {} for mode in expected_modes}
     for answer_id, row in mapping.items():
         grade = grades[answer_id]
         environment = cases[row["case_id"]]["environment"]
@@ -155,12 +160,13 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("command", choices=("prepare", "summarize"))
     parser.add_argument("--root", required=True, type=Path)
+    parser.add_argument("--include-integrated", action="store_true", help="include the integrated fifth mode")
     args = parser.parse_args(argv)
     try:
         if args.command == "prepare":
-            prepare(args.root)
+            prepare(args.root, include_integrated=args.include_integrated)
         else:
-            print(json.dumps(summarize(args.root), indent=2))
+            print(json.dumps(summarize(args.root, include_integrated=args.include_integrated), indent=2))
     except (OSError, ValueError) as error:
         parser.error(str(error))
     return 0
