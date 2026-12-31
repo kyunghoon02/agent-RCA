@@ -9,8 +9,9 @@ observations. Each observation is an object under its tool name. Metrics use
 services[name] fields request_rate, error_rate and latency_ms. Run a metrics
 inspection to obtain the ranking in rca or memory mode. Memory and active
 require the separate live_lab.history lookup to be prepared.
-Memory retrieves once from the alert and once after two distinct usable
-tool reads. Active refreshes on the first abnormal investigation observation.
+Memory refreshes at the first matching audit prefix with at least two distinct
+usable tool reads. Active refreshes when observed signals can match history and
+the investigator can still probe.
 
 Use a fresh root per repetition. audit.sqlite3 enforces four reads per case
 and mode across processes. Keep raw snapshots outside evaluators' access.
@@ -220,7 +221,9 @@ def _lookup(alert, environment, *, observations=None):
 
 
 def _snapshot_memory(root, case_id, case, used):
-    """Use the first two distinct usable reads in this caller's audit prefix."""
+    """Use the first matching prefix within this caller's audited reads."""
+    from .history import lookup_ready
+
     with closing(sqlite3.connect(root / "audit.sqlite3")) as db, db:
         db.execute("""CREATE TABLE IF NOT EXISTS memory_lookups (
             case_id TEXT NOT NULL, stage INTEGER NOT NULL, result TEXT NOT NULL,
@@ -233,14 +236,18 @@ def _snapshot_memory(root, case_id, case, used):
             (case_id, used),
         )
         observed = {}
+        stages = (None,)
         for (tool,) in tools:
             payload = case["observations"].get(tool, {})
-            if payload and "error" not in payload:
-                observed[tool] = _observation(tool, payload)
-            if len(observed) == 2:
+            if tool in observed or not payload or "error" in payload:
+                continue
+            observed[tool] = _observation(tool, payload)
+            if len(observed) >= 2 and lookup_ready(
+                case["alert"], case["environment"], observations=observed,
+            ):
+                stages = (None, observed)
                 break
 
-        stages = (None, observed) if len(observed) == 2 else (None,)
         for stage, observations in enumerate(stages):
             cached = db.execute(
                 "SELECT result FROM memory_lookups WHERE case_id = ? AND stage = ?",
@@ -299,6 +306,8 @@ def _active(alert, environment, fetch, *, budget, tool=None):
     not identify the owning service. The shared timestamp denotes probe input
     assembly, not backend event time.
     """
+    from .history import lookup_ready
+
     calls, observations = [], {}
 
     def collect(name):
@@ -315,7 +324,6 @@ def _active(alert, environment, fetch, *, budget, tool=None):
         raise StudyError("metrics and the requested tool require two available calls")
     ranking = rank_services(alert, collect("metrics"))
     history = _lookup(alert, environment)
-    refreshed = False
     service = ranking[0]["service"] if ranking else alert["service"]
     anchor = datetime.now(timezone.utc)
 
@@ -357,16 +365,18 @@ def _active(alert, environment, fetch, *, budget, tool=None):
             if isinstance(name, str) and name in keys
         ))
 
+    def refresh_ready(_rows):
+        return len(observations) > 1 and lookup_ready(alert, environment, observations=observations)
+
     def refresh(_rows):
-        nonlocal history, refreshed
-        if not refreshed and len(observations) > 1:
-            refreshed = True
-            history = _lookup(alert, environment, observations=dict(observations))
+        nonlocal history
+        history = _lookup(alert, environment, observations=dict(observations))
         return suggested_keys()
 
     result = investigate(
         service=service, start=anchor, end=anchor, probes=probes,
         max_probes=budget - 1, memory_keys=suggested_keys(), evidence_refresh=refresh,
+        evidence_refresh_ready=refresh_ready,
         planner=(lambda state: {"family": "performance",
                                 "subject": keys[tool].partition(":")[0],
                                 "keys": [keys[tool]]})

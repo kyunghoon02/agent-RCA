@@ -21,9 +21,12 @@ OBSERVATIONS = {
         "one": {"request_rate": 10, "error_rate": 0.2, "latency_ms": 700},
         "two": {"request_rate": 10, "error_rate": 0.1, "latency_ms": 80},
     }},
-    "logs": {"services": {"one": {"error_count": 3}}},
+    "logs": {"services": {
+        "one": {"error_count": 3},
+        "gateway": {"errors": [{"sqlstate": "55P03", "occurrences": 1}]},
+    }},
     "traces": {"services": {"one": {"span_count": 10, "error_count": 3}}},
-    "locks": {"waits": [{"wait_seconds": 2}]},
+    "locks": {"waits": [{"wait_event_type": "Lock", "wait_seconds": 2}]},
     "pods": {"pods": [{"name": "one-123", "ready": False}]},
 }
 
@@ -69,17 +72,23 @@ class StudyTest(TestCase):
         self.assertEqual(rows, [("gpt", "logs")] * 4 + [("rca", "metrics")])
 
     @staticmethod
-    def investigate(*, probes, memory_keys, evidence_refresh, max_probes, **_):
+    def investigate(*, probes, memory_keys, evidence_refresh, evidence_refresh_ready, max_probes, **_):
         remaining = list(dict.fromkeys([*memory_keys, *probes]))
         steps, observations = [], []
+        refreshed = False
         while remaining and len(steps) < max_probes:
+            if (
+                not refreshed
+                and any(row["value"] > row["baseline"] for row in observations)
+                and evidence_refresh_ready(observations)
+            ):
+                keys = evidence_refresh(observations)
+                remaining.sort(key=lambda key: keys.index(key) if key in keys else len(keys))
+                refreshed = True
             key = remaining.pop(0)
             rows = probes[key]()
             observations.extend(rows)
             steps.append({"key": key, "outcome": "success" if rows else "missing"})
-            if any(row["value"] > row["baseline"] for row in rows):
-                keys = evidence_refresh(rows)
-                remaining.sort(key=lambda key: keys.index(key) if key in keys else len(keys))
         return {
             "observations": observations, "steps": steps, "findings": [],
             "stop_reason": "probes_exhausted",
@@ -94,11 +103,11 @@ class StudyTest(TestCase):
             ]
         self.assertEqual([result["used"] for result in results], [1, 2, 3, 4])
         self.assertEqual([result["memory"][0]["id"] for result in results],
-                         ["initial", "refresh", "refresh", "refresh"])
+                         ["initial", "initial", "refresh", "refresh"])
         self.assertEqual(lookup.call_count, 2)
         self.assertIsNone(lookup.call_args_list[0].kwargs["observations"])
         self.assertEqual(lookup.call_args_list[1].kwargs["observations"], {
-            name: OBSERVATIONS[name] for name in ("metrics", "traces")
+            name: OBSERVATIONS[name] for name in ("metrics", "traces", "logs")
         })
 
     def test_memory_ignores_later_audit_entries_and_duplicate_reads(self):
@@ -128,12 +137,15 @@ class StudyTest(TestCase):
     def test_active_exposes_and_charges_only_engine_selected_tools(self):
         case = study._cases(self.root)["opaque-id"]
         with (
-            patch.object(study, "_lookup", return_value=[]) as lookup,
+            patch.object(study, "_lookup", side_effect=[
+                [{"suggested_tools": ["traces", "locks"]}], [],
+            ]) as lookup,
             patch.object(study, "investigate", side_effect=self.investigate),
         ):
             result = study._inspect(self.root, "opaque-id", "active", case, None)
         self.assertEqual(lookup.call_count, 2)
         self.assertEqual(lookup.call_args_list[0].args, (ALERT, "k8s"))
+        self.assertEqual(list(lookup.call_args.kwargs["observations"]), ["metrics", "traces", "locks"])
         self.assertEqual(result["used"], 4)
         self.assertEqual(result["call_count"], 4)
         self.assertEqual(list(result["observations"]), result["calls"])
@@ -160,8 +172,12 @@ class StudyTest(TestCase):
         self.assertIsInstance(json.dumps(result), str)
 
     def test_active_refresh_uses_trace_errors_outside_ranked_service(self):
-        traces = {"services": {"one": {"span_count": 10, "error_count": 0},
-                               "two": {"span_count": 5, "error_count": 2}}}
+        traces = {"services": {
+            "one": {"span_count": 10, "error_count": 0},
+            "profile": {"span_count": 5, "error_count": 2, "operations": {
+                "profile": {"span_count": 5, "max_duration_ms": 800},
+            }},
+        }}
         observed = {**OBSERVATIONS, "traces": traces}
         with (
             patch.object(study, "_lookup", side_effect=[
@@ -177,6 +193,16 @@ class StudyTest(TestCase):
         })
         self.assertEqual(result["calls"], ["metrics", "traces", "locks", "logs"])
         self.assertEqual(result["investigation"]["signals"][0]["value"], 0.4)
+
+    def test_active_can_skip_refresh_when_only_final_probe_matches(self):
+        observed = {**OBSERVATIONS, "logs": {"services": {"one": {"error_count": 3}}}}
+        with (
+            patch.object(study, "_lookup", return_value=[]) as lookup,
+            patch.object(study, "investigate", side_effect=self.investigate),
+        ):
+            result = study.run_live_active(ALERT, "k8s", observed.__getitem__)
+        self.assertEqual(result["calls"], ["metrics", "logs", "traces", "locks"])
+        lookup.assert_called_once_with(ALERT, "k8s")
 
     def test_missing_measurements_are_not_zero_filled(self):
         empty_traces = {"services": {"one": {"span_count": 0, "error_count": 0}}}

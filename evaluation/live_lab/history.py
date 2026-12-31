@@ -355,18 +355,27 @@ def _observed_signals(observations, environment, service):
     return tuple(sorted(signals & REVIEWED_SIGNALS))
 
 
-def lookup(alert: dict, environment: str, *, observations=None) -> list[dict]:
-    """Look up reviewed analogues using only structured signals already observed."""
+def _lookup_terms(alert: dict, environment: str, observations) -> tuple[str, ...]:
     service = alert.get("service")
     if environment not in ENVIRONMENTS or service not in SERVICES or alert.get("operation") != "checkout":
-        return []
+        return ()
     if not _has_active_sli(alert):
-        return []
-    terms = _observed_signals(observations, environment, service)
+        return ()
+    return _observed_signals(observations, environment, service)
+
+
+def lookup_ready(alert: dict, environment: str, *, observations=None) -> bool:
+    """Check whether observed signals can match a reviewed analogue without retrieval."""
+    return bool(_lookup_terms(alert, environment, observations))
+
+
+def lookup(alert: dict, environment: str, *, observations=None) -> list[dict]:
+    """Look up reviewed analogues using only structured signals already observed."""
+    terms = _lookup_terms(alert, environment, observations)
     if not terms:
         return []
     now = datetime.now(timezone.utc)
-    scope = PastIncidentScope("", environment, NAMESPACE, (service,), now, now)
+    scope = PastIncidentScope("", environment, NAMESPACE, (alert["service"],), now, now)
     index = PostgreSQLVectorKnowledgeIndex(_connect, OllamaEmbeddingProvider(timeout_seconds=3))
     repository = PostgreSQLIncidentMemoryRepository(_connect, vector_index=index)
     neighbours = ()
