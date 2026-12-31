@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import json
+import sys
 import unittest
 from http import HTTPStatus
+from types import ModuleType
+from unittest.mock import Mock, patch
 
 from incident_platform.differential_runtime import apply_differential, collect_differential
 from incident_platform.viewer_http import (
@@ -265,6 +268,72 @@ class IncidentViewerHTTPAPITests(unittest.TestCase):
         self.assertEqual(response.status, HTTPStatus.OK)
         self.assertIsNone(decode(response)["investigation"])
         self.assertEqual(requested, ["inc-viewerhttp01"])
+
+    def test_investigation_evidence_detail_is_authorized_and_incident_scoped(self) -> None:
+        incident_id = "inc-viewerhttp01"
+        path = f"/api/v1/incidents/{incident_id}/investigation"
+        ref = "evref-" + "a" * 32
+        foreign_ref = "evref-" + "b" * 32
+        ambiguous_ref = "evref-" + "c" * 32
+        duplicate_id_ref = "evref-" + "d" * 32
+        stored = {
+            "selection": {"service": "api", "entrypoint": "api", "reason": "entrypoint"},
+            "observations": [
+                {"evidence_id": key, "service": service, "attributes": {"raw": "secret"}}
+                for key, service in (
+                    ("valid", "api"), ("foreign", "other"), ("ambiguous-a", "api"),
+                    ("ambiguous-b", "api"), ("duplicate", "api"), ("duplicate", "api"),
+                    ("both", "api"), ("both", "other"),
+                )
+            ],
+            "evidence_details": {"raw": "secret"},
+        }
+        safe = {"attributes": {"count": 2}, "samples": [{"duration_ms": 3}]}
+        details = ModuleType("incident_platform.evidence_details")
+        details.safe_details = Mock(return_value={
+            key: dict(safe, raw_ref=value)
+            for key, value in (
+                ("valid", ref), ("foreign", foreign_ref), ("both", foreign_ref),
+                ("ambiguous-a", ambiguous_ref), ("ambiguous-b", ambiguous_ref),
+                ("duplicate", duplicate_id_ref),
+            )
+        })
+        reader = Mock(side_effect={incident_id: stored}.get)
+        self.api = IncidentViewerHTTPAPI(
+            self.service, ViewerHTTPConfig(bearer_token=TOKEN), investigation_reader=reader,
+        )
+
+        with patch.dict(sys.modules, {details.__name__: details}):
+            url = f"{path}/evidence/{ref}"
+            self.assertEqual(self.request(url, authenticated=False).status, HTTPStatus.UNAUTHORIZED)
+            self.assertEqual(self.request(url, method="POST").status, HTTPStatus.METHOD_NOT_ALLOWED)
+            self.assertEqual(self.request(url, query_string="service=other").status, HTTPStatus.BAD_REQUEST)
+            self.assertEqual(
+                self.request(url.replace(incident_id, "inc-notfound01")).status, HTTPStatus.NOT_FOUND,
+            )
+            reader.assert_not_called()
+            summary = self.request(path)
+            observations = decode(summary)["investigation"]["observations"]
+            self.assertEqual(
+                [(row["evidence_id"], row["raw_ref"], row["attributes"])
+                 for row in observations if "raw_ref" in row],
+                [("valid", ref, safe["attributes"])],
+            )
+            self.assertNotIn(b'"samples"', summary.body)
+            self.assertNotIn(b"secret", summary.body)
+
+            response = self.request(url)
+            self.assertEqual(response.status, HTTPStatus.OK)
+            self.assertEqual(dict(response.headers)["Cache-Control"], "no-store")
+            self.assertEqual(decode(response), {"evidence_id": "valid", "raw_ref": ref, **safe})
+            self.assertEqual(details.safe_details.call_args.args, (stored, "api"))
+
+            for missing in (foreign_ref, ambiguous_ref, duplicate_id_ref, "evref-" + "e" * 32, ref.upper()):
+                with self.subTest(ref=missing):
+                    self.assertEqual(self.request(f"{path}/evidence/{missing}").status, HTTPStatus.NOT_FOUND)
+            self.assertEqual(
+                self.request(url.replace(incident_id, "inc-viewerhttp02")).status, HTTPStatus.NOT_FOUND,
+            )
 
     def test_investigation_exposes_only_public_fields(self) -> None:
         finding = {

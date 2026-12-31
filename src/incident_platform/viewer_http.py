@@ -18,7 +18,11 @@ from .http_receiver import HTTPResponse
 from .report_update import analysis_update, latest_sli_report_id
 from .viewer import IncidentViewerQueryService
 from .viewer_extensions import ViewerExtensions, encode_viewer_timestamp
-from .viewer_investigation import investigation_payload
+from .viewer_investigation import (
+    EVIDENCE_REF_PATTERN,
+    investigation_evidence_detail,
+    investigation_payload,
+)
 
 
 INCIDENTS_PATH = "/api/v1/incidents"
@@ -28,7 +32,8 @@ _DIFF_PATH = "/api/v1/discovery/diff"
 _EXTENSION_PATHS = frozenset({_MEMORY_PATH, _GRAPH_PATH, _DIFF_PATH})
 _DETAIL_PATH = re.compile(
     r"^/api/v1/incidents/(?P<incident_id>inc-[a-z0-9][a-z0-9-]{7,63})"
-    r"(?:/(?P<view>work|recovery|investigation))?$"
+    r"(?:/(?P<view>work|recovery|investigation)"
+    rf"|/investigation/evidence/(?P<raw_ref>{EVIDENCE_REF_PATTERN}))?$"
 )
 _RFC3339 = re.compile(
     r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}"
@@ -208,13 +213,24 @@ class IncidentViewerHTTPAPI:
                 elif view == "recovery":
                     assert self._extensions is not None
                     payload = self._extensions.recovery(incident_id)
-                elif view == "investigation":
+                elif view == "investigation" or route.group("raw_ref"):
                     self._service.require_incident(incident_id)
                     result = (
                         self._investigation_reader(incident_id)
                         if self._investigation_reader is not None else None
                     )
-                    payload = investigation_payload(incident_id, result)
+                    raw_ref = route.group("raw_ref")
+                    if raw_ref is None:
+                        payload = investigation_payload(incident_id, result)
+                    else:
+                        payload = investigation_evidence_detail(result, raw_ref)
+                        if payload is None:
+                            return _error_response(
+                                HTTPStatus.NOT_FOUND,
+                                code="EVIDENCE_NOT_FOUND",
+                                message="Evidence was not found",
+                                request_id=request_id,
+                            )
                 else:
                     payload = self._service.get_incident_detail(incident_id)
                     payload = self._with_analysis_update(incident_id, payload)
