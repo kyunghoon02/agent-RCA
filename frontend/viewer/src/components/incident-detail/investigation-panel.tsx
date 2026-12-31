@@ -113,7 +113,7 @@ const stopDetails = {
   },
 } satisfies Record<ProseLanguage, Record<InvestigationStopReason, [string, string]>>;
 
-function StopReason({ reason, language }: { reason: InvestigationStopReason; language: ProseLanguage }) {
+export function StopReason({ reason, language }: { reason: InvestigationStopReason; language: ProseLanguage }) {
   const [label, next] = stopDetails[language][reason];
   return (
     <p lang={language} className="text-xs text-muted-foreground">

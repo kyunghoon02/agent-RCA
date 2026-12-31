@@ -1,14 +1,17 @@
 "use client";
 
 import { EntityRefLabel } from "@/components/entity-ref";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { AgentRuntimeBadge, RcaOutcomeBadge } from "@/components/status";
 import type { Diagnosis } from "@/lib/diagnosis";
 import { formatTimestamp } from "@/lib/format";
+import { isInvestigationStopReason } from "@/lib/investigation";
 import { proseItems, proseText, type ProseLanguage } from "@/lib/report-language";
 import { reportEvidenceIds, reportHypothesisGroups, reportRequirementGaps } from "@/lib/report-refs";
-import type { Incident, IncidentWorkState, ReportBundle, SliComparison } from "@/lib/types";
+import type { AnalysisUpdate, EvidenceItem, Incident, IncidentWorkState, ReportBundle, SliComparison } from "@/lib/types";
+import { StopReason } from "./investigation-panel";
 
 const IMPACT_STATUS: Record<SliComparison["status"], string> = {
   DEGRADED: "Regression measured",
@@ -21,11 +24,110 @@ function sliValue(value: number | null, unit: SliComparison["unit"]): string {
   return unit === "ratio" ? `${(value * 100).toFixed(2)}%` : `${value.toFixed(1)} ms`;
 }
 
+const updateCopy = {
+  en: {
+    heading: "Latest diagnosis",
+    initial: "Initial analysis",
+    confirmed: "Confirmed",
+    suspected: "Suspected",
+    inconclusive: "Inconclusive",
+    highly_likely: "Highly likely",
+    likely: "Likely",
+    hold: "The investigation did not establish a root cause.",
+    provisional: "The candidates still need verification.",
+    evidence: "Supporting evidence",
+    stop: "Investigation stop reason",
+  },
+  ko: {
+    heading: "최신 진단",
+    initial: "최초 분석",
+    confirmed: "확정",
+    suspected: "의심",
+    inconclusive: "판정 보류",
+    highly_likely: "가능성 매우 높음",
+    likely: "가능성 높음",
+    hold: "추가 조사에서 근본 원인을 확인하지 못했습니다.",
+    provisional: "원인 후보를 확인하려면 추가 검증이 필요합니다.",
+    evidence: "뒷받침 근거",
+    stop: "조사 종료 사유",
+  },
+};
+
+const updateTone = { confirmed: "success", suspected: "warning", inconclusive: "info" } as const;
+
+function LatestDiagnosis({
+  update,
+  initial,
+  language,
+  evidence,
+  onFocusEvidence,
+}: {
+  update: AnalysisUpdate;
+  initial: Diagnosis["outcome"];
+  language: ProseLanguage;
+  evidence: readonly EvidenceItem[];
+  onFocusEvidence: (id: string) => void;
+}) {
+  const copy = updateCopy[language];
+  const evidenceIds = new Set(evidence.map(({ evidence_id }) => evidence_id));
+
+  return (
+    <div lang={language}>
+      <div className="flex flex-wrap items-center gap-2">
+        <h2 className="font-semibold">{copy.heading}</h2>
+        <Badge tone={updateTone[update.status]}>{copy[update.status]}</Badge>
+      </div>
+      {update.status !== "confirmed" && (
+        <p className="mt-1 text-muted-foreground">
+          {update.status === "suspected" ? copy.provisional : copy.hold}
+        </p>
+      )}
+      {update.cause_candidates.length > 0 && (
+        <ul className="mt-1 space-y-2">
+          {update.cause_candidates.map(({ resource, family, level, support_ids }, index) => (
+            <li key={index} className="break-words">
+              <strong>{resource}</strong>{" · "}{family}{" · "}
+              {level === "confirmed" || level === "suspected" || level === "likely" || level === "highly_likely"
+                ? copy[level]
+                : level}
+              {support_ids.length > 0 && (
+                <div className="mt-1 flex flex-wrap items-center gap-1.5 text-xs">
+                  <span className="text-muted-foreground">{copy.evidence}</span>
+                  {[...new Set(support_ids)].map((id) => evidenceIds.has(id) ? (
+                    <button key={id} type="button" onClick={() => onFocusEvidence(id)}
+                      className="max-w-full break-all rounded border border-border px-1.5 py-1 font-mono hover:bg-accent">
+                      {id}
+                    </button>
+                  ) : <span key={id} className="break-all font-mono">{id}</span>)}
+                </div>
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
+      {update.stop_reason && (
+        <div className="mt-1 break-words">
+          {isInvestigationStopReason(update.stop_reason)
+            ? <StopReason reason={update.stop_reason} language={language} />
+            : <p className="text-xs text-muted-foreground">{copy.stop} · {update.stop_reason}</p>}
+        </div>
+      )}
+      <div className="mt-2 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+        <span>{copy.initial}</span>
+        <RcaOutcomeBadge outcome={initial} />
+      </div>
+    </div>
+  );
+}
+
 export function DiagnosisPanel({
   incident,
   work,
   reports,
   diagnosis,
+  analysisUpdate,
+  updateLanguage = "en",
+  evidence = [],
   language = "en",
   onOpenReport,
   onFocusEvidence,
@@ -34,6 +136,9 @@ export function DiagnosisPanel({
   work: IncidentWorkState | null;
   reports: readonly ReportBundle[];
   diagnosis: Diagnosis;
+  analysisUpdate?: AnalysisUpdate;
+  updateLanguage?: ProseLanguage;
+  evidence?: readonly EvidenceItem[];
   language?: ProseLanguage;
   onOpenReport?: () => void;
   onFocusEvidence: (evidenceId: string) => void;
@@ -95,42 +200,49 @@ export function DiagnosisPanel({
         </section>
 
         <section className="min-w-0 border-t border-border px-4 py-3 lg:border-t-0">
-          <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-            <h2 className="font-semibold">{confirmed ? "Root cause identified" : diagnosis.title}</h2>
-            <RcaOutcomeBadge outcome={diagnosis.outcome} />
-            <AgentRuntimeBadge awaiting={diagnosis.awaitingAgentRuntime} />
-          </div>
-          {root && confirmed ? (
+          {analysisUpdate ? (
+            <LatestDiagnosis update={analysisUpdate} initial={diagnosis.outcome}
+              language={updateLanguage} evidence={evidence} onFocusEvidence={onFocusEvidence} />
+          ) : (
             <>
-              <p className="mt-1 break-words">{proseText(root.summary, root.summary_ko, language)}</p>
-              <EntityRefLabel entity={root.entity} />
-            </>
-          ) : report ? (
-            <>
-              <p className="mt-1 text-xs text-muted-foreground">
-                {root ? "The report records a possible cause." : "No root cause was recorded for this Incident."}
-              </p>
-              {hypothesis ? (
-                <div className="mt-1 break-words">
-                  <p><strong>Leading hypothesis</strong>{" "}
-                    {proseText(hypothesis.summary, hypothesis.summary_ko, language)}
+              <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                <h2 className="font-semibold">{confirmed ? "Root cause identified" : diagnosis.title}</h2>
+                <RcaOutcomeBadge outcome={diagnosis.outcome} />
+                <AgentRuntimeBadge awaiting={diagnosis.awaitingAgentRuntime} />
+              </div>
+              {root && confirmed ? (
+                <>
+                  <p className="mt-1 break-words">{proseText(root.summary, root.summary_ko, language)}</p>
+                  <EntityRefLabel entity={root.entity} />
+                </>
+              ) : report ? (
+                <>
+                  <p className="mt-1 text-xs text-muted-foreground">
+                    {root ? "The report records a possible cause." : "No root cause was recorded for this Incident."}
                   </p>
-                  <EntityRefLabel entity={hypothesis.entity} />
-                </div>
-              ) : !root && (
-                <p className="mt-1 text-xs text-muted-foreground">No causal hypothesis recorded.</p>
-              )}
-              {leadingServices.length > 0 && (
-                <p className="mt-1 break-words">
-                  <strong>Top investigation {leadingServices.length > 1 ? "locations (tied)" : "location"}</strong>{" "}
-                  {leadingServices.join(", ")}
+                  {hypothesis ? (
+                    <div className="mt-1 break-words">
+                      <p><strong>Leading hypothesis</strong>{" "}
+                        {proseText(hypothesis.summary, hypothesis.summary_ko, language)}
+                      </p>
+                      <EntityRefLabel entity={hypothesis.entity} />
+                    </div>
+                  ) : !root && (
+                    <p className="mt-1 text-xs text-muted-foreground">No causal hypothesis recorded.</p>
+                  )}
+                  {leadingServices.length > 0 && (
+                    <p className="mt-1 break-words">
+                      <strong>Top investigation {leadingServices.length > 1 ? "locations (tied)" : "location"}</strong>{" "}
+                      {leadingServices.join(", ")}
+                    </p>
+                  )}
+                </>
+              ) : (
+                <p className="mt-1 text-muted-foreground">
+                  {diagnosis.state === "AGENT_ANALYZING" ? "Analysis is running." : diagnosis.description}
                 </p>
               )}
             </>
-          ) : (
-            <p className="mt-1 text-muted-foreground">
-              {diagnosis.state === "AGENT_ANALYZING" ? "Analysis is running." : diagnosis.description}
-            </p>
           )}
         </section>
 
