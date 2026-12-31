@@ -91,6 +91,32 @@ class AlertLabTest(unittest.TestCase):
                     slowest = max(request["spans"], key=lambda row: row["self_ms"])
                     self.assertIn(slowest["service"], expected)
 
+    def test_catalog_lookup_delay_follows_storage_read(self):
+        truth = next(row for row in self.rows("private/truth.jsonl")
+                     if row["cause"] == "Catalog lookup delay")
+        self.assertEqual(["catalog"], truth["services"])
+        self.assertEqual("Catalog adds local wait after a successful storage read.",
+                         truth["mechanism"])
+        case = next(row for row in self.rows("public/cases.jsonl")
+                    if row["case_id"] == truth["case_id"])
+        delayed = []
+        for request in case["requests"]:
+            if request["route"] != "/api/items":
+                continue
+            spans = {span["service"]: span for span in request["spans"]}
+            catalog, storage = spans["catalog"], spans["storage"]
+            if catalog["self_ms"] >= 100:
+                delayed.append((catalog, storage))
+
+        self.assertTrue(delayed)
+        for catalog, storage in delayed:
+            self.assertEqual(catalog["span_id"], storage["parent_span_id"])
+            self.assertFalse(catalog["error"])
+            self.assertFalse(storage["error"])
+            catalog_end = catalog["start_ms"] + catalog["duration_ms"]
+            storage_end = storage["start_ms"] + storage["duration_ms"]
+            self.assertGreaterEqual(catalog_end - storage_end, 100)
+
     def test_history_contains_no_current_ids_or_verbatim_truth(self):
         history = self.rows("history.jsonl")
         self.assertTrue(all(row.keys() == {"id", "text"} for row in history))

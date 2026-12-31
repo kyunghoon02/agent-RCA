@@ -47,7 +47,7 @@ SCENARIOS = (
              "Policy returns HTTP 503 and gateway rejects the item request.",
              "Restore an available policy evaluator.", (("policy", 503, 0),)),
     Scenario(("catalog",), "Catalog lookup delay", "lookup_items",
-             "Catalog adds local wait before issuing an otherwise successful storage read.",
+             "Catalog adds local wait after a successful storage read.",
              "Remove catalog lookup wait.", (("catalog", 200, .12),)),
     Scenario(("storage",), "Storage read delay", "read_items",
              "Storage waits locally before serving item reads, increasing catalog and gateway duration.",
