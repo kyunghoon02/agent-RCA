@@ -2,8 +2,10 @@
 
 from datetime import datetime, timedelta, timezone
 import json
+import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import tempfile
 import unittest
@@ -53,7 +55,8 @@ class GitSetupTest(unittest.TestCase):
         args = cli.parser().parse_args([
             "init", "--project-dir", str(project), "--service", "backend", "--operation", operation,
         ])
-        cli.init(args, project)
+        result, code = cli.execute(args)
+        self.assertEqual((result["status"], code), ("initialized", 0))
 
     def override(self):
         path, = setup.compose_files(self.project)
@@ -65,6 +68,11 @@ class GitSetupTest(unittest.TestCase):
         self.assertIn("disconnected", setup.status(self.project))
         self.assertIn("Mappings and probes configured", setup.configure(self.project, self.options))
         data = self.override()
+        config_file = self.project.resolve() / "git-investigation.json"
+        self.assertEqual(data["configs"]["agent_rca_git_investigation"],
+                         {"file": config_file.as_posix()})
+        if os.name != "nt":
+            self.assertEqual(stat.S_IMODE(config_file.stat().st_mode), 0o644)
         for name in ("agent-worker", "investigation-worker"):
             worker = data["services"][name]
             volume, = worker["volumes"]
@@ -82,8 +90,8 @@ class GitSetupTest(unittest.TestCase):
     def test_runtime_consumes_generated_mapping_and_git_metadata(self):
         setup.configure(self.project, self.options)
         data = self.override()
-        payload = data["configs"]["agent_rca_git_investigation"]["content"]
-        config = json.loads(payload)
+        config_file = Path(data["configs"]["agent_rca_git_investigation"]["file"])
+        config = json.loads(config_file.read_text(encoding="utf-8"))
         now = datetime.now(timezone.utc)
         start = now - timedelta(minutes=5)
         probes = build_probes(config, service="backend", start=start, end=now,
@@ -92,8 +100,6 @@ class GitSetupTest(unittest.TestCase):
         checkout = self.root / "metadata only"
         shutil.copytree(self.repo / ".git", checkout / ".git")
         self.assertTrue(_repository_root(_GitBudget(checkout)))
-        config_file = self.root / "investigation.json"
-        config_file.write_text(payload, encoding="utf-8")
         env = {"ACTIVE_INVESTIGATION_CONFIG": str(config_file),
                "PROMETHEUS_URL": "http://localhost:9090"}
         connect = object()
@@ -141,3 +147,32 @@ class GitSetupTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             setup.disconnect(self.project)
         self.assertEqual(path.read_text(encoding="utf-8"), "services: {}\n")
+
+    def test_preserves_user_owned_investigation_file(self):
+        config_file = self.project / "git-investigation.json"
+        config_file.write_text("{}", encoding="utf-8")
+        with self.assertRaises(ValueError):
+            setup.configure(self.project, self.options)
+        self.assertEqual(setup.compose_files(self.project), [])
+        self.assertEqual(config_file.read_text(encoding="utf-8"), "{}")
+
+    def test_disconnect_preserves_replacement_investigation_file(self):
+        setup.configure(self.project, self.options)
+        config_file = self.project / "git-investigation.json"
+        config_file.write_text("{}", encoding="utf-8")
+        with self.assertRaises(ValueError):
+            setup.disconnect(self.project)
+        self.assertEqual(config_file.read_text(encoding="utf-8"), "{}")
+
+    def test_compose_publish_failure_rolls_back_investigation_file(self):
+        files = set(self.project.iterdir())
+        link = os.link
+
+        def fail_override_link(source, target):
+            if target.name == "compose.git.yaml":
+                raise PermissionError
+            link(source, target)
+
+        with patch.object(setup.os, "link", side_effect=fail_override_link), self.assertRaises(ValueError):
+            setup.configure(self.project, self.options)
+        self.assertEqual(set(self.project.iterdir()), files)

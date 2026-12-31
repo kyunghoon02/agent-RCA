@@ -16,7 +16,9 @@ from incident_platform.investigation_probes import _identifier, build_probes
 from incident_platform.krca_runtime import load_krca_runtime_config
 
 _FILENAME = "compose.git.yaml"
-_HEADER = "# Managed by agent-rca git setup. Edit the investigation JSON below to add mappings.\n"
+_PAYLOAD = "git-investigation.json"
+_HEADER = f"# Managed by agent-rca git setup. Edit {_PAYLOAD} to add mappings.\n"
+_MANAGED_BY = "agent-rca git setup"
 _REPOSITORY = "/run/agent-rca/git/checkout"
 _REPOSITORY_ENV = "KRCA_CHECKOUT_GIT_DIR"
 _CONFIG = "/run/agent-rca/git-investigation.json"
@@ -116,7 +118,7 @@ def _automatic_mapping(git, operations):
     return None
 
 
-def _override(metadata, config):
+def _override(metadata, config_path):
     worker = {
         "environment": {
             "ACTIVE_INVESTIGATION_CONFIG": _CONFIG,
@@ -134,16 +136,12 @@ def _override(metadata, config):
     }
     return {
         "services": {name: worker for name in _WORKERS},
-        "configs": {"agent_rca_git_investigation": {"content": config}},
+        "configs": {"agent_rca_git_investigation": {"file": config_path.as_posix()}},
     }
 
 
-class _ComposeDumper(yaml.SafeDumper):
-    def represent_str(self, value):
-        return self.represent_scalar("tag:yaml.org,2002:str", value, style="|" if "\n" in value else None)
-
-    yaml_representers = yaml.SafeDumper.yaml_representers.copy()
-    yaml_representers[str] = represent_str
+def _config_path(project):
+    return _host_path(project.resolve() / _PAYLOAD)
 
 
 def _read_override(project):
@@ -160,23 +158,24 @@ def _read_override(project):
         raise ValueError("A user-managed Compose file occupies the Git override path.")
     try:
         data = yaml.safe_load(content)
-        payload = data["configs"]["agent_rca_git_investigation"]["content"]
+        config_path = _config_path(project)
         metadata = _host_path(data["services"]["agent-worker"]["volumes"][0]["source"])
-        if not metadata.is_absolute() or metadata.name != ".git" or data != _override(metadata, payload):
+        if (not metadata.is_absolute() or metadata.name != ".git"
+                or data != _override(metadata, config_path)
+                or config_path.resolve() != config_path or not config_path.is_file()):
             raise ValueError
-        if "$" in payload:
-            raise ValueError
-        config = json.loads(payload)
+        config = json.loads(config_path.read_text(encoding="utf-8"))
         settings = config["code_correlation"]
         service, = settings["services"]
         scope = {key: config[key] for key in ("environment", "cluster_id", "namespace")}
         binding = settings["services"][service]
-        if (settings["enabled"] is not True or binding["repository_env"] != _REPOSITORY_ENV
+        if (config["managed_by"] != _MANAGED_BY or settings["enabled"] is not True
+                or binding["repository_env"] != _REPOSITORY_ENV
                 or any(binding[key] != value for key, value in scope.items())
                 or not isinstance(binding["functions"], list) or len(binding["functions"]) > 32):
             raise ValueError
         return metadata, config, service, scope, binding["functions"]
-    except (ValueError, KeyError, TypeError, IndexError, yaml.YAMLError):
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError, IndexError, yaml.YAMLError):
         raise ValueError("The generated Git override has invalid settings.") from None
 
 
@@ -200,7 +199,22 @@ def _readiness(config, service, mappings):
         return ("Git connected. Mappings and probes configured. "
                 "Correlation requires matching telemetry and consecutive deployments with full commit SHAs.")
     return ("Git connected. Mapping needed. Add function mappings and matching investigation probes "
-            "in compose.git.yaml. Correlation requires matching telemetry and deployment commit SHAs.")
+            f"in {_PAYLOAD}. Correlation requires matching telemetry and deployment commit SHAs.")
+
+
+def _publish(path, content, *, mode):
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", newline="\n",
+                                     dir=path.parent, delete=False) as handle:
+        temporary = Path(handle.name)
+    try:
+        temporary.write_text(content, encoding="utf-8", newline="\n")
+        temporary.chmod(mode)
+        published_stat = temporary.stat()
+        # Publish a complete file without replacing a concurrent or user-owned file.
+        os.link(temporary, path)
+    finally:
+        temporary.unlink()
+    return published_stat
 
 
 def configure(project: Path, options: dict) -> str:
@@ -219,6 +233,7 @@ def configure(project: Path, options: dict) -> str:
               for item in mappings for subject in item["subjects"]]
     config = {
         **scope,
+        "managed_by": _MANAGED_BY,
         "single_scope": True,
         "services": {service: probes},
         "code_correlation": {
@@ -229,17 +244,20 @@ def configure(project: Path, options: dict) -> str:
     }
     result = _readiness(config, service, mappings)
     payload = json.dumps(config, indent=2) + "\n"
-    rendered = _HEADER + yaml.dump(_override(metadata, payload), Dumper=_ComposeDumper, sort_keys=False)
+    config_path = _config_path(project)
+    rendered = _HEADER + yaml.safe_dump(_override(metadata, config_path), sort_keys=False)
     try:
-        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", newline="\n",
-                                         dir=project, delete=False) as handle:
-            temporary = Path(handle.name)
+        # Compose mounts source files with their host permissions. The worker runs as UID 65532.
+        published_stat = _publish(config_path, payload, mode=0o644)
         try:
-            temporary.write_text(rendered, encoding="utf-8", newline="\n")
-            # Publish a complete file without replacing a concurrent or user-owned file.
-            os.link(temporary, project / _FILENAME)
-        finally:
-            temporary.unlink()
+            _publish(project / _FILENAME, rendered, mode=0o600)
+        except OSError:
+            try:
+                if os.path.samestat(published_stat, config_path.lstat()):
+                    config_path.unlink()
+            except FileNotFoundError:
+                pass
+            raise
     except FileExistsError:
         raise ValueError("A Git override already exists. Check the connection status.") from None
     except OSError:
@@ -248,11 +266,12 @@ def configure(project: Path, options: dict) -> str:
 
 
 def disconnect(project: Path) -> str:
-    """Remove the managed override, leaving the adapter, project and credentials intact."""
+    """Remove the managed override and investigation configuration."""
     if _read_override(project) is None:
         return "Git is disconnected."
     try:
         (project / _FILENAME).unlink(missing_ok=True)
+        _config_path(project).unlink(missing_ok=True)
     except OSError:
         raise ValueError("Could not remove the project Git override.") from None
     return "Git disconnected. Restart the standalone workers to apply the change."

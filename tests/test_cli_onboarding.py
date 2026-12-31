@@ -71,7 +71,7 @@ class InteractiveOnboardingTest(unittest.TestCase):
         for choice in ("catalog", "GET /items", "python", "anthropic", "임베딩"):
             self.assertIn(choice, transcript)
         completion = output.getvalue()
-        for detail in ("초기화를 완료", "adapter.yaml", "compose.git.yaml", "otel/README.md",
+        for detail in ("초기화를 완료", "adapter.yaml", "git-investigation.json", "otel/README.md",
                        "agent-rca status", "agent-rca doctor"):
             self.assertIn(detail, completion)
         state = json.loads((self.project / "otel" / "settings.json").read_text(encoding="utf-8"))

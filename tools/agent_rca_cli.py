@@ -773,7 +773,7 @@ def print_init_completion(args):
     print(f"프로젝트 초기화를 완료했습니다. {str(args.project_dir)!r}")
     print("adapter.yaml에서 서비스·작업에 맞는 Prometheus 지표와 알림 매핑을 확인하고 필요한 항목을 수정하세요.")
     if "git" in args.integrations:
-        print("Git 변경 분석에는 함수 매핑과 조사 프로브가 필요합니다. compose.git.yaml에서 확인하세요.")
+        print("Git 변경 분석에는 함수 매핑과 조사 프로브가 필요합니다. git-investigation.json에서 확인하세요.")
     if "otel" in args.integrations:
         print("otel/README.md에 따라 앱을 계측하고 재시작하세요. otel/settings.json은 비공개로 유지하세요.")
     if args.model == "anthropic":
