@@ -106,6 +106,21 @@ state, attempt count, lease/claim/completion timestamp, worker ID, last error co
 응답은 `schema_version`, `incident_id`, `investigation`을 포함한다. 장애가 없으면 404,
 장애는 있지만 저장된 조사가 없으면 200과 `investigation: null`을 반환한다.
 
+응답 최상위의 `status`와 `investigation.cross_service.services[].status`는 실행 상태와
+관측 결과를 구분한다. 이전 응답에 이 필드가 없을 수 있다.
+
+- `execution`은 완료, 일부 성공, 제한, 실패, 미확인을 각각 `completed`, `partial`,
+  `limited`, `failed`, `unknown`으로 표시한다. `result_missing`은 저장된 결과가 없다는
+  뜻이다. 대기 중인지 실행에 실패했는지는 이 값만으로 알 수 없다.
+- `assessment`는 이상 관측, 정상 관측, 근거 부족을 각각 `anomaly_observed`,
+  `normal_observed`, `insufficient_evidence`로 표시한다. 정상 관측에는 정상 SLI 근거가 필요하다.
+- `queries`는 성공·실패·누락 건수다. 집계할 기록이 없으면 `null`이다. `reasons`에는
+  조회 실패, 계측 누락, 예산 소진처럼 동시에 발생할 수 있는 사유가 담긴다.
+
+각 서비스의 `ranking`은 점수와 가감 사유를, `differential`은 비교 집단의 표본 수와
+오류율, 처리 시간 집계값을 담는다. 점수는 조사 우선순위에만 사용한다. 개별 요청과
+span 원문, 경로 이름은 공개하지 않는다.
+
 - `findings`는 대상별 가설과 신뢰 단계, 직접 현상(`direct`) 또는 상위 가설(`upstream`),
   근거와 반증 ID, 추가로 필요한 지표를 담는다. `confirmed`는 해당 관측에만 적용된다.
 - `observations`는 근거 ID별 서비스, 대상, 신호, 출처, 시각, 관측값과 기준값을 담는다.
