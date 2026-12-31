@@ -8,17 +8,22 @@ import (
 type scopedIncident struct {
 	ID     string `json:"incident_id"`
 	Entity struct {
-		Kind      string `json:"kind"`
-		Name      string `json:"name"`
-		ClusterID string `json:"cluster_id"`
-		Namespace string `json:"namespace"`
-		Scope     *struct {
-			Environment string `json:"environment"`
-			ClusterID   string `json:"cluster_id"`
-			Namespace   string `json:"namespace"`
-			Service     string `json:"service"`
-		} `json:"scope"`
+		Kind       string          `json:"kind"`
+		Name       string          `json:"name"`
+		ClusterID  json.RawMessage `json:"cluster_id"`
+		Namespace  string          `json:"namespace"`
+		APIVersion string          `json:"api_version"`
+		UID        json.RawMessage `json:"uid"`
+		Exists     *bool           `json:"exists"`
+		Scope      json.RawMessage `json:"scope"`
 	} `json:"source_entity"`
+}
+
+type incidentEntityScope struct {
+	Environment string `json:"environment"`
+	ClusterID   string `json:"cluster_id"`
+	Namespace   string `json:"namespace"`
+	Service     string `json:"service"`
 }
 
 func (scope *viewerScope) allowsService(service string) bool {
@@ -31,16 +36,24 @@ func (scope *viewerScope) owns(incident scopedIncident) bool {
 	}
 	entity := incident.Entity
 	if entity.Scope != nil {
-		return entity.Scope.Environment == scope.environment &&
-			entity.Scope.ClusterID == scope.clusterID &&
-			entity.Scope.Namespace == scope.namespace &&
-			scope.allowsService(entity.Scope.Service)
+		var owner incidentEntityScope
+		return entity.Kind == "" && entity.ClusterID == nil && entity.Namespace == "" &&
+			json.Unmarshal(entity.Scope, &owner) == nil && owner.Environment == scope.environment &&
+			owner.ClusterID == scope.clusterID && owner.Namespace == scope.namespace &&
+			scope.allowsService(owner.Service)
 	}
-	// Older Kubernetes source references lack an environment field. The
-	// dedicated Viewer establishes that boundary; only Service matches are
-	// accepted because a workload name does not establish service ownership.
-	return entity.Kind == "Service" && entity.ClusterID == scope.clusterID &&
-		entity.Namespace == scope.namespace && scope.allowsService(entity.Name)
+	if entity.Kind != "Service" || entity.Namespace != scope.namespace || !scope.allowsService(entity.Name) {
+		return false
+	}
+	if entity.ClusterID != nil {
+		var cluster string
+		return json.Unmarshal(entity.ClusterID, &cluster) == nil && cluster == scope.clusterID
+	}
+	// AlertNormalizer emits a v1 Service reference without cluster_id.
+	// The dedicated Viewer establishes its environment and cluster.
+	var uid *string
+	return entity.APIVersion == "v1" && entity.Exists != nil && entity.UID != nil &&
+		json.Unmarshal(entity.UID, &uid) == nil
 }
 
 func (scope *viewerScope) ownsIncident(document, id string) bool {

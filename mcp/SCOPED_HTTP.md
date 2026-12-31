@@ -22,7 +22,7 @@ each inbound MCP token must be 64 lowercase hexadecimal characters):
       "cluster_id": "cluster-a",
       "namespace": "apps",
       "services": ["payments"],
-      "tools": ["list_incidents", "get_incident", "get_incident_work"]
+      "tools": ["list_incidents", "get_incident", "get_incident_work", "get_discovery_graph"]
     },
     {
       "token": "<team-b MCP token>",
@@ -32,7 +32,7 @@ each inbound MCP token must be 64 lowercase hexadecimal characters):
       "cluster_id": "cluster-b",
       "namespace": "apps",
       "services": ["inventory"],
-      "tools": ["get_recovery_verification", "search_incident_memory"]
+      "tools": ["get_recovery_verification", "search_incident_memory", "diff_discovery_graph"]
     }
   ]
 }
@@ -52,17 +52,20 @@ Policy mode fixes the list namespace, verifies all incident summaries and
 checks incident ownership before returning detail or fetching work/recovery.
 Graph-entity ownership requires explicit environment, cluster, namespace
 and service fields in the source scope. For Kubernetes Service sources,
-the dedicated Viewer establishes the environment and MCP verifies
-`kind=Service`, cluster, namespace and name. Other Kubernetes sources need
+the dedicated Viewer establishes the environment and cluster. MCP verifies
+`kind=Service`, namespace and name, and checks `cluster_id` when supplied.
+A clusterless source must match the native Viewer v1 Service reference
+shape. Other Kubernetes sources need
 an authoritative service mapping from Viewer. List results expose only the
 first page with a null cursor. Viewer must filter before pagination and
 bind cursors to the authorized scope to support subsequent pages.
 
-The five tools shown in the example can be enabled independently.
-`get_discovery_graph` and `diff_discovery_graph` cannot be granted. Viewer
-needs to project authorized nodes and edges, including both endpoints,
-before calculating counts, totals and diffs. Once that contract exists,
-MCP can expose those tools with the corresponding scope checks.
+Each tool can be granted independently. The discovery tools require the
+grant's exact environment, cluster and namespace. An optional service must
+appear in the grant. MCP projects API identities for allowed services and
+edge identities whose two services are allowed. Policy mode exposes those
+identities, the requested times and the five Viewer diff categories.
+Counts, history, and other Viewer metadata are omitted.
 
 Legacy HTTP uses `MCP_HTTP_TOKENS_FILE` (with `MCP_HTTP_AUTH_MODE` unset or
 set to `tokens`). Legacy HTTP callers share the configured Viewer's access.

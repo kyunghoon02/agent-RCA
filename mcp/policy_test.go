@@ -53,7 +53,7 @@ func TestPolicyStartupFailsClosed(t *testing.T) {
 		{"case alias", []byte(strings.Replace(string(valid), `"namespace"`, `"Namespace"`, 1)), "policy", ""},
 		{"missing environment", []byte(strings.Replace(string(valid), `"environment":"prod",`, "", 1)), "policy", ""},
 		{"wildcard service", []byte(strings.Replace(string(valid), `"checkout"`, `"*"`, 1)), "policy", ""},
-		{"unsafe discovery", []byte(strings.Replace(string(valid), `"get_incident"`, `"get_discovery_graph"`, 1)), "policy", ""},
+		{"unknown tool", []byte(strings.Replace(string(valid), `"get_incident"`, `"write_discovery_graph"`, 1)), "policy", ""},
 		{"duplicate grant", encodePolicy(t, grant, grant), "policy", ""},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -92,8 +92,12 @@ func TestScopedPolicyWithSDK(t *testing.T) {
 			q := r.URL.Query()
 			summary := fmt.Sprintf(`{"incident_id":%q,"source_entity":{"scope":{"environment":%q,"cluster_id":%q,"namespace":%q,"service":%q}}}`,
 				team.id, team.environment, team.cluster, namespace, team.service)
+			if team == tenants[0] {
+				summary = fmt.Sprintf(`{"incident_id":%q,"source_entity":{"api_version":"v1","kind":"Service","namespace":%q,"name":%q,"uid":null,"exists":true}}`,
+					team.id, namespace, team.service)
+			}
 			if team.poison.Load() {
-				summary = strings.Replace(summary, team.environment, "foreign-environment", 1)
+				summary = strings.Replace(summary, namespace, "foreign-namespace", 1)
 			}
 			switch r.URL.Path {
 			case incidentsPath:
@@ -116,9 +120,9 @@ func TestScopedPolicyWithSDK(t *testing.T) {
 			}
 		}))
 		t.Cleanup(upstream.Close)
-		tools := scopedTools
+		tools := scopedTools[:5]
 		if team == tenants[1] {
-			tools = scopedTools[:len(scopedTools)-1]
+			tools = tools[:len(tools)-1]
 		}
 		grants = append(grants, policyGrant{team.token, upstream.URL, team.upstreamToken,
 			team.environment, team.cluster, namespace, []string{team.service}, tools})
@@ -198,12 +202,115 @@ func TestScopedPolicyWithSDK(t *testing.T) {
 		team.poison.Store(true)
 		got, failed = call(t, session, "list_incidents", nil)
 		if !failed || got != errScope.Error() {
-			t.Fatalf("mismatched source environment leaked: %q", got)
+			t.Fatalf("mismatched source namespace leaked: %q", got)
 		}
 		before = team.calls.Load()
 		got, failed = call(t, session, "get_incident_work", map[string]any{"incident_id": team.id})
 		if !failed || got != errScope.Error() || team.calls.Load() != before+1 {
 			t.Fatalf("work lookup skipped ownership verification: %q", got)
 		}
+	}
+}
+
+func TestScopedDiscoveryWithSDK(t *testing.T) {
+	const timestamp = "2026-12-31T00:00:00Z"
+	const apiRows = `[{"service":"payments","operation":"charge","count":850,"meta":"private"},{"service":"foreign","operation":"secret"}]`
+	const edgeRows = `[{"source_service":"payments","source_operation":"charge","target_service":"ledger","target_operation":"write","count":900},{"source_service":"foreign","source_operation":"secret","target_service":"payments","target_operation":"charge"},{"source_service":"payments","source_operation":"charge","target_service":"foreign","target_operation":"secret"}]`
+	var calls atomic.Int32
+	var malformed atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		q := r.URL.Query()
+		if r.Header.Get("Authorization") != "Bearer "+testToken ||
+			q.Get("environment") != "prod" || q.Get("cluster_id") != "east" || q.Get("namespace") != "app" {
+			t.Error("unexpected upstream authorization or scope")
+		}
+		apis, edges := apiRows, edgeRows
+		switch malformed.Load() {
+		case 1:
+			edges = `[{"source_service":"payments","source_operation":"charge","target_operation":"write"}]`
+		case 2:
+			apis = `[{"service":"foreign","service":"payments","operation":"secret"}]`
+		case 3:
+			apis = `null`
+		}
+		switch r.URL.Path {
+		case "/api/v1/discovery/graph":
+			fmt.Fprintf(w, `{"as_of":%q,"apis":%s,"edges":%s,"total":999}`, timestamp, apis, edges)
+		case "/api/v1/discovery/diff":
+			changes := func(rows string) string {
+				return fmt.Sprintf(`{"new":%s,"removed":%s,"changed":%s,"unregistered":%s,"unobserved":%s}`, rows, rows, rows, rows, rows)
+			}
+			fmt.Fprintf(w, `{"from":%q,"to":%q,"apis":%s,"edges":%s,"total":999}`,
+				timestamp, timestamp, changes(apis), changes(edges))
+		default:
+			t.Error("unexpected upstream path")
+		}
+	}))
+	t.Cleanup(upstream.Close)
+	grant := policyGrant{remoteTestTokenA, upstream.URL, testToken, "prod", "east", "app",
+		[]string{"payments", "ledger"}, []string{"get_discovery_graph", "diff_discovery_graph"}}
+	var config remoteConfig
+	if err := config.loadPolicy(writePolicy(t, encodePolicy(t, grant)), "", ""); err != nil {
+		t.Fatal(err)
+	}
+	serverTransport, clientTransport := mcp.NewInMemoryTransports()
+	if _, err := config.servers[sha256.Sum256([]byte(grant.Token))].Connect(t.Context(), serverTransport, nil); err != nil {
+		t.Fatal(err)
+	}
+	session := connect(t, clientTransport)
+	t.Cleanup(func() { session.Close() })
+	tools, err := session.ListTools(t.Context(), nil)
+	if err != nil || len(tools.Tools) != 2 || tools.Tools[0].Name != "diff_discovery_graph" || tools.Tools[1].Name != "get_discovery_graph" {
+		t.Fatalf("unexpected granted tools: %v, %v", tools, err)
+	}
+	for _, tool := range grant.Tools {
+		t.Run(tool, func(t *testing.T) {
+			args := map[string]any{"environment": "prod", "cluster_id": "east", "namespace": "app"}
+			if tool == "diff_discovery_graph" {
+				args["start"], args["end"] = timestamp, timestamp
+			} else {
+				args["as_of"] = timestamp
+			}
+			for _, field := range []string{"environment", "cluster_id", "namespace", "service"} {
+				before := calls.Load()
+				old := args[field]
+				args[field] = "foreign"
+				got, failed := call(t, session, tool, args)
+				if !failed || got != errScope.Error() || calls.Load() != before {
+					t.Fatalf("scope mismatch in %s reached Viewer or leaked: %q", field, got)
+				}
+				if old == nil {
+					delete(args, field)
+				} else {
+					args[field] = old
+				}
+			}
+			got, failed := call(t, session, tool, args)
+			rows := 1
+			if tool == "diff_discovery_graph" {
+				rows = 5
+			}
+			if failed || strings.Count(got, `"service":"payments"`) != rows ||
+				strings.Count(got, `"target_service":"ledger"`) != rows {
+				t.Fatalf("unexpected scoped rows: %q", got)
+			}
+			for _, forbidden := range []string{"foreign", "secret", "count", "meta", "private", "total"} {
+				if strings.Contains(got, forbidden) {
+					t.Fatalf("scoped discovery leaked %s: %q", forbidden, got)
+				}
+			}
+			args["service"] = "payments"
+			if got, failed := call(t, session, tool, args); failed {
+				t.Fatalf("allowed service failed: %q", got)
+			}
+			for _, variant := range []int32{1, 2, 3} {
+				malformed.Store(variant)
+				if got, failed := call(t, session, tool, args); !failed || got != errScope.Error() {
+					t.Fatalf("malformed response %d leaked: %q", variant, got)
+				}
+			}
+			malformed.Store(0)
+		})
 	}
 }
