@@ -1,0 +1,17 @@
+{
+  "cluster_id": "dev-krca",
+  "namespace": "online-boutique",
+  "environment": "dev",
+  "deep_probes": {
+    "enabled": false,
+    "tenant": "boutique-observability",
+    "services": {
+      "checkoutservice": {
+        "path": {"/checkout/{order_id}": "checkout-route"},
+        "exception": {"orders.PaymentTimeout": "payment-timeout"},
+        "frame": {"orders.checkout.place_order": "place-order"},
+        "span": {"PlaceOrder": "place-order"}
+      }
+    }
+  }
+}
