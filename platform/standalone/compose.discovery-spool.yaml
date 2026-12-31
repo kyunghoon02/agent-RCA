@@ -1,0 +1,31 @@
+# Add after compose.discovery.yaml to enable the persistent delivery queue.
+# docker compose -f compose.yaml -f compose.discovery.yaml -f compose.discovery-spool.yaml up -d --build
+services:
+  discovery-spool-init:
+    image: alpine:3.23
+    user: "0:0"
+    read_only: true
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - FOWNER
+    security_opt:
+      - no-new-privileges:true
+    entrypoint: ["/bin/sh", "-ec", "chmod 0700 /spool && chown 65532:65532 /spool"]
+    volumes:
+      - discovery-spool:/spool
+
+  discovery:
+    environment:
+      DISCOVERY_SPOOL_DIR: /spool
+      DISCOVERY_SPOOL_MAX_BATCHES: ${DISCOVERY_SPOOL_MAX_BATCHES:-128}
+      DISCOVERY_SPOOL_MAX_BYTES: ${DISCOVERY_SPOOL_MAX_BYTES:-67108864}
+    depends_on:
+      discovery-spool-init:
+        condition: service_completed_successfully
+    volumes:
+      - discovery-spool:/spool
+
+volumes:
+  discovery-spool:

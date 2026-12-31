@@ -16,6 +16,7 @@ import (
 	"os/signal"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -26,6 +27,7 @@ type config struct {
 	scope                   scope
 	token, endpoint, listen string
 	interval                time.Duration
+	spool                   spoolConfig
 }
 
 func loadConfig() (config, error) {
@@ -72,7 +74,8 @@ func loadConfig() (config, error) {
 		}
 		cfg.interval = time.Duration(seconds) * time.Second
 	}
-	return cfg, nil
+	cfg.spool, err = loadSpoolConfig()
+	return cfg, err
 }
 
 func newID() string {
@@ -159,6 +162,17 @@ func run(ctx context.Context, cfg config) error {
 	observations := newStore(cfg.interval)
 	queue := make(chan batch, queueSize)
 	metrics := &collectorMetrics{queue: queue}
+	var disk *diskSpool
+	if cfg.spool.dir != "" {
+		var err error
+		disk, err = openSpool(cfg.spool, cfg.scope, metrics)
+		if err != nil {
+			return fmt.Errorf("open discovery spool: %w", err)
+		}
+		defer disk.close()
+		metrics.queue = nil
+		metrics.spool = disk
+	}
 	handler := &receiver{
 		store: observations, scope: cfg.scope,
 		tokenHash: sha256.Sum256([]byte("Bearer " + cfg.token)),
@@ -172,7 +186,11 @@ func run(ctx context.Context, cfg config) error {
 		MaxHeaderBytes: 16 << 10,
 	}
 	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
+	var workers sync.WaitGroup
+	defer func() {
+		cancel()
+		workers.Wait()
+	}()
 	s := sender{
 		endpoint: cfg.endpoint, token: cfg.token,
 		metrics: metrics,
@@ -181,7 +199,11 @@ func run(ctx context.Context, cfg config) error {
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		},
 	}
-	go func() {
+	workers.Go(func() {
+		if disk != nil {
+			disk.deliver(ctx, s)
+			return
+		}
 		for {
 			select {
 			case <-ctx.Done():
@@ -190,8 +212,8 @@ func run(ctx context.Context, cfg config) error {
 				s.deliver(ctx, b, time.Second)
 			}
 		}
-	}()
-	go func() {
+	})
+	workers.Go(func() {
 		ticker := time.NewTicker(cfg.interval)
 		defer ticker.Stop()
 		for {
@@ -199,17 +221,31 @@ func run(ctx context.Context, cfg config) error {
 			case <-ctx.Done():
 				return
 			case now := <-ticker.C:
-				batches, dropped := observations.collect(now, cfg.scope, cap(queue)-len(queue))
+				capacity := cap(queue) - len(queue)
+				if disk != nil {
+					capacity = disk.available()
+				}
+				batches, dropped := observations.collect(now, cfg.scope, capacity)
+				for _, b := range batches {
+					if disk == nil {
+						queue <- b
+						continue
+					}
+					if err := disk.put(b); errors.Is(err, errSpoolFull) {
+						dropped++
+					} else if err != nil {
+						metrics.failedBatches.Add(1)
+						metrics.spoolIOErrors.Add(1)
+						slog.Error("cannot spool discovery batch", "batch_id", b.ID, "error", err)
+					}
+				}
 				if dropped > 0 {
 					metrics.overflowBatches.Add(uint64(dropped))
-					slog.Error("discovery queue full", "dropped_batches", dropped)
-				}
-				for _, b := range batches {
-					queue <- b
+					slog.Error("discovery batch capacity exceeded", "dropped_batches", dropped)
 				}
 			}
 		}
-	}()
+	})
 	failed := make(chan error, 1)
 	go func() { failed <- server.ListenAndServe() }()
 	slog.Info("discovery receiver listening", "address", cfg.listen, "flush_interval", cfg.interval)
