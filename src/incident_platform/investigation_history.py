@@ -27,6 +27,28 @@ _EXCLUDE_EXPERIMENT_ORIGINS = """
           )
     )
 """
+_VERIFIED_RECOVERY = """
+    EXISTS (
+        SELECT 1
+        FROM recovery_actions AS action
+        JOIN recovery_verifications AS verification USING (action_id)
+        CROSS JOIN LATERAL (
+            SELECT verdict, document
+            FROM recovery_checks
+            WHERE action_id = action.action_id
+              AND checked_at = verification.completed_at
+            ORDER BY check_id DESC
+            LIMIT 1
+        ) AS recovery
+        WHERE action.incident_id = history.incident_id
+          AND action.retracted_at IS NULL AND action.recorded_at < %s
+          AND verification.state = 'COMPLETED' AND verification.completed_at < %s
+          AND recovery.verdict = 'RECOVERED'
+          AND recovery.document #>> '{entrypoint,cluster_id}' = history.cluster_id
+          AND recovery.document #>> '{entrypoint,namespace}' = history.namespace
+          AND recovery.document #>> '{entrypoint,service}' = history.service
+    )
+"""
 
 
 def _reviewed_proposals(result: dict, title: str, confirmed_cause: str | None) -> Iterator[dict]:
@@ -183,26 +205,7 @@ class InvestigationHistory:
                   {_EXCLUDE_EXPERIMENT_ORIGINS}
                   AND jsonb_typeof(history.result -> 'proposals') = 'array'
                   AND history.result -> 'proposals' <> '[]'::jsonb
-                  AND EXISTS (
-                      SELECT 1
-                      FROM recovery_actions AS action
-                      JOIN recovery_verifications AS verification USING (action_id)
-                      CROSS JOIN LATERAL (
-                          SELECT verdict, document
-                          FROM recovery_checks
-                          WHERE action_id = action.action_id
-                            AND checked_at = verification.completed_at
-                          ORDER BY check_id DESC
-                          LIMIT 1
-                      ) AS recovery
-                      WHERE action.incident_id = history.incident_id
-                        AND action.retracted_at IS NULL AND action.recorded_at < %s
-                        AND verification.state = 'COMPLETED' AND verification.completed_at < %s
-                        AND recovery.verdict = 'RECOVERED'
-                        AND recovery.document #>> '{{entrypoint,cluster_id}}' = history.cluster_id
-                        AND recovery.document #>> '{{entrypoint,namespace}}' = history.namespace
-                        AND recovery.document #>> '{{entrypoint,service}}' = history.service
-                  )
+                  AND {_VERIFIED_RECOVERY}
                 ORDER BY history.recorded_at DESC, history.incident_id
                 """,
                 (environment, cluster_id, namespace, service, symptom, incident_id,

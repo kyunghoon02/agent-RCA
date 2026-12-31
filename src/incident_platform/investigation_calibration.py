@@ -11,6 +11,7 @@ from typing import Iterable
 
 from .hypothesis_gate import _RULES
 from .incident_replay import EXPERIMENT_LABELS, ReplayScope
+from .investigation_history import _VERIFIED_RECOVERY
 from .postgresql import ConnectionFactory, _connection, _decode_document
 
 CAUSAL_ROLES = ("direct", "upstream")
@@ -22,6 +23,7 @@ TARGETS = ("confirmed_service", "confirmed_cause")
 class HistoryScope(ReplayScope):
     environment: str = ""
     as_of: datetime | None = None
+    symptom: str | None = None
 
     def __post_init__(self) -> None:
         super().__post_init__()
@@ -45,6 +47,7 @@ class ReviewedInvestigation:
     service_reviewed_at: datetime | None = None
     confirmed_cause: str | None = None
     cause_reviewed_at: datetime | None = None
+    verified_recovery: bool = False
 
 
 def _cohort_matches(labels: dict | None, cohort: str) -> bool:
@@ -64,63 +67,68 @@ def load_history(
         cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
         cursor.execute("SET LOCAL statement_timeout = '15s'")
         cursor.execute(
-            """
-            SELECT h.incident_id, h.service, h.recorded_at, h.result,
-                   CASE WHEN jsonb_typeof(i.document #> '{alert,labels}') = 'object'
-                        THEN i.document #> '{alert,labels}' END,
-                   f.confirmed_service, f.reviewed_at, m.document, m.changed_at
-            FROM active_investigations h
+            f"""
+            SELECT history.incident_id, history.service, history.recorded_at, history.result,
+                   CASE WHEN jsonb_typeof(i.document #> '{{alert,labels}}') = 'object'
+                        THEN i.document #> '{{alert,labels}}' END,
+                   f.confirmed_service, f.reviewed_at, m.document, m.changed_at,
+                   COALESCE(m.document ->> 'outcome' = 'resolved' AND
+                       {_VERIFIED_RECOVERY}, FALSE)
+            FROM active_investigations AS history
             LEFT JOIN incidents i USING (incident_id)
             LEFT JOIN LATERAL (
                 SELECT *
                 FROM incident_feedback_revisions f
-                WHERE f.incident_id = h.incident_id AND f.reviewed_at < %s
+                WHERE f.incident_id = history.incident_id AND f.reviewed_at < %s
                 ORDER BY f.revision DESC LIMIT 1
-            ) f ON f.cluster_id = h.cluster_id AND f.namespace = h.namespace
-               AND f.source_service = h.service AND f.occurred_at <= h.recorded_at
-               AND f.reviewed_at > h.recorded_at
+            ) f ON f.cluster_id = history.cluster_id AND f.namespace = history.namespace
+               AND f.source_service = history.service AND f.occurred_at <= history.recorded_at
+               AND f.reviewed_at > history.recorded_at
                AND NOT EXISTS (
                    SELECT 1 FROM incident_feedback_revisions prior
-                   WHERE prior.incident_id = h.incident_id
-                     AND prior.reviewed_at <= h.recorded_at
+                   WHERE prior.incident_id = history.incident_id
+                     AND prior.reviewed_at <= history.recorded_at
                      AND prior.confirmed_service IS NOT NULL
                )
             LEFT JOIN LATERAL (
                 SELECT document, changed_at, action
                 FROM incident_memory_revisions m
-                WHERE m.incident_id = h.incident_id AND m.changed_at < %s
+                WHERE m.incident_id = history.incident_id AND m.changed_at < %s
                 ORDER BY m.revision DESC LIMIT 1
-            ) m ON m.document ->> 'cluster_id' = h.cluster_id
-               AND m.document ->> 'namespace' = h.namespace
-               AND m.document ->> 'service' = h.service
+            ) m ON m.document ->> 'cluster_id' = history.cluster_id
+               AND m.document ->> 'namespace' = history.namespace
+               AND m.document ->> 'service' = history.service
                AND m.action <> 'RETRACTED'
                AND m.document ->> 'review_status' = 'approved'
-               AND (m.document ->> 'occurred_at')::timestamptz <= h.recorded_at
+               AND (m.document ->> 'occurred_at')::timestamptz <= history.recorded_at
                AND (m.document ->> 'reviewed_at')::timestamptz < %s
                AND GREATEST(m.changed_at, (m.document ->> 'reviewed_at')::timestamptz)
-                   > h.recorded_at
+                   > history.recorded_at
                AND NOT EXISTS (
                    SELECT 1 FROM incident_memory_revisions prior
-                   WHERE prior.incident_id = h.incident_id
-                     AND prior.changed_at <= h.recorded_at
+                   WHERE prior.incident_id = history.incident_id
+                     AND prior.changed_at <= history.recorded_at
                      AND prior.document ->> 'review_status' = 'approved'
-                     AND (prior.document ->> 'reviewed_at')::timestamptz <= h.recorded_at
+                     AND (prior.document ->> 'reviewed_at')::timestamptz <= history.recorded_at
                      AND prior.document ->> 'confirmed_cause' IS NOT NULL
                )
-            WHERE h.environment = %s AND h.cluster_id = %s AND h.namespace = %s
-              AND (%s::text IS NULL OR h.service = %s)
-              AND h.recorded_at >= %s AND h.recorded_at < %s
-            ORDER BY h.recorded_at DESC, h.incident_id
+            WHERE history.environment = %s AND history.cluster_id = %s AND history.namespace = %s
+              AND (%s::text IS NULL OR history.service = %s)
+              AND (%s::text IS NULL OR history.symptom = %s)
+              AND history.recorded_at >= %s AND history.recorded_at < %s
+            ORDER BY history.recorded_at DESC, history.incident_id
             LIMIT %s
             """,
-            (scope.as_of, scope.as_of, scope.as_of, scope.environment, scope.cluster,
-             scope.namespace, scope.service, scope.service, scope.since, scope.until,
+            (scope.as_of, scope.as_of, scope.as_of, scope.as_of, scope.as_of,
+             scope.environment, scope.cluster, scope.namespace, scope.service, scope.service,
+             scope.symptom, scope.symptom, scope.since, scope.until,
              scope.limit + 1),
         )
         rows = cursor.fetchall()
     cases = []
     excluded = Counter()
-    for incident_id, service, recorded, result, labels, subject, reviewed, memory, changed in rows[:scope.limit]:
+    for row in rows[:scope.limit]:
+        incident_id, service, recorded, result, labels, subject, reviewed, memory, changed, recovered = row
         if not _cohort_matches(_decode_document(labels) if labels is not None else None, scope.cohort):
             excluded["cohort_mismatch"] += 1
             continue
@@ -129,7 +137,7 @@ def load_history(
         cause_reviewed = max(changed, datetime.fromisoformat(memory["reviewed_at"])) if cause else None
         cases.append(ReviewedInvestigation(
             incident_id, scope.environment, scope.cluster, scope.namespace, service,
-            scope.cohort, recorded, _decode_document(result), subject, reviewed, cause, cause_reviewed,
+            scope.cohort, recorded, _decode_document(result), subject, reviewed, cause, cause_reviewed, recovered,
         ))
     return cases, {"truncated": len(rows) > scope.limit, "excluded": dict(excluded)}
 

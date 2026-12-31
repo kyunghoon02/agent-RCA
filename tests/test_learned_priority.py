@@ -14,7 +14,7 @@ from incident_platform.postgresql import apply_migrations
 START = datetime(2026, 12, 1, tzinfo=timezone.utc)
 DAY = timedelta(days=1)
 IDENTITY = dict(incident_id="current", environment="prod", cluster_id="cluster",
-                namespace="shop", service="checkout")
+                namespace="shop", service="checkout", symptom="latency")
 GOOD = "z-pool:utilization"
 WRONG = "a-pool:utilization"
 EXPLORE = "x:unmodeled"
@@ -85,6 +85,32 @@ class LearnedPriorityTests(unittest.TestCase):
         result = self.learn(cases + [reviewed(9)], {**SETTINGS, "architecture_changed_at": changed})
         self.assertEqual(result.reviewed_cases, 0)
 
+    def test_refutations_help_only_when_successful_and_not_for_the_reviewed_cause(self):
+        cases = [reviewed(i) for i in range(3)]
+        for case in cases:
+            finding = case.result["findings"][1]
+            finding.update(level="rejected", counter_ids=finding.pop("support_ids"))
+        self.assertGreater(self.learn(cases).weights[WRONG], 1)
+        for case in cases:
+            case.result["findings"][1]["family"] = "exhaustion"
+        self.assertNotIn(WRONG, self.learn(cases).weights)
+        for case in cases:
+            case.result["findings"][1]["family"] = "saturation"
+            case.result["steps"][1]["outcome"] = "failure"
+        self.assertNotIn(WRONG, self.learn(cases).weights)
+
+    def test_legacy_successful_checks_vote_only_when_linked_to_reviewed_evidence(self):
+        cases = [reviewed(i) for i in range(3)]
+        for case in cases:
+            case.result.pop("steps")
+            case.result["probe_keys"] = [GOOD, GOOD, WRONG]
+            case.result["findings"].pop()
+        weights = self.learn(cases).weights
+        self.assertGreater(weights[GOOD], 1)
+        self.assertNotIn(WRONG, weights)
+        verified = [replace(case, verified_recovery=True) for case in cases]
+        self.assertGreater(self.learn(verified).weights[GOOD], weights[GOOD])
+
     def test_order_changes_without_bypassing_exploration_cost_or_assessment(self):
         learned = self.learn([reviewed(i) for i in range(3)])
         probes = {key: (lambda key=key: [observation(key, START)]) for key in (WRONG, GOOD, EXPLORE)}
@@ -154,7 +180,7 @@ class LearnedPriorityDatabaseTests(unittest.TestCase):
             return psycopg.connect(dsn, options=options)
 
         apply_migrations(connect)
-        cases = [reviewed(i) for i in range(6)]
+        cases = [reviewed(i) for i in range(7)]
         cases[3] = replace(cases[3], cause_reviewed_at=START)
         cases[4] = replace(cases[4], environment="stage")
         with connect() as db:
@@ -166,15 +192,17 @@ class LearnedPriorityDatabaseTests(unittest.TestCase):
                      case.recorded_at, Jsonb({"alert": {"labels": label}})),
                 )
                 db.execute(
-                    "INSERT INTO active_investigations VALUES (%s,%s,%s,%s,%s,'latency',%s,%s)",
+                    "INSERT INTO active_investigations VALUES (%s,%s,%s,%s,%s,%s,%s,%s)",
                     (case.incident_id, case.environment, case.cluster, case.namespace,
-                     case.service, case.recorded_at, Jsonb(case.result)),
+                     case.service, "error_rate" if case == cases[6] else "latency",
+                     case.recorded_at, Jsonb(case.result)),
                 )
                 revision = Jsonb({
                     "cluster_id": case.cluster, "namespace": case.namespace, "service": case.service,
                     "occurred_at": (case.recorded_at - DAY).isoformat(),
                     "reviewed_at": case.cause_reviewed_at.isoformat(),
                     "review_status": "approved", "confirmed_cause": case.confirmed_cause,
+                    "outcome": "resolved",
                 })
                 db.execute(
                     "INSERT INTO incident_memories VALUES (%s,%s,1,'approved',%s,%s,%s,"
@@ -192,3 +220,26 @@ class LearnedPriorityDatabaseTests(unittest.TestCase):
         self.assertEqual(learned.reviewed_cases, 3)
         self.assertGreater(learned.weights[GOOD], 1)
         self.assertLess(learned.weights[WRONG], 1)
+        with connect() as db:
+            db.execute("INSERT INTO recovery_actions VALUES "
+                       "('action','case-0',%s,%s,'{}',NULL,NULL,NULL)", (START - DAY, START - DAY))
+            db.execute(
+                "INSERT INTO recovery_verifications (action_id, state, available_at, completed_at) "
+                "VALUES ('action','COMPLETED',%s,%s)", (START - DAY, START),
+            )
+            db.execute(
+                "INSERT INTO recovery_checks (action_id, checked_at, verdict, document) "
+                "VALUES ('action',%s,'RECOVERED',%s)",
+                (START, Jsonb({"entrypoint": {**IDENTITY, "service": "other"}})),
+            )
+        self.assertEqual(learn_priority(SETTINGS, {}, IDENTITY, START, connect, (GOOD, WRONG)), learned)
+        with connect() as db:
+            checked = START - timedelta(seconds=1)
+            db.execute("UPDATE recovery_verifications SET completed_at = %s", (checked,))
+            db.execute("UPDATE recovery_checks SET checked_at = %s", (checked,))
+        self.assertEqual(learn_priority(SETTINGS, {}, IDENTITY, START, connect, (GOOD, WRONG)), learned)
+        with connect() as db:
+            db.execute("UPDATE recovery_checks SET document = %s", (Jsonb({"entrypoint": IDENTITY}),))
+        verified = learn_priority(SETTINGS, {}, IDENTITY, START, connect, (GOOD, WRONG))
+        self.assertGreater(verified.weights[GOOD], learned.weights[GOOD])
+        self.assertEqual(verified.weights[WRONG], learned.weights[WRONG])

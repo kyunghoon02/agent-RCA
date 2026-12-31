@@ -2,7 +2,7 @@
 
 import os
 import unittest
-from datetime import datetime, timedelta, timezone
+from datetime import timedelta
 from uuid import uuid4
 
 from incident_platform.incident_memory import PostgreSQLIncidentMemoryRepository
@@ -75,9 +75,13 @@ class InvestigationHistoryTests(unittest.TestCase):
     def hints(self, incident_id="current", *, before=None):
         return self.history.prior_keys(
             incident_id=incident_id,
-            before=before or datetime.now(timezone.utc),
+            before=before or self.database_time(),
             **SCOPE,
         )
+
+    def database_time(self):
+        with self.connect() as connection:
+            return connection.execute("SELECT clock_timestamp()").fetchone()[0]
 
     def test_save_preserves_first_result_and_scope(self):
         record = case()
@@ -187,7 +191,7 @@ class InvestigationHistoryTests(unittest.TestCase):
     def proposals(self, incident_id="current", *, before=None):
         return self.history.prior_proposals(
             incident_id=incident_id, **SCOPE,
-            before=before or datetime.now(timezone.utc),
+            before=before or self.database_time(),
         )
 
     def test_prior_proposals_require_reviewed_matching_open_finding_and_verified_recovery(self):

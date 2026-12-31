@@ -8,9 +8,11 @@ from math import isfinite
 from .evidence import parse_time
 from .incident_replay import MAX_LIMIT, MAX_PERIOD
 from .investigation_calibration import (
-    HistoryScope, _cause_identity, _cause_truth, _cohort_matches, _objects, _ranked,
+    CAUSAL_ROLES, LEVELS, HistoryScope, _cause_identity, _cause_truth, _cohort_matches, _objects,
     _timestamp, load_history,
 )
+
+_REVIEWED_SUPPORT = {"confirmed": 0.8, "highly_likely": 0.8, "likely": 0.7, "suspected": 0.5}
 
 
 @dataclass(frozen=True)
@@ -35,36 +37,65 @@ def _votes(case, truth, keys):
             continue
         observations[(subject, evidence_id)].add(f"{subject}:{signal}")
 
-    correct, wrong = set(), set()
-    for finding in _ranked(case.result):
+    support = {}
+    refuted, misleading = set(), set()
+    for finding in _objects(case.result.get("findings")):
         prediction = _cause_identity(finding)
-        if prediction is None or prediction[0] != truth[0]:
+        if (prediction is None or prediction[0] != truth[0]
+                or finding.get("role") not in CAUSAL_ROLES
+                or finding.get("service", case.service) != case.service):
             continue
-        if finding.get("service", case.service) != case.service:
+        level = finding.get("level")
+        rejected = level == "rejected" and prediction != truth
+        if level not in LEVELS and not rejected:
             continue
-        support = finding.get("support_ids")
+        ids = finding.get("counter_ids" if rejected else "support_ids")
         subject = finding.get("subject")
-        if not isinstance(support, list) or not isinstance(subject, str):
+        if not isinstance(ids, list) or not isinstance(subject, str):
             continue
-        votes = correct if prediction == truth else wrong
-        for evidence_id in support:
-            if isinstance(evidence_id, str):
-                votes.update(observations.get((subject, evidence_id), ()))
+        cited = {key for evidence_id in ids if isinstance(evidence_id, str)
+                 for key in observations.get((subject, evidence_id), ())} & keys
+        if rejected:
+            refuted.update(cited)
+        elif prediction == truth:
+            strength = _REVIEWED_SUPPORT[level]
+            if case.verified_recovery:
+                strength += 0.2
+            for key in cited:
+                support[key] = max(strength, support.get(key, 0))
+        else:
+            misleading.update(cited)
 
-    # Favor evidence that reached the reviewed cause even if a competing
-    # finding cited it too. Missing or failed probes never vote.
-    for step in _objects(case.result.get("steps")):
+    # A case supplies at most one vote per probe. Evidence linked to the
+    # reviewed cause takes precedence. Mixed uses for alternatives cancel.
+    usefulness = {key: -0.75 for key in misleading - refuted}
+    usefulness.update(dict.fromkeys(refuted - misleading, 0.65))
+    usefulness.update(support)
+    steps = case.result.get("steps")
+    if "steps" not in case.result:  # Older snapshots only recorded successful probe keys.
+        recorded_keys = case.result.get("probe_keys")
+        if isinstance(recorded_keys, list):
+            for key in dict.fromkeys(key for key in recorded_keys if isinstance(key, str)
+                                     and key in usefulness):
+                yield key, usefulness[key]
+        return
+
+    costs = {}
+    failed = set()
+    for step in _objects(steps):
         key = step.get("key")
-        if not isinstance(key, str) or key not in keys or step.get("outcome") != "success":
+        if not isinstance(key, str) or key not in usefulness:
+            continue
+        if step.get("outcome") != "success":
+            failed.add(key)
             continue
         elapsed = step.get("measured_probe_elapsed_seconds")
-        cost = elapsed if type(elapsed) in (float, int) and 0 <= elapsed <= 20 else 0
-        if key in correct:
-            # One measured second halves the vote. Configured probe costs
-            # independently determine affordability and current scheduling cost.
-            yield key, 1 / (1 + cost)
-        elif key in wrong:
-            yield key, -1.0
+        cost = (min(elapsed, 20)
+                if type(elapsed) in (float, int) and 0 <= elapsed < float("inf") else 0)
+        costs[key] = max(cost, costs.get(key, 0))
+    for key, cost in costs.items():
+        if key not in failed:
+            yield key, usefulness[key] / (1 + cost)
 
 
 def learn_priority(settings, labels, identity, start, connect, keys):
@@ -87,7 +118,7 @@ def learn_priority(settings, labels, identity, start, connect, keys):
     scope = HistoryScope(
         environment=identity["environment"], cluster=identity["cluster_id"],
         namespace=identity["namespace"], service=identity["service"], cohort="real",
-        since=since, until=start, as_of=start, limit=limit,
+        since=since, until=start, as_of=start, limit=limit, symptom=identity.get("symptom"),
     )
     history, _ = load_history(connect, scope)
     samples = defaultdict(list)
@@ -108,7 +139,7 @@ def learn_priority(settings, labels, identity, start, connect, keys):
         began = _timestamp(measurement.get("incident_started_at")) if isinstance(measurement, dict) else None
         if began is not None and began > case.recorded_at:
             began = None
-        if changed is not None and (began is None or began < changed):
+        if (began is not None and began < since) or (changed is not None and began is None):
             continue
         truth = _cause_truth(case.confirmed_cause) if isinstance(case.confirmed_cause, str) else None
         if truth is None:
