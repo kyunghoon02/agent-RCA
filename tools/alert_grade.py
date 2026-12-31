@@ -14,8 +14,9 @@ false positive means the prediction named a service. Abstentions and wrong
 confirmed causes are counted across all cases, using confidence and the
 grader's cause boolean.
 Pass --guided to both commands to use monitoring, existing, rag, and guided.
-In that mode the summary also reports positive_abstentions (positive cases
-only) and confirmed (all cases).
+Pass --shadow-study to both commands to use existing, shadow, and guided.
+Both modes also report positive_abstentions (positive cases only) and
+confirmed (all cases).
 Both commands exit 2 on invalid input. All files use UTF-8 JSON Lines.
 """
 
@@ -28,6 +29,7 @@ import uuid
 
 MODES = ("monitoring", "rca", "keyword", "vector", "hybrid")
 GUIDED_MODES = ("monitoring", "existing", "rag", "guided")
+SHADOW_STUDY_MODES = ("existing", "shadow", "guided")
 FIELDS = ("service", "function", "mechanism", "cause", "recovery")
 CONFIDENCES = ("confirmed", "suspected", "abstain")
 
@@ -98,10 +100,18 @@ def write_rows(path, rows):
             target.write(json.dumps(row, ensure_ascii=False) + "\n")
 
 
-def prepare(root, *, guided=False):
+def study_modes(guided, shadow_study):
+    if guided and shadow_study:
+        raise ValueError("guided and shadow_study are mutually exclusive")
+    if shadow_study:
+        return SHADOW_STUDY_MODES
+    return GUIDED_MODES if guided else MODES
+
+
+def prepare(root, *, guided=False, shadow_study=False):
     truth = read_rows(root / "private" / "truth.jsonl", TRUTH_SCHEMA, "case_id")
     predictions = {}
-    modes = GUIDED_MODES if guided else MODES
+    modes = study_modes(guided, shadow_study)
     for mode in modes:
         path = root / "pred" / f"{mode}.jsonl"
         predictions[mode] = read_rows(path, PREDICTION_SCHEMA, "case_id")
@@ -131,8 +141,9 @@ def prepare(root, *, guided=False):
     write_rows(root / "grading.jsonl", groups)
 
 
-def summarize(root, *, guided=False):
-    selected_modes = GUIDED_MODES if guided else MODES
+def summarize(root, *, guided=False, shadow_study=False):
+    selected_modes = study_modes(guided, shadow_study)
+    extended_counts = guided or shadow_study
     expected_modes = set(selected_modes)
     path = root / "private" / "grading-map.jsonl"
     mapping = read_rows(path, {**MAP_SCHEMA, "mode": expected_modes.__contains__}, "id")
@@ -158,7 +169,7 @@ def summarize(root, *, guided=False):
             "abstentions": 0,
             "wrong_confirmed_causes": 0,
             "control_false_positives": 0,
-            **({"positive_abstentions": 0, "confirmed": 0} if guided else {}),
+            **({"positive_abstentions": 0, "confirmed": 0} if extended_counts else {}),
         }
         for mode in selected_modes
     }
@@ -174,7 +185,7 @@ def summarize(root, *, guided=False):
             stats["control_false_positives"] += bool(row["service"])
         stats["abstentions"] += row["confidence"] == "abstain"
         stats["wrong_confirmed_causes"] += row["confidence"] == "confirmed" and not grade["cause"]
-        if guided:
+        if extended_counts:
             stats["positive_abstentions"] += row["positive"] and row["confidence"] == "abstain"
             stats["confirmed"] += row["confidence"] == "confirmed"
     return summary
@@ -189,13 +200,16 @@ def main(argv=None):
     ):
         command = commands.add_parser(name, help=help_text)
         command.add_argument("--root", required=True, type=Path)
-        command.add_argument("--guided", action="store_true", help="Use the four guided evaluation modes")
+        study = command.add_mutually_exclusive_group()
+        study.add_argument("--guided", action="store_true", help="Use the four guided evaluation modes")
+        study.add_argument("--shadow-study", action="store_true", help="Use existing, shadow, and guided")
     args = parser.parse_args(argv)
     try:
+        options = {"guided": args.guided, "shadow_study": args.shadow_study}
         if args.command == "prepare":
-            prepare(args.root, guided=args.guided)
+            prepare(args.root, **options)
         else:
-            print(json.dumps(summarize(args.root, guided=args.guided), indent=2))
+            print(json.dumps(summarize(args.root, **options), indent=2))
     except (OSError, ValueError) as error:
         parser.error(str(error))
     return 0
