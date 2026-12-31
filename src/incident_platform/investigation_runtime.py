@@ -271,6 +271,19 @@ def _investigate(
         hints = dict(prior_proposals=prior_proposals, signal_hints={})
         if priority is not None:
             hints["priority_config"] = priority
+            learning = priority.get("learning")
+            if (
+                isinstance(learning, Mapping) and learning.get("enabled") is True
+                and accepts("priority_config") and accepts("learned_priority")
+            ):
+                from .learned_priority import learn_priority
+
+                learned = _optional_lookup(
+                    learn_priority, None, learning, calibration_labels, target_identity,
+                    start, connect, probes,
+                )
+                if learned is not None:
+                    hints["learned_priority"] = learned
             if priority.get("max_total_cost") is not None:
                 if cost_shares > 1:
                     hints["priority_cost_shares"] = cost_shares

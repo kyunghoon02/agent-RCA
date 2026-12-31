@@ -11,8 +11,12 @@ from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Future, wait
 from datetime import datetime
 from threading import Thread
+from typing import TYPE_CHECKING
 
 from .probe_priority import ProbePriority
+
+if TYPE_CHECKING:
+    from .learned_priority import LearnedPriority
 
 _FAMILIES = frozenset({
     "exhaustion", "saturation", "dependency", "regression", "contention",
@@ -160,6 +164,7 @@ def investigate(
     signal_hints: Mapping[str, str] | None = None,
     priority_config: dict | None = None,
     priority_cost_shares: int = 1,
+    learned_priority: LearnedPriority | None = None,
 ) -> dict:
     """Collect scoped evidence and optionally rank probes by estimated information gain.
 
@@ -188,7 +193,7 @@ def investigate(
     }
     remaining = dict.fromkeys([key for key in prior_keys if key in catalog] + sorted(catalog))
     priority = (
-        ProbePriority(remaining, prior_keys, priority_config)
+        ProbePriority(remaining, prior_keys, priority_config, learned_priority)
         if priority_config is not None and priority_config.get("enabled") is True
         else None
     )
@@ -383,7 +388,7 @@ def investigate(
             if finding["level"] in {"confirmed", "highly_likely"} else finding
             for finding in findings
         ]
-    return {
+    result = {
         "findings": findings,
         "proposals": proposals,
         "observations": list(by_id.values()),
@@ -392,6 +397,18 @@ def investigate(
         "steps": steps,
         "stop_reason": stop_reason,
     }
+    if priority is not None:
+        result["measurement"] = {"incident_started_at": start.isoformat()}
+    if priority is not None and learned_priority is not None:
+        result["priority_learning"] = {
+            "reviewed_cases": learned_priority.reviewed_cases,
+            "weighted_probes": len(learned_priority.weights),
+            "attempted_probes": rounds,
+            "successful_probes": len(probe_keys),
+            "estimated_total_cost": float(priority.spent),
+            "probe_elapsed_seconds": sum(step["measured_probe_elapsed_seconds"] for step in steps),
+        }
+    return result
 
 
 def make_planner_from_environment() -> Callable[[dict], dict] | None:
