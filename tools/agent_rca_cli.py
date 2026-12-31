@@ -945,6 +945,13 @@ def execute(args):
                 return sync_vectors(project, config, adapter)
             return start_or_doctor(args, project, config, adapter)
     config, adapter = load_project(project)
+    if args.command == "evidence-catalog":
+        from tools.rca_evidence_catalog import CatalogInputError, catalog
+
+        try:
+            return catalog(args, project, config, adapter), 0
+        except CatalogInputError as error:
+            raise CheckError(str(error)) from None
     if args.command == "status":
         return connection_status(project, config), 0
     if args.command == "config":
@@ -972,7 +979,8 @@ def start_or_doctor(args, project, config, adapter):
 def parser():
     cli = argparse.ArgumentParser(prog="agent-rca")
     commands = cli.add_subparsers(dest="command", required=True)
-    for verb in ("init", "discover", "doctor", "start", "status", "config", "connect", "disconnect", "sync-vectors"):
+    for verb in ("init", "discover", "doctor", "start", "status", "config", "connect", "disconnect",
+                 "sync-vectors", "evidence-catalog"):
         command = commands.add_parser(verb, description=(
             "Index approved sources with the configured hybrid worker after agent-rca start. "
             + OPENAI_EMBEDDING_NOTICE if verb == "sync-vectors" else None
@@ -980,6 +988,14 @@ def parser():
         command.add_argument("--project-dir", type=Path,
                              default=argparse.SUPPRESS if verb == "init" else Path(".agent-rca"))
         command.add_argument("--json", action="store_true")
+        if verb == "evidence-catalog":
+            command.add_argument("--service", required=True)
+            command.add_argument("--start", required=True, help="Timezone-aware ISO 8601 timestamp.")
+            command.add_argument("--end", required=True, help="Timezone-aware ISO 8601 timestamp.")
+            command.add_argument("--metadata-candidates", action="store_true",
+                                 help="Look for scoped, unapproved metadata names.")
+            command.add_argument("--metric-prefix", action="append", default=[],
+                                 help="Allowed Prometheus metric prefix. Repeat up to four times.")
         if verb == "init":
             mode = command.add_mutually_exclusive_group()
             mode.add_argument("--interactive", action="store_true")
@@ -1099,7 +1115,7 @@ def main(argv=None):
         print_connection_status(result)
     elif not args.json and args.command == "init" and args.interactive and result["status"] == "initialized":
         print_init_completion(args)
-    elif args.json or "status" not in result:
+    elif args.json or "status" not in result or (args.command == "evidence-catalog" and code == 0):
         print(json.dumps(result, indent=2, ensure_ascii=args.json))
     else:
         print(result["status"])
