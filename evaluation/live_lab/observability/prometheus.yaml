@@ -1,0 +1,13 @@
+global:
+  scrape_interval: 2s
+  scrape_timeout: 1s
+
+scrape_configs:
+  - job_name: live_lab
+    metrics_path: /metrics
+    static_configs:
+      - targets:
+          - monolith:8000
+          - gateway:8000
+          - orders:8000
+          - profile:8000
