@@ -1595,6 +1595,7 @@ class AgentRCAService:
         evidence_gate: Optional[EvidenceGate] = None,
         candidate_selector: Optional[EvidenceCandidateSelector] = None,
         monotonic_clock=monotonic,
+        include_past_incidents: bool = True,
     ) -> None:
         self._repository = repository
         self._retriever = retriever
@@ -1603,6 +1604,7 @@ class AgentRCAService:
         self._gate = evidence_gate or EvidenceGate()
         self._candidate_selector = candidate_selector or EvidenceCandidateSelector()
         self._monotonic = monotonic_clock
+        self._include_past_incidents = include_past_incidents
 
     def run(
         self,
@@ -1793,8 +1795,9 @@ class AgentRCAService:
                 (alert["name"], alert.get("annotations", {}).get("summary", ""))
             ).split()
             terms.extend(word[:80] for word in words[:8])
-            document_types = (*document_types, PAST_INCIDENT_TYPE)
-            scope = PastIncidentScope.from_incident(incident, context)
+            if self._include_past_incidents:
+                document_types = (*document_types, PAST_INCIDENT_TYPE)
+                scope = PastIncidentScope.from_incident(incident, context)
         for item in evidence:
             terms.extend((item["kind"], item["source"], item["subject"]["name"]))
             terms.extend(str(item["summary"]).split()[:4])

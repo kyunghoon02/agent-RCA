@@ -51,7 +51,10 @@ from incident_platform.postgresql import (
 )
 from incident_platform.feedback import PostgreSQLFeedbackRepository
 from incident_platform.incident_groups import PostgreSQLIncidentGroups
-from incident_platform.investigation_runtime import investigation_from_environment
+from incident_platform.investigation_runtime import (
+    investigation_from_environment,
+    investigation_memory_mode,
+)
 from incident_platform.sli_reporting import SLIAwareRCAService
 from incident_platform.vector_knowledge import (
     PostgreSQLVectorKnowledgeIndex,
@@ -849,11 +852,19 @@ def build_worker(
         connection_factory, investigation_outbox=config.investigation_async
     )
     work_repository = PostgreSQLIncidentAnalysisWorkRepository(connection_factory)
+    investigation = investigation_from_environment(
+        os.environ, _postgres_connection_factory(config, statement_timeout_ms=20_000)
+    )
+    if config.investigation_async and investigation is None:
+        raise ValueError("Async investigation requires ACTIVE_INVESTIGATION_CONFIG and PROMETHEUS_URL")
     service = SLIAwareRCAService(
         incident_repository,
         build_retriever(config),
         ClaudeMessagesRunner(config.model_name) if config.model_enabled else None,
         policy=config.policy(),
+        include_past_incidents=(
+            investigation is None or investigation_memory_mode(os.environ) != "guided"
+        ),
         skip_related_sli_model=config.skip_related_sli_model,
         incident_groups=(
             PostgreSQLIncidentGroups(
@@ -871,11 +882,6 @@ def build_worker(
     queue_telemetry = PostgreSQLIncidentWorkQueueTelemetryRepository(
         connection_factory
     )
-    investigation = investigation_from_environment(
-        os.environ, _postgres_connection_factory(config, statement_timeout_ms=20_000)
-    )
-    if config.investigation_async and investigation is None:
-        raise ValueError("Async investigation requires ACTIVE_INVESTIGATION_CONFIG and PROMETHEUS_URL")
     return AgentWorker(
         config, work_repository, service, investigation=investigation,
     ), queue_telemetry

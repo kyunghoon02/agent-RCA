@@ -167,6 +167,7 @@ class SLIAwareRCAService(AgentRCAService):
         skip_related_sli_model: bool = False,
         incident_groups: Optional[PostgreSQLIncidentGroups] = None,
         feedback: Optional[PostgreSQLFeedbackRepository] = None,
+        include_past_incidents: bool = True,
     ) -> None:
         super().__init__(
             repository,
@@ -174,6 +175,7 @@ class SLIAwareRCAService(AgentRCAService):
             model_runner,  # type: ignore[arg-type]  # None never reaches the base run
             policy=policy,
             candidate_selector=SLIAwareEvidenceCandidateSelector(),
+            include_past_incidents=include_past_incidents,
         )
         self._state = _RunState()
         self._feedback = feedback
@@ -378,7 +380,7 @@ class SLIAwareRCAService(AgentRCAService):
     ) -> Tuple[Mapping[str, Any], ...]:
         """Past cases for a Report without a model; never a reason to fail it."""
 
-        if not self._retriever.searches_past_incidents:
+        if not self._include_past_incidents or not self._retriever.searches_past_incidents:
             return ()
         try:
             knowledge = self._state.knowledge

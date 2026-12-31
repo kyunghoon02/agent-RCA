@@ -172,6 +172,8 @@ def run_cross_service(assessment, targets, primary, run, *, include_correlations
         }
         if include_correlations:
             row["code_correlations"] = result.get("code_correlations", [])
+        if "memory_guidance" in result:
+            row["memory_guidance"] = result["memory_guidance"]
         if "model_crosscheck" in result:
             row["model_crosscheck"] = result["model_crosscheck"]
             row["steps"] = [
