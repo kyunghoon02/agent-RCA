@@ -1,0 +1,26 @@
+apiVersion: chaos-mesh.org/v1alpha1
+kind: NetworkChaos
+metadata:
+  name: profile-delay
+  namespace: rca-live
+spec:
+  action: delay
+  mode: all
+  selector:
+    namespaces:
+      - rca-live
+    labelSelectors:
+      app: profile
+  direction: to
+  target:
+    mode: all
+    selector:
+      namespaces:
+        - rca-live
+      labelSelectors:
+        app: orders
+  delay:
+    latency: 650ms
+    correlation: "100"
+    jitter: 0ms
+  duration: 120s
