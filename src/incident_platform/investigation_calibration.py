@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import datetime
 from math import isfinite, sqrt
 from statistics import mean
@@ -209,7 +209,7 @@ def _cause_identity(finding: dict) -> tuple[str, str] | None:
     return ("title", title) if title and family in (None, "open") else None
 
 
-def _cause_truth(value: str, identities: Iterable[tuple[str, str]]) -> tuple[str, str] | None:
+def _cause_truth(value: str) -> tuple[str, str] | None:
     kind, _, label = value.partition(":")
     label = label.strip()
     if kind == "family":
@@ -218,20 +218,18 @@ def _cause_truth(value: str, identities: Iterable[tuple[str, str]]) -> tuple[str
         return ("title", label) if label else None
     if value in _RULES:
         return "family", value
-    # Legacy memory may contain prose or an exact title. Only a match can
-    # establish that an untyped review used the same title vocabulary.
-    return ("title", value) if ("title", value) in identities else None
+    return None
 
 
 def _cause_predictions(result: dict, truth: str) -> tuple[str | None, list[tuple]]:
+    reviewed = _cause_truth(truth)
+    if reviewed is None:
+        return None, []
     predictions = {}
     for finding in _ranked(result):
         identity = _cause_identity(finding)
         if identity:
             predictions.setdefault(identity, finding["level"])
-    reviewed = _cause_truth(truth, predictions)
-    if reviewed is None:
-        return None, []
     kind, label = reviewed
     comparable = [(name, level) for (candidate_kind, name), level in predictions.items()
                   if candidate_kind == kind]
@@ -377,17 +375,8 @@ def evaluate_history(
                         or any(review and cutoff >= review for review in review_times)):
                     rejected["invalid_input_cutoff"] += 1
                     continue
-                external_result = entry["result"]
-                cause = _text(case.confirmed_cause)
-                if cause:
-                    truth = _cause_truth(cause, (
-                        _cause_identity(candidate)
-                        for snapshot in (result, external_result) for candidate in _ranked(snapshot)
-                    ))
-                    if truth:
-                        case = replace(case, confirmed_cause=":".join(truth))
                 matched_stored.append((case, result))
-                matched_external.append((case, external_result))
+                matched_external.append((case, entry["result"]))
             report["comparisons"][method] = {
                 "paired_cases": len(matched_stored), "rejected": dict(rejected),
                 "incident_ids": [case.incident_id for case, _ in matched_stored],
@@ -434,10 +423,10 @@ def calibrate_finding(
             or not _text(case.confirmed_cause)
         ):
             continue
-        ranked = [(candidate["level"], _cause_identity(candidate)) for candidate in _ranked(case.result)]
-        truth = _cause_truth(_text(case.confirmed_cause), (key for _, key in ranked))
+        truth = _cause_truth(_text(case.confirmed_cause))
         if truth is None or truth[0] != cause_identity[0]:
             continue
+        ranked = [(candidate["level"], _cause_identity(candidate)) for candidate in _ranked(case.result)]
         prediction = next((key for certainty, key in ranked
                            if certainty == level and key and key[0] == truth[0]), None)
         if prediction is not None:

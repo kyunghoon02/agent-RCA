@@ -25,7 +25,7 @@ OBSERVATION = {"evidence_id": "pool-evidence", "subject": "connection_pool", "se
 CASE = ReviewedInvestigation(
     "i1", "prod", "cluster", "shop", "db", "real", T0,
     {"findings": [FINDING], "observations": [OBSERVATION]},
-    "db", T0 + DAY, "Pool exhausted", T0 + DAY,
+    "db", T0 + DAY, "title:Pool exhausted", T0 + DAY,
 )
 
 
@@ -112,7 +112,9 @@ class CalibrationTests(unittest.TestCase):
             self.assertIs(calibrate_finding(FINDING, current, [*samples[:-1], last], policy), FINDING)
         self.assertEqual(calibrate_finding(FINDING, current, samples, policy)["level"], "suspected")
         self.assertEqual(FINDING["level"], "confirmed")
-        correct = [replace(sample, confirmed_cause=FINDING["title"]) for sample in samples[:25]]
+        unmarked_match = replace(samples[-1], confirmed_cause=FINDING["title"])
+        self.assertIs(calibrate_finding(FINDING, current, [*samples[:-1], unmarked_match], policy), FINDING)
+        correct = [replace(sample, confirmed_cause=CASE.confirmed_cause) for sample in samples[:25]]
         self.assertIs(calibrate_finding(FINDING, current, [*correct, *samples[25:]], policy), FINDING)
 
     def test_registered_family_scoring_and_comparable_review_calibration(self):
@@ -138,14 +140,30 @@ class CalibrationTests(unittest.TestCase):
         self.assertEqual(unscorable["top1"]["n"], 0)
 
     def test_paired_title_metrics_share_review_denominator(self):
-        comparisons = {"manual": {"i1": {"input_as_of": T0.isoformat(), "result": {
-            "findings": [{**FINDING, "title": "Different title"}],
-        }}}}
-        report, = evaluate_history([CASE], comparisons)
-        paired = report["comparisons"]["manual"]
-        self.assertEqual(paired["stored"]["targets"]["confirmed_cause"]["top1"]["numerator"], 1)
-        self.assertEqual(paired["external"]["targets"]["confirmed_cause"]["top1"]["n"], 1)
-        self.assertEqual(paired["external"]["targets"]["confirmed_cause"]["top1"]["numerator"], 0)
+        unmarked = replace(CASE, incident_id="i2", confirmed_cause="Different title")
+        cases = [CASE, unmarked]
+        comparisons = {
+            method: {
+                case.incident_id: {"input_as_of": T0.isoformat(), "result": {"findings": findings}}
+                for case in cases
+            }
+            for method, findings in (
+                ("wrong", [{**FINDING, "title": "Different title"}]),
+                ("missing", []),
+            )
+        }
+        report, = evaluate_history(cases, comparisons)
+        for method, expected_coverage in (("wrong", 1), ("missing", 0)):
+            paired = report["comparisons"][method]
+            self.assertEqual(paired["incident_ids"], ["i1", "i2"])
+            for side, hits, covered in (("stored", 1, 1), ("external", 0, expected_coverage)):
+                with self.subTest(method=method, side=side):
+                    metrics = paired[side]["targets"]["confirmed_cause"]
+                    self.assertEqual(metrics["reviewed"], 2)
+                    self.assertEqual(metrics["unscorable"], 1)
+                    for metric, numerator in (("top1", hits), ("top3", hits), ("coverage", covered)):
+                        self.assertEqual(metrics[metric]["numerator"], numerator)
+                        self.assertEqual(metrics[metric]["n"], 1)
 
 
 @unittest.skipUnless(os.environ.get("POSTGRES_TEST_DSN"), "requires PostgreSQL")
@@ -213,7 +231,8 @@ class CalibrationDatabaseTests(unittest.TestCase):
         self.assertIsNone(cases[1].confirmed_cause)
         metrics = evaluate_history(cases)[0]["stored"]["targets"]
         self.assertEqual(metrics["confirmed_service"]["top1"]["numerator"], 1)
-        self.assertEqual(metrics["confirmed_cause"]["top1"]["numerator"], 1)
+        self.assertEqual(metrics["confirmed_cause"]["unscorable"], 1)
+        self.assertEqual(metrics["confirmed_cause"]["top1"]["n"], 0)
         retracted, _ = load_history(connect, replace(scope, as_of=T0 + 4 * DAY))
         self.assertIsNone(retracted[0].confirmed_service)
         self.assertIsNone(retracted[0].confirmed_cause)
