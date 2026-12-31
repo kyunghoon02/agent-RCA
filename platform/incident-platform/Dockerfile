@@ -11,6 +11,11 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends git \
+    && rm -rf /var/lib/apt/lists/* \
+    && git config --system --add safe.directory /run/agent-rca/git/checkout
+
 COPY requirements.txt /app/requirements.txt
 RUN python -m pip install --no-cache-dir --requirement /app/requirements.txt
 
