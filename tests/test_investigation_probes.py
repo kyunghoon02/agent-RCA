@@ -10,7 +10,7 @@ from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
 from incident_platform.active_investigation import investigate
-from incident_platform.investigation_probes import build_probes
+from incident_platform.investigation_probes import build_probes, signal_hints
 
 
 class InvestigationProbeTests(unittest.TestCase):
@@ -22,6 +22,7 @@ class InvestigationProbeTests(unittest.TestCase):
         self.end = self.start + timedelta(minutes=1)
         self.mode = "normal"
         self.calls = []
+        self.discovered = []
         test = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -30,10 +31,29 @@ class InvestigationProbeTests(unittest.TestCase):
                 parameters = parse_qs(address.query)
                 test.calls.append((address.path, parameters))
                 first = datetime.fromisoformat(parameters["start"][0]).timestamp()
+                if parameters["start"] == parameters["end"]:
+                    payload = {
+                        "status": "success",
+                        "data": {"resultType": "matrix", "result": test.discovered},
+                    }
+                    if test.mode == "discovery_warning":
+                        payload["warnings"] = ["incomplete"]
+                    if test.mode == "discovery_oversize":
+                        payload["extra"] = "x" * (64 * 1024)
+                    self.respond(payload, status=503 if test.mode == "discovery_unavailable" else 200)
+                    return
                 incident = first >= test.start.timestamp()
                 query = parameters["query"][0]
                 entry = next(
-                    entry for entry in test.config["services"]["checkoutservice"]
+                    entry for entry in (
+                        test.config["services"]["checkoutservice"]
+                        + [
+                            {key: value for key, value in row["metric"].items() if key in {
+                                "kind", "subject", "signal", "origin"
+                            }}
+                            for row in test.discovered
+                        ]
+                    )
                     if all(f'{key}="{entry[key]}"' in query for key in ("subject", "signal"))
                 )
                 levels = ("0.3", "0.8", "0.6") if incident else ("0.1", "0.2", "0.15")
@@ -85,8 +105,14 @@ class InvestigationProbeTests(unittest.TestCase):
                     payload["warnings"] = ["sensitive URL"]
                 if test.mode == "oversize":
                     payload["extra"] = "x" * (64 * 1024)
+                if any(row["metric"]["subject"] == entry["subject"] for row in test.discovered):
+                    series["metric"].pop("sensitive_returned_label")
+                    series["metric"]["__name__"] = f'rca_investigation_{entry["signal"]}'
+                self.respond(payload)
+
+            def respond(self, payload, *, status=200):
                 body = json.dumps(payload).encode()
-                self.send_response(200)
+                self.send_response(status)
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 try:
@@ -110,6 +136,110 @@ class InvestigationProbeTests(unittest.TestCase):
             self.config, service="checkoutservice", start=self.start, end=self.end,
             prometheus_url=self.url,
         )
+
+    def configure_discovery(self):
+        self.config = json.loads(
+            Path("config/examples/open-investigation.json").read_text(encoding="utf-8")
+        )
+
+    def catalog_row(self, signal, subject, **overrides):
+        allowed = self.config["open_signals"]["checkoutservice"]
+        return {
+            "metric": {
+                **{key: self.config[key] for key in ("cluster_id", "namespace", "environment")},
+                "service": "checkoutservice",
+                "kind": allowed.get(signal, {}).get("kind", "metric"),
+                "signal": signal,
+                "subject": subject,
+                "__name__": f"rca_investigation_{signal}",
+                **overrides,
+            },
+            "values": [[self.end.timestamp(), "0.5"]],
+        }
+
+    def test_discovery_merges_scoped_aggregates_and_preserves_explicit_precedence(self):
+        self.configure_discovery()
+        self.discovered = [
+            self.catalog_row("cache_hit_ratio", "checkout-cache", origin="ignored-by-explicit"),
+            self.catalog_row("cache_miss_logs", "cache", origin="log-rollup"),
+            self.catalog_row("span_delay_ms", "checkout"),
+            self.catalog_row("service_request_rate", "checkout"),
+        ]
+        probes = self.build()
+        self.assertEqual(list(probes), [
+            "place-order:duration_ms", "checkout-cache:cache_hit_ratio", "cache:cache_miss_logs",
+            "checkout:service_request_rate", "checkout:span_delay_ms",
+        ])
+        [(path, params)] = self.calls
+        self.assertEqual(path, "/api/v1/query_range")
+        self.assertEqual(params["start"], [self.end.isoformat()])
+        query = params["query"][0]
+        for branch in query.split(" or "):
+            for key in ("cluster_id", "namespace", "environment"):
+                self.assertIn(f'{key}="{self.config[key]}"', branch)
+            self.assertIn('service="checkoutservice"', branch)
+            self.assertIn("time() - timestamp(", branch)
+            self.assertIn("<= 60", branch)
+        self.assertEqual(signal_hints(self.config, "checkoutservice", list(probes)), {
+            "checkout-cache:cache_hit_ratio": "cache_hit_ratio",
+            "cache:cache_miss_logs": "cache_miss_logs",
+            "checkout:service_request_rate": "request_rate",
+            "checkout:span_delay_ms": "span_delay_ms",
+        })
+        self.assertEqual(signal_hints(self.config, "paymentservice", list(probes)), {})
+        [row] = probes["cache:cache_miss_logs"]()
+        self.assertEqual(row["source"], "prometheus:log-rollup")
+        self.assertEqual((row["value"], row["baseline"]), (0.8, 0.2))
+        [row] = probes["checkout-cache:cache_hit_ratio"]()
+        self.assertEqual(row["source"], "prometheus")
+
+    def test_discovery_excludes_untrusted_stale_and_ambiguous_series(self):
+        self.configure_discovery()
+        stale = self.catalog_row("db_reads", "stale")
+        stale["values"][0][0] -= 60
+        self.discovered = [
+            stale,
+            self.catalog_row("db_reads", "malformed-origin", origin=None),
+            self.catalog_row("db_reads", "raw-label", log_line="private"),
+            self.catalog_row("db_reads", "wrong-kind", kind="trace"),
+            self.catalog_row("db_reads", "wrong-metric", __name__="another_metric"),
+            self.catalog_row("db_reads", "duplicate", origin="a"),
+            self.catalog_row("db_reads", "duplicate", origin="b"),
+            self.catalog_row("not_allowed", "unknown"),
+            self.catalog_row("request_rate", "reserved"),
+            *[
+                self.catalog_row("db_reads", key, **{key: "foreign"})
+                for key in ("cluster_id", "namespace", "environment", "service")
+            ],
+            self.catalog_row("db_reads", "valid"),
+        ]
+        self.assertEqual(list(self.build()), [
+            "place-order:duration_ms", "checkout-cache:cache_hit_ratio", "valid:db_reads",
+        ])
+
+    def test_discovery_opt_in_and_failure_leave_static_probes_available(self):
+        self.configure_discovery()
+        self.discovered = [self.catalog_row("db_reads", "cache")] * 49
+        self.config["discovery"]["enabled"] = False
+        static = list(self.build())
+        self.assertEqual(self.calls, [])
+        self.config["discovery"]["enabled"] = True
+        for mode in ("normal", "discovery_warning", "discovery_unavailable", "discovery_oversize"):
+            with self.subTest(mode=mode):
+                self.mode = mode
+                probes = self.build()
+                self.assertEqual(list(probes), static)
+                self.assertEqual(len(probes["place-order:duration_ms"]()), 1)
+
+    def test_discovery_caps_returned_probes_and_reserves_gate_signal_names(self):
+        self.configure_discovery()
+        self.discovered = [self.catalog_row("db_reads", f"cache-{index:02}") for index in range(20)]
+        self.assertEqual(list(self.build())[2:], [f"cache-{index:02}:db_reads" for index in range(10)])
+        self.config["open_signals"]["checkoutservice"]["request_rate"] = {
+            "kind": "metric", "alias": "request_rate",
+        }
+        with self.assertRaisesRegex(ValueError, "reserved"):
+            self.build()
 
     def test_scoped_read_with_separate_baseline_and_cached_result(self):
         probes = self.build()
