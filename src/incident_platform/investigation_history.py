@@ -7,6 +7,7 @@ from collections.abc import Iterable, Iterator
 from datetime import datetime
 
 from . import relevance
+from .active_investigation import _direction_hints
 from .incident_replay import EXPERIMENT_LABELS
 from .postgresql import ConnectionFactory, _connection, _decode_document, _json
 
@@ -15,6 +16,14 @@ _MAX_PRIOR_CASES = 10
 _MAX_PRIOR_KEYS = 16
 _MAX_PRIOR_PROPOSALS = 3
 _ELIGIBLE_FINDING_LEVELS = ("confirmed", "highly_likely", "likely", "suspected")
+_BROAD_REFRESH_SIGNALS = {
+    "errors", "error_rate", "failure_rate", "duration_ms", "latency_ms",
+    "request_rate", "timeout_rate",
+}
+_RELEVANCE_CONFLICTS = {
+    "conflicting_service", "conflicting_http_status", "conflicting_failure_pattern",
+    "conflicting_endpoint",
+}
 _EXCLUDE_EXPERIMENT_ORIGINS = """
     AND NOT EXISTS (
         SELECT 1 FROM incidents AS origin
@@ -158,6 +167,42 @@ def _guided_learning(result: dict, service: str) -> dict:
     return audit
 
 
+def _observation_directions(
+    rows: Iterable[object], service: str, catalog: set[str],
+) -> dict[str, str]:
+    """Project observations onto the current catalog and discard ambiguous directions."""
+    scoped = []
+    for row in rows:
+        if not isinstance(row, dict) or row.get("service") != service:
+            continue
+        subject, signal = row.get("subject"), row.get("signal")
+        if not isinstance(subject, str) or not isinstance(signal, str) or ":" in subject:
+            continue
+        if f"{subject}:{signal}" in catalog and "value" in row and "baseline" in row:
+            scoped.append(row)
+    return _direction_hints(scoped)
+
+
+def _refresh_matches(
+    result: dict, service: str, catalog: set[str], current_directions: dict[str, str],
+) -> Iterator[tuple[str, int]]:
+    historical = _observation_directions(_items(result, "observations"), service, catalog)
+    anchors = {
+        key for key, direction in current_directions.items()
+        if direction in ("rise", "fall") and historical.get(key) == direction
+        and key.partition(":")[2] not in _BROAD_REFRESH_SIGNALS
+    }
+    if not anchors:
+        return
+    for finding in _items(result, "findings"):
+        roles = _evidence_roles({**result, "findings": [finding]}, service)
+        overlap = anchors.intersection(roles)
+        if overlap:
+            for key in roles.keys() - current_directions.keys():
+                if key in catalog:
+                    yield key, len(overlap)
+
+
 class InvestigationHistory:
     def __init__(self, connect: ConnectionFactory) -> None:
         self._connect = connect
@@ -299,6 +344,7 @@ class InvestigationHistory:
         self, *, incident_id: str, environment: str, cluster_id: str,
         namespace: str, service: str, symptom: str, before: datetime,
         query_text: str, available_keys: Iterable[str],
+        observation_directions: dict[str, str] | None = None,
     ) -> dict:
         """Return only available evidence probes from symptom-relevant, verified cases."""
         empty = {"status": "no_match", "keys": []}
@@ -340,15 +386,25 @@ class InvestigationHistory:
             )
             rows = cursor.fetchall()
         keys: dict[str, None] = {}
+        matches: dict[str, tuple[int, float]] = {}
         needs_review = False
         for result, symptoms in rows:
             if not isinstance(symptoms, list) or not symptoms or not all(
                 isinstance(item, str) and item.strip() for item in symptoms
             ):
                 continue
-            decision = relevance.assess(
+            assessment = relevance.assess(
                 query_text, "\n".join(symptoms), service=service, verified=True
-            ).decision
+            )
+            if observation_directions is not None:
+                if _RELEVANCE_CONFLICTS.isdisjoint(assessment.reasons):
+                    for key, overlap in _refresh_matches(
+                        _decode_document(result), service, available, observation_directions
+                    ):
+                        score = (overlap, assessment.score)
+                        matches[key] = max(matches.get(key, score), score)
+                continue
+            decision = assessment.decision
             needs_review |= decision == "review"
             if decision != "accept":
                 continue
@@ -357,6 +413,9 @@ class InvestigationHistory:
                     keys[key] = None
                 if len(keys) == _MAX_PRIOR_KEYS:
                     return {"status": "matched", "keys": list(keys)}
+        if matches:
+            ranked = sorted(matches, key=lambda key: (-matches[key][0], -matches[key][1], key))
+            return {"status": "matched", "keys": ranked[:_MAX_PRIOR_KEYS]}
         if keys:
             return {"status": "matched", "keys": list(keys)}
         return {"status": "review", "keys": []} if needs_review else empty
