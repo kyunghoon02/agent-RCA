@@ -4,6 +4,7 @@ import type {
   IncidentListResult,
   IncidentWorkState,
 } from "@/lib/types";
+import type { InvestigationResponse } from "@/lib/investigation";
 
 /**
  * How the currently active adapter sources its data.
@@ -26,6 +27,10 @@ export interface ViewerAdapter {
     signal?: AbortSignal,
   ): Promise<IncidentListResult>;
   getIncidentDetail(incidentId: string, signal?: AbortSignal): Promise<IncidentDetail>;
+  getIncidentInvestigation?(
+    incidentId: string,
+    signal?: AbortSignal,
+  ): Promise<InvestigationResponse>;
   getIncidentWorkState(
     incidentId: string,
     signal?: AbortSignal,

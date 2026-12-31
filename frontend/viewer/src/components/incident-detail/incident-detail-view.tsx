@@ -24,11 +24,13 @@ import { formatTimestamp } from "@/lib/format";
 import { usePollingResource } from "@/lib/hooks/use-polling-resource";
 import { deriveLifecycle, entityNamespace, reachedStatusesFromTimeline } from "@/lib/lifecycle";
 import type { IncidentDetail, IncidentWorkState } from "@/lib/types";
+import type { InvestigationResponse } from "@/lib/investigation";
 import { RefreshControls } from "@/components/incidents/refresh-controls";
 import { hasKoreanProse, type ProseLanguage } from "@/lib/report-language";
 import { deriveDiagnosis } from "@/lib/diagnosis";
 import { DiagnosisPanel } from "./diagnosis-panel";
 import { LifecycleStepper } from "./lifecycle-stepper";
+import { InvestigationPanel } from "./investigation-panel";
 import { WorkQueueCards } from "./work-queue-cards";
 import { OverviewTab as Overview } from "./tabs/overview-tab";
 
@@ -96,6 +98,14 @@ export function IncidentDetailView({ incidentId }: { incidentId: string }) {
     isEqual: samePayload,
   });
 
+  const investigation = usePollingResource<InvestigationResponse | null>({
+    fetcher: (signal) => adapter.getIncidentInvestigation?.(incidentId, signal) ?? Promise.resolve(null),
+    fetchKey: `investigation:${incidentId}`,
+    intervalMs: polling ? intervalMs : 0,
+    enabled: Boolean(adapter.getIncidentInvestigation),
+    isEqual: samePayload,
+  });
+
   const status = detail.data?.incident.status;
   const complete = status === "REPORTED" || status === "PARTIAL" || status === "FAILED";
   React.useEffect(() => {
@@ -130,10 +140,12 @@ export function IncidentDetailView({ incidentId }: { incidentId: string }) {
 
   const { refresh: refreshDetail } = detail;
   const { refresh: refreshWork } = work;
+  const { refresh: refreshInvestigation } = investigation;
   const refreshAll = React.useCallback(() => {
     refreshDetail();
     refreshWork();
-  }, [refreshDetail, refreshWork]);
+    refreshInvestigation();
+  }, [refreshDetail, refreshWork, refreshInvestigation]);
 
   if (detail.isLoading) return <DetailSkeleton />;
 
@@ -251,6 +263,14 @@ export function IncidentDetailView({ incidentId }: { incidentId: string }) {
         </TabsContent>
       </Tabs>
 
+      {investigation.data?.incident_id === incidentId && investigation.data.investigation && (
+        <InvestigationPanel
+          result={investigation.data.investigation}
+          evidenceIds={data.evidence.map((item) => item.evidence_id)}
+          onFocusEvidence={focusEvidence}
+          stale={investigation.isStale}
+        />
+      )}
       <TruncationNotice truncated={data.truncated} />
       {adapter.mode === "fixture" && <DemoDataNotice />}
       <div className="flex flex-wrap items-center justify-between gap-2">

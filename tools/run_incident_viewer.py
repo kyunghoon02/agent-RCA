@@ -107,6 +107,12 @@ def build_application(config: ViewerRuntimeConfig) -> IncidentViewerWSGI:
     connect = _postgres_connection_factory(config)
     repository = PostgreSQLIncidentRepository(connect)
     service = IncidentViewerQueryService(repository)
+
+    def read_investigation(incident_id: str) -> dict | None:
+        from incident_platform.investigation_history import InvestigationHistory
+
+        return InvestigationHistory(connect).get(incident_id)
+
     api = IncidentViewerHTTPAPI(
         service,
         ViewerHTTPConfig(
@@ -114,6 +120,7 @@ def build_application(config: ViewerRuntimeConfig) -> IncidentViewerWSGI:
             max_response_bytes=config.max_response_bytes,
         ),
         extensions=ViewerExtensions(connect, config.memory_embedder),
+        investigation_reader=read_investigation,
     )
     return IncidentViewerWSGI(api)
 

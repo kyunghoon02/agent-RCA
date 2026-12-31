@@ -9,7 +9,7 @@ import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from http import HTTPStatus
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Tuple
 from urllib.parse import parse_qsl, unquote
 
 from .discovery import DiscoveryScope, bounded_text
@@ -17,6 +17,7 @@ from .errors import ContractViolation
 from .http_receiver import HTTPResponse
 from .viewer import IncidentViewerQueryService
 from .viewer_extensions import ViewerExtensions, encode_viewer_timestamp
+from .viewer_investigation import investigation_payload
 
 
 INCIDENTS_PATH = "/api/v1/incidents"
@@ -26,7 +27,7 @@ _DIFF_PATH = "/api/v1/discovery/diff"
 _EXTENSION_PATHS = frozenset({_MEMORY_PATH, _GRAPH_PATH, _DIFF_PATH})
 _DETAIL_PATH = re.compile(
     r"^/api/v1/incidents/(?P<incident_id>inc-[a-z0-9][a-z0-9-]{7,63})"
-    r"(?:/(?P<view>work|recovery))?$"
+    r"(?:/(?P<view>work|recovery|investigation))?$"
 )
 _RFC3339 = re.compile(
     r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}"
@@ -123,10 +124,12 @@ class IncidentViewerHTTPAPI:
         config: ViewerHTTPConfig,
         *,
         extensions: ViewerExtensions | None = None,
+        investigation_reader: Callable[[str], dict | None] | None = None,
     ) -> None:
         self._service = service
         self.config = config
         self._extensions = extensions
+        self._investigation_reader = investigation_reader
 
     def handle(
         self,
@@ -204,6 +207,13 @@ class IncidentViewerHTTPAPI:
                 elif view == "recovery":
                     assert self._extensions is not None
                     payload = self._extensions.recovery(incident_id)
+                elif view == "investigation":
+                    self._service.require_incident(incident_id)
+                    result = (
+                        self._investigation_reader(incident_id)
+                        if self._investigation_reader is not None else None
+                    )
+                    payload = investigation_payload(incident_id, result)
                 else:
                     payload = self._service.get_incident_detail(incident_id)
         except KeyError:

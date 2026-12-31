@@ -214,8 +214,11 @@ class IncidentViewerQueryService:
         validate_contract("viewer-incident-detail.schema.json", response)
         return response
 
-    def get_incident_work_state(self, incident_id: str) -> Dict[str, Any]:
+    def require_incident(self, incident_id: str) -> None:
         self._repository.get(incident_id)
+
+    def get_incident_work_state(self, incident_id: str) -> Dict[str, Any]:
+        self.require_incident(incident_id)
         work = self._repository.query_work_state(incident_id)
         response = {
             "schema_version": "1.0.0",
