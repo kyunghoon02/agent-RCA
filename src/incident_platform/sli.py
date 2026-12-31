@@ -25,6 +25,7 @@ from .krca import (
     KRCADrilldownLocalizer,
     KRCADrilldownPolicy,
 )
+from .propagation import analyze_propagation
 from .repository import context_evidence_ids
 from .service_changes import (
     SERIES_LOST,
@@ -473,6 +474,14 @@ def assess_sli(
     changes = reported_changes(
         incident, compared, regression_onset=impact["onset_at"]
     )
+    propagation = analyze_propagation(
+        source,
+        impact,
+        hops,
+        ((_api(item["facts"]["parent"]), _api(item["facts"]["child"])) for item in edges),
+        policy.association_onset_tolerance_seconds,
+        _conflicting_hop_onsets(hops, edges),
+    )
     return {
         "outcome": outcome,
         "alert_name": first["alert_name"],
@@ -483,6 +492,7 @@ def assess_sli(
         "impact": impact,
         "leading_services": sorted(tied),
         "hops": hops,
+        **({"propagation": propagation} if propagation is not None else {}),
         "evidence_ids": sorted(
             {
                 *(item["evidence_id"] for item in items),
@@ -501,6 +511,25 @@ def assess_sli(
             associated=[item.api.service for item in ordered],
         ),
     }
+
+
+def _conflicting_hop_onsets(
+    hops: Sequence[Mapping[str, Any]], edges: Sequence[Mapping[str, Any]]
+) -> Set[APIRef]:
+    signals = {
+        _api(hop): hop["signal"]
+        for hop in hops if hop["status"] in RANKED_HOP_STATUSES
+    }
+    conflicts = set()
+    for item in edges:
+        facts = item["facts"]
+        api = _api(facts["child"])
+        if api in signals:
+            chosen = signals[api]
+            observed = facts["sli_assessment"]["child"][chosen["kind"]]
+            if observed["status"] == "DEGRADED" and observed["onset_at"] != chosen["onset_at"]:
+                conflicts.add(api)
+    return conflicts
 
 
 def _within_incident(

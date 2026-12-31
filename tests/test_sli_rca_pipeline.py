@@ -634,6 +634,12 @@ class SLIRCAPipelineTests(unittest.TestCase):
         assessment = report["sli_assessment"]
         self.assertEqual(assessment["outcome"], "TIED_HOPS")
         self.assertEqual(assessment["leading_services"], ["inventory", "payments"])
+        self.assertEqual(assessment["propagation"]["independent_origin_candidates"], [])
+        self.assertFalse(assessment["propagation"]["causality_verified"])
+        self.assertIn(
+            "WITHIN_ONSET_TOLERANCE",
+            {link["relation"] for link in assessment["propagation"]["links"]},
+        )
         self.assertEqual(
             [item["status"] for item in report["hypotheses"][:3]],
             ["competing", "competing", "unresolved"],
@@ -680,6 +686,10 @@ class SLIRCAPipelineTests(unittest.TestCase):
 
         self.assertEqual(assessment["outcome"], "TIED_HOPS")
         self.assertEqual(assessment["leading_services"], ["orders", "payments"])
+        self.assertIn(
+            "CYCLIC_OR_SAME_SERVICE",
+            {link["relation"] for link in assessment["propagation"]["links"]},
+        )
         self.assertEqual(
             [hop["status"] for hop in assessment["hops"]], ["ASSOCIATED"] * 2
         )
