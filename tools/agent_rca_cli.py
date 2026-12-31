@@ -24,6 +24,7 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 ROOT = Path(__file__).resolve().parents[1]
 COMPOSE = ROOT / "platform" / "standalone" / "compose.yaml"
+PGVECTOR_OVERRIDE = COMPOSE.with_name("compose.pgvector.yaml")
 IMAGE_OVERRIDE = ROOT / "tools" / "agent_rca_compose.yaml"
 EXAMPLES = ROOT / "config" / "examples"
 CREDENTIALS = (
@@ -77,6 +78,12 @@ def private_write(path, content):
 
 INTEGRATIONS = {"git": ("path", "service"), "otel": ("language", "service")}
 MODELS = ("anthropic", "off")
+EMBEDDING_PROVIDERS = ("openai", "ollama")
+EMBEDDING_OPTIONS = ("keyword", *EMBEDDING_PROVIDERS)
+OPENAI_EMBEDDING_NOTICE = (
+    "OpenAI embeddings send knowledge text and search queries to the OpenAI API "
+    "and may incur charges."
+)
 INIT_OPTIONS = {
     "cluster": "single-host", "cluster_label": None, "namespace": "app",
     "environment": "standalone", "service": "app-server", "operation": "handle-request",
@@ -123,6 +130,23 @@ def model_option(value):
     return value
 
 
+def embedding_option(value):
+    if value not in EMBEDDING_OPTIONS:
+        raise CheckError("Knowledge search supports keyword, openai or ollama.")
+    return value
+
+
+def embedding_requirements(provider):
+    if provider == "openai":
+        return f"{OPENAI_EMBEDDING_NOTICE} Set OPENAI_API_KEY in the process environment."
+    if provider == "ollama":
+        from incident_platform.embeddings import DEFAULT_OLLAMA_MODEL
+
+        return (f"Run local Ollama so the worker can reach host.docker.internal:11434 "
+                f"and install the model with ollama pull {DEFAULT_OLLAMA_MODEL}.")
+    return "Knowledge search uses keywords."
+
+
 def load_init_options(args):
     import yaml
 
@@ -144,7 +168,7 @@ def load_init_options(args):
         except yaml.YAMLError:
             raise CheckError("Provide a valid YAML configuration mapping.") from None
         if not isinstance(values, dict) or set(values) - {
-            *INIT_OPTIONS, *INTEGRATIONS, "model", "project_dir"
+            *INIT_OPTIONS, *INTEGRATIONS, "model", "embedding", "project_dir"
         }:
             raise CheckError("YAML configuration contains unsupported settings.")
         for key, value in values.items():
@@ -152,6 +176,8 @@ def load_init_options(args):
                 integration_options(key, value)
             elif key == "model":
                 model_option(value)
+            elif key == "embedding":
+                embedding_option(value)
             elif key in ("webhook_port", "viewer_port"):
                 if type(value) is not int:
                     raise CheckError(f"{key} must be an integer.")
@@ -163,6 +189,7 @@ def load_init_options(args):
         setattr(args, key, getattr(args, key, values.get(key, default)))
     args.project_dir = getattr(args, "project_dir", Path(values.get("project_dir", ".agent-rca")))
     args.model = getattr(args, "model", values.get("model", "off"))
+    args.embedding = getattr(args, "embedding", values.get("embedding", "keyword"))
     args.integrations = {key: values[key] for key in INTEGRATIONS if key in values}
 
 
@@ -178,6 +205,21 @@ def ask(label, default="", *, display_default=None):
     shown = default if display_default is None else display_default
     print(f"{label} [{shown}]: ", end="", flush=True, file=sys.stderr)
     return input().strip() or default
+
+
+def interactive_embedding():
+    key_state = "감지됨" if os.environ.get("OPENAI_API_KEY", "").strip() else "감지되지 않음"
+    print(
+        "지식 검색은 기본적으로 키워드를 사용합니다. "
+        "OpenAI 임베딩은 지식 문서와 검색 질의를 외부 API로 전송하며 요금이 발생할 수 있습니다. "
+        f"OPENAI_API_KEY 환경 변수 {key_state}. Ollama 임베딩은 로컬 Ollama를 사용합니다.",
+        file=sys.stderr,
+    )
+    provider = embedding_option(ask("지식 검색 (keyword/openai/ollama)", "keyword"))
+    if provider == "openai" and ask("외부 전송과 과금 가능성을 확인했으며 OpenAI를 사용하시겠습니까? (y/N)",
+                                    "n").lower() != "y":
+        return "keyword"
+    return provider
 
 
 def interactive_init(args):
@@ -231,6 +273,7 @@ def interactive_init(args):
           "이 설정으로 임베딩은 활성화되지 않습니다.", file=sys.stderr)
     args.model = model_option(ask("RCA 모델 (anthropic/off, Anthropic은 ANTHROPIC_API_KEY 환경 변수 필요)",
                                   args.model))
+    args.embedding = interactive_embedding()
     git = args.integrations.get("git")
     otel = args.integrations.get("otel")
     print(
@@ -242,7 +285,8 @@ def interactive_init(args):
         f"  알림과 포트  {args.alertname!r} / Webhook {args.webhook_port} / Viewer {args.viewer_port}\n"
         f"  Git  {repr(git['path']) if git else '연결 안 함'}\n"
         f"  OpenTelemetry  {repr(otel['language']) if otel else '연결 안 함'}\n"
-        f"  RCA 모델  {args.model}",
+        f"  RCA 모델  {args.model}\n"
+        f"  지식 검색  {args.embedding}",
         file=sys.stderr,
     )
     return ask("이 설정으로 초기화할까요? (y/N)", "n").lower() == "y"
@@ -271,6 +315,8 @@ def init(args, project):
     runtime_url = runtime_prometheus_url(args.prometheus_url, args.runtime_prometheus_url)
     if args.model != "off":
         config["model"] = args.model
+    if args.embedding != "keyword":
+        config.update(embedding=args.embedding, use_pgvector=True)
     adapter = yaml.safe_load((EXAMPLES / "standalone-adapter.yaml").read_text(encoding="utf-8"))
     adapter.update(cluster_id=cluster, namespace=namespace)
     if args.cluster_label:
@@ -319,8 +365,14 @@ def init(args, project):
         shutil.rmtree(project)
         raise
     result = {"status": "initialized", "files": ["adapter.yaml", "project.json", ".env"]}
+    details = []
     if args.model == "anthropic":
-        result["detail"] = "Set ANTHROPIC_API_KEY in the process environment before starting."
+        details.append("Set ANTHROPIC_API_KEY in the process environment before starting.")
+    if args.embedding != "keyword":
+        details.append(embedding_requirements(args.embedding))
+        details.append("After agent-rca start, run agent-rca sync-vectors to index approved sources.")
+    if details:
+        result["detail"] = " ".join(details)
     return result, 0
 
 
@@ -343,6 +395,7 @@ def load_project(project):
     if "runtime_prometheus_url" in config:
         endpoint(config["runtime_prometheus_url"])
     model_option(config.get("model", "off"))
+    embedding_option(config.get("embedding", "keyword"))
     if config.get("viewer_url"):
         endpoint(config["viewer_url"])
     name(config["environment"])
@@ -511,6 +564,9 @@ def compose_command(project, values):
     # Explicit interpolation values and environment prevent loading settings from
     # the invoking shell or a .env belonging to the checkout.
     files = [COMPOSE, IMAGE_OVERRIDE]
+    if (values.get("AGENT_RCA_KNOWLEDGE_RETRIEVAL") == "hybrid"
+            or values.get("AGENT_RCA_KEEP_PGVECTOR") == "true"):
+        files.append(PGVECTOR_OVERRIDE)
     for target in INTEGRATIONS:
         setup = integration(target, required=False)
         if setup:
@@ -523,10 +579,12 @@ def compose_command(project, values):
         "DOCKER_HOST", "DOCKER_CONTEXT", "BUILDKIT_HOST", "BUILDX_BUILDER",
         "DOCKER_TLS_VERIFY", "DOCKER_CERT_PATH",
         "AGENT_RCA_PROMETHEUS_READ_TOKEN", "AGENT_RCA_VIEWER_READ_TOKEN",
+        "OPENAI_API_KEY", "AGENT_RCA_KEEP_PGVECTOR",
     }
     env = {key: value for key, value in os.environ.items()
            if key.upper() not in blocked and not key.upper().startswith("COMPOSE_")}
     env.update(values)
+    env.pop("AGENT_RCA_KEEP_PGVECTOR", None)
     env["ADAPTER_FILE"] = str(project / "adapter.yaml")
     context = docker_call(["docker", "context", "show"], env)
     if context.returncode or not NAME.fullmatch(context.stdout.strip()):
@@ -617,6 +675,24 @@ def runtime_env(project, config, adapter):
         if not token.strip():
             raise CheckError("Set ANTHROPIC_API_KEY in the process environment before starting.")
         values.update(AGENT_RCA_MODEL_ENABLED="true", ANTHROPIC_API_KEY=token)
+    provider = config.get("embedding", "keyword")
+    if config.get("use_pgvector"):
+        # Preserve the extension image even after switching back to keyword search.
+        values["AGENT_RCA_KEEP_PGVECTOR"] = "true"
+    if provider != "keyword":
+        from incident_platform.embeddings import DEFAULT_OLLAMA_MODEL, DEFAULT_OPENAI_MODEL
+
+        values.update(
+            AGENT_RCA_KNOWLEDGE_RETRIEVAL="hybrid",
+            AGENT_RCA_INCIDENT_MEMORY_ENABLED="true",
+            KNOWLEDGE_EMBEDDING_PROVIDER=provider,
+            KNOWLEDGE_EMBEDDING_MODEL=DEFAULT_OPENAI_MODEL if provider == "openai" else DEFAULT_OLLAMA_MODEL,
+        )
+    if provider == "openai":
+        key = os.environ.get("OPENAI_API_KEY", "")
+        if not key.strip():
+            raise CheckError("Set OPENAI_API_KEY in the process environment for OpenAI embeddings.")
+        values["OPENAI_API_KEY"] = key
     otel = integration("otel", required=False)
     if otel:
         values.update(otel.compose_env(project))
@@ -637,7 +713,7 @@ def connection_lock(project):
     try:
         lock.mkdir(mode=0o700)
     except FileExistsError:
-        raise CheckError("A connection update is already in progress.") from None
+        raise CheckError("Another connection update, start or vector sync is already in progress.") from None
     try:
         yield
     finally:
@@ -655,6 +731,15 @@ def update_connection(args, project, config):
         detail = ("Set ANTHROPIC_API_KEY in the process environment before starting."
                   if config["model"] == "anthropic" else "RCA model generation is disabled.")
         save_project(project, config)
+    elif target == "embedding":
+        provider = args.provider if connect else "keyword"
+        if connect or config.get("embedding", "keyword") in EMBEDDING_PROVIDERS:
+            config["use_pgvector"] = True
+        config["embedding"] = provider
+        save_project(project, config)
+        detail = f"{embedding_requirements(provider)} Run agent-rca start to recreate the worker with this setting."
+        if connect:
+            detail += " Then run agent-rca sync-vectors to index approved sources."
     else:
         config["prometheus_url"] = endpoint(args.url) if connect else None
         if connect:
@@ -670,8 +755,12 @@ def update_connection(args, project, config):
 
 def connection_status(project, config):
     model = config.get("model", "off")
+    embedding = config.get("embedding", "keyword")
     result = {
         "prometheus": "configured" if config["prometheus_url"] else "disconnected",
+        "embedding": ("openai (missing OPENAI_API_KEY)"
+                      if embedding == "openai" and not os.environ.get("OPENAI_API_KEY", "").strip()
+                      else embedding),
         "model": "disabled" if model == "off" else (
             "configured" if os.environ.get("ANTHROPIC_API_KEY", "").strip()
             else "missing ANTHROPIC_API_KEY"),
@@ -694,10 +783,32 @@ def config_view(project, config, adapter):
             if config["prometheus_url"] else None),
         "viewer_url": public_endpoint(config.get("viewer_url")),
         "model": config.get("model", "off"),
+        "embedding": config.get("embedding", "keyword"),
         "webhook_port": int(values["WEBHOOK_PORT"]),
         "viewer_port": int(values["VIEWER_PORT"]),
         "credentials": {key: "[redacted]" for key in CREDENTIALS},
     }
+
+
+def sync_vectors(project, config, adapter):
+    provider = config.get("embedding", "keyword")
+    if provider == "keyword":
+        raise CheckError("Connect OpenAI or Ollama embeddings, then run agent-rca start before sync-vectors.")
+    command, env = compose_command(project, runtime_env(project, config, adapter))
+    worker = command + ["exec", "-T", "agent-worker", "python"]
+    settings = ("AGENT_RCA_KNOWLEDGE_RETRIEVAL", "KNOWLEDGE_EMBEDDING_PROVIDER",
+                "KNOWLEDGE_EMBEDDING_MODEL", "AGENT_RCA_INCIDENT_MEMORY_ENABLED")
+    check = (
+        "import os, sys; "
+        "sys.exit(any(os.environ.get(key) != value for key, value in "
+        "zip(sys.argv[1::2], sys.argv[2::2])))"
+    )
+    expected = [arg for key in settings for arg in (key, env[key])]
+    if docker_call(worker + ["-c", check, *expected], env).returncode:
+        raise CheckError("Run agent-rca start so the running worker uses the configured hybrid embedding settings.")
+    if docker_call(worker + ["tools/sync_knowledge_vectors.py", "--source", "all"], env, timeout=900).returncode:
+        raise CheckError(f"Vector sync failed. Check worker and database access. {embedding_requirements(provider)}")
+    return {"status": "synced", "embedding": provider}, 0
 
 
 def execute(args):
@@ -707,10 +818,14 @@ def execute(args):
             return {"status": "cancelled", "detail": "초기화를 취소했습니다."}, 0
         return init(args, args.project_dir.resolve())
     project = args.project_dir.resolve()
-    if args.command in {"connect", "disconnect"}:
+    if args.command in {"connect", "disconnect", "start", "sync-vectors"}:
         with connection_lock(project):
-            config, _ = load_project(project)
-            return update_connection(args, project, config)
+            config, adapter = load_project(project)
+            if args.command in {"connect", "disconnect"}:
+                return update_connection(args, project, config)
+            if args.command == "sync-vectors":
+                return sync_vectors(project, config, adapter)
+            return start_or_doctor(args, project, config, adapter)
     config, adapter = load_project(project)
     if args.command == "status":
         return connection_status(project, config), 0
@@ -718,6 +833,10 @@ def execute(args):
         return config_view(project, config, adapter), 0
     if args.command == "discover":
         return discover(config, adapter)
+    return start_or_doctor(args, project, config, adapter)
+
+
+def start_or_doctor(args, project, config, adapter):
     report, compose = doctor(project, config, adapter)
     if report["status"] == "blocked":
         return report, 1
@@ -735,8 +854,11 @@ def execute(args):
 def parser():
     cli = argparse.ArgumentParser(prog="agent-rca")
     commands = cli.add_subparsers(dest="command", required=True)
-    for verb in ("init", "discover", "doctor", "start", "status", "config", "connect", "disconnect"):
-        command = commands.add_parser(verb)
+    for verb in ("init", "discover", "doctor", "start", "status", "config", "connect", "disconnect", "sync-vectors"):
+        command = commands.add_parser(verb, description=(
+            "Index approved sources with the configured hybrid worker after agent-rca start. "
+            + OPENAI_EMBEDDING_NOTICE if verb == "sync-vectors" else None
+        ))
         command.add_argument("--project-dir", type=Path,
                              default=argparse.SUPPRESS if verb == "init" else Path(".agent-rca"))
         command.add_argument("--json", action="store_true")
@@ -746,6 +868,8 @@ def parser():
             mode.add_argument("--non-interactive", action="store_true")
             command.add_argument("--config", type=Path, help="YAML file for non-interactive setup")
             command.add_argument("--model", choices=MODELS, default=argparse.SUPPRESS)
+            command.add_argument("--embedding", choices=EMBEDDING_OPTIONS, default=argparse.SUPPRESS,
+                                 help=f"Knowledge search defaults to keyword. {OPENAI_EMBEDDING_NOTICE}")
             for key, default in INIT_OPTIONS.items():
                 command.add_argument("--" + key.replace("_", "-"), default=argparse.SUPPRESS,
                                      type=int if type(default) is int else str)
@@ -753,7 +877,7 @@ def parser():
             command.add_argument("--dry-run", action="store_true")
         if verb in {"connect", "disconnect"}:
             targets = command.add_subparsers(dest="target", required=True)
-            for target in (*INTEGRATIONS, "prometheus", "model"):
+            for target in (*INTEGRATIONS, "prometheus", "model", "embedding"):
                 target_parser = targets.add_parser(target)
                 target_parser.add_argument("--project-dir", type=Path, default=argparse.SUPPRESS)
                 target_parser.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
@@ -763,6 +887,8 @@ def parser():
                     target_parser.add_argument("--" + field, required=True)
                 if target == "model":
                     target_parser.add_argument("provider", help="anthropic or off")
+                elif target == "embedding":
+                    target_parser.add_argument("provider", choices=EMBEDDING_PROVIDERS, help=OPENAI_EMBEDDING_NOTICE)
                 elif target == "prometheus":
                     target_parser.add_argument("--url", "--prometheus-url", required=True)
                     target_parser.add_argument("--runtime-prometheus-url")
@@ -778,12 +904,21 @@ def print_init_completion(args):
         print("otel/README.md에 따라 앱을 계측하고 재시작하세요. otel/settings.json은 비공개로 유지하세요.")
     if args.model == "anthropic":
         print("실행 환경에 ANTHROPIC_API_KEY를 설정하세요.")
+    if args.embedding == "openai":
+        print("실행 환경에 OPENAI_API_KEY를 설정하세요.")
+    elif args.embedding == "ollama":
+        from incident_platform.embeddings import DEFAULT_OLLAMA_MODEL
+
+        print(f"로컬 Ollama를 실행하고 ollama pull {DEFAULT_OLLAMA_MODEL}로 모델을 설치하세요.")
+    if args.embedding != "keyword":
+        print("agent-rca start를 실행한 뒤 agent-rca sync-vectors로 승인된 자료를 색인하세요.")
     print("agent-rca status로 연결 설정을 확인하고 agent-rca doctor로 실행 환경과 지표를 검사하세요. "
           "사용자 지정 경로를 썼다면 두 명령에 --project-dir을 지정하세요.")
 
 
 def print_connection_status(result):
-    labels = {"prometheus": "Prometheus", "model": "RCA 모델", "git": "Git", "otel": "OpenTelemetry"}
+    labels = {"prometheus": "Prometheus", "model": "RCA 모델", "embedding": "지식 검색",
+              "git": "Git", "otel": "OpenTelemetry"}
     states = {
         "configured": "설정됨",
         "disconnected": "연결 안 함",
