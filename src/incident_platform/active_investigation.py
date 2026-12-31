@@ -165,7 +165,9 @@ def investigate(
     Set priority_config.enabled to True to enable ranking. Optional costs maps
     catalog keys to positive estimates in common, caller-selected units.
     default_cost is 1, and max_total_cost is an optional nonnegative estimate cap.
-    Failed and empty attempts still consume their estimated cost.
+    max_exploration_probes defaults to 1 and caps unmodeled probes explicitly
+    selected for exploration from a mixed affordable catalog. Set it to 0 to
+    disable this preference. Failed and empty attempts still consume cost.
     """
     if start.utcoffset() is None or end.utcoffset() is None or start > end:
         raise ValueError("investigation requires an ordered timezone-aware window")
@@ -271,6 +273,9 @@ def investigate(
             break
 
         if pending_checks:
+            if priority is not None and len(pending_checks) == len(proposals[-1]["checks"]):
+                priority.admit_open(proposals[-1])
+                ranking = priority.rank(remaining, _direction_hints(by_id.values()))
             family, key, method = "open", pending_checks.pop(0), open_method
             reason = "fixed_open_check"
         elif selected:
@@ -286,9 +291,16 @@ def investigate(
             else:
                 key = next((key for key in eligible if independent_of is not None
                             and key.partition(":")[0] != independent_of), None)
-                reason = "independent_probe" if key is not None else "information_gain_per_cost"
-                if key is None:
+                if key is not None:
+                    reason = "independent_probe"
+                elif (key := priority.exploration_key(eligible)) is not None:
+                    reason = "unmodeled_exploration"
+                    priority.exploration_left -= 1
+                else:
                     key = next(iter(eligible))
+                    reason = ("information_gain_per_cost"
+                              if ranking[key]["expected_information_gain_bits"] > 0
+                              else "history_and_cost")
             independent_of = None
         del remaining[key]
         rounds += 1

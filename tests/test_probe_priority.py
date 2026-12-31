@@ -38,6 +38,41 @@ class ProbePriorityTests(unittest.TestCase):
         priority = ProbePriority(keys, keys[1:], {"costs": {keys[1]: 2}})
         self.assertEqual(list(priority.rank(keys, {})), keys)
 
+    def test_unmodeled_probes_use_history_and_cost_without_invented_gain(self):
+        keys = ("api:log_errors", "api:trace_gap", "db:lag")
+        result = self.investigate(
+            {key: self.probe(key) for key in keys},
+            prior_keys=[keys[1]],
+            priority_config={"enabled": True, "costs": {keys[2]: 0.5}},
+        )
+        self.assertEqual(result["probe_keys"], [keys[2], keys[1], keys[0]])
+        for step in result["steps"]:
+            self.assertEqual(step["expected_information_gain_bits"], 0)
+            self.assertEqual(step["decision_reason"], "history_and_cost")
+
+    def test_mixed_catalog_exploration_respects_budget_and_configuration(self):
+        modeled = "api:utilization"
+        novel = "api:log_errors"
+        other_novel = "api:trace_gap"
+        probes = {key: self.probe(key) for key in (modeled, novel, other_novel)}
+        config = {"enabled": True, "max_total_cost": 2, "costs": {other_novel: 2}}
+        result = self.investigate(probes, max_probes=2, priority_config=config)
+        self.assertEqual(result["probe_keys"], [novel, modeled])
+        self.assertEqual(result["steps"][0]["decision_reason"], "unmodeled_exploration")
+        self.assertEqual(result["steps"][0]["expected_information_gain_bits"], 0)
+        self.assertEqual(result["steps"][1]["decision_reason"], "information_gain_per_cost")
+
+        result = self.investigate(
+            probes, max_probes=1, priority_config={**config, "max_exploration_probes": 0},
+        )
+        self.assertEqual(result["probe_keys"], [modeled])
+        result = self.investigate(
+            probes, max_probes=2,
+            priority_config={**config, "costs": {novel: 3, other_novel: 3}},
+        )
+        self.assertEqual(result["probe_keys"], [modeled])
+        self.assertEqual(result["stop_reason"], "cost_budget")
+
     def test_outcome_updates_next_probe_without_changing_evidence_or_gate(self):
         first = "api:wait_ms"
         keys = (first, "api:latency_ms", "api:utilization", "db:error_rate")
@@ -87,11 +122,13 @@ class ProbePriorityTests(unittest.TestCase):
                 result = self.investigate(probes, **options, priority_config=config)
                 self.assertEqual(result["probe_keys"], [keys[0], keys[2], keys[1]])
                 self.assertTrue(all(s["decision_reason"] == "fixed_open_check" for s in result["steps"]))
+                self.assertTrue(all(s["expected_information_gain_bits"] > 0 for s in result["steps"]))
                 result = self.investigate(
                     probes, **options, priority_config={**config, "max_total_cost": 0.2},
                 )
                 self.assertEqual(result["proposals"], [])
                 self.assertEqual(result["rounds"], 2)
+                self.assertTrue(all(s["expected_information_gain_bits"] == 0 for s in result["steps"]))
                 self.assertEqual(result["stop_reason"], "cost_budget")
 
     def test_failed_attempt_counts_toward_cost_budget(self):
