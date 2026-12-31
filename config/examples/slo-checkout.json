@@ -1,0 +1,14 @@
+{
+  "scope": {"namespace": "shop", "service": "storefront", "feature": "checkout"},
+  "objective": 0.999,
+  "latency_threshold_ms": 500,
+  "budget_seconds": 2592000,
+  "scrape_seconds": 15,
+  "min_requests": 100,
+  "counters": {
+    "requests": "feature_requests_total",
+    "bad": "feature_bad_requests_total",
+    "errors": "feature_error_requests_total",
+    "slow": "feature_slow_requests_total"
+  }
+}
