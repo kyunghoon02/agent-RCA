@@ -73,8 +73,10 @@ class MemoryScaleTests(unittest.TestCase):
         self.assertEqual(records["q", 100, "keyword"]["raw"], ["a", "b"])
         self.assertEqual(records["q", 100, "keyword"]["gated"], [])
         self.assertEqual(records["q", 5000, "keyword"]["raw"], ["a", "b", "c"])
+        self.assertEqual(records["q", 5000, "keyword"]["candidates"], ["a", "b", "c", "d"])
         self.assertEqual(records["q", 5000, "keyword"]["gated"], ["c", "d"])
         self.assertEqual(records["q", 5000, "hybrid"]["raw"], ["a", "d", "b"])
+        self.assertEqual(records["q", 5000, "hybrid"]["candidates"], ["a", "d", "b", "c"])
         self.assertEqual(records["q", 5000, "hybrid"]["gated"], ["d", "c"])
         self.assertEqual(timings[5000]["hybrid"]["rows"], 2)
         self.assertEqual(assess.call_args.kwargs, {"service": "s", "verified": True})
@@ -85,6 +87,59 @@ class MemoryScaleTests(unittest.TestCase):
             {"id": "c", "text": "text c"}, {"id": "d", "text": "text d"},
         ])
         self.assertTrue(all(call.args[0] > 0 for call in index.keyword.call_args_list))
+
+    def test_null_service_alert_skips_ranking_and_assessment(self):
+        index, assess = Mock(), Mock()
+        results, retrieval = io.StringIO(), io.StringIO()
+        alert = row("alert", service=None)
+        scale.benchmark(index, [(0, row("doc", service=None))], [], [alert],
+                        scale.METHODS, {}, assess, results, retrieval)
+        index.keyword.assert_not_called()
+        index.vector.assert_not_called()
+        assess.assert_not_called()
+        for record in map(json.loads, results.getvalue().splitlines()):
+            self.assertEqual([record[key] for key in ("candidates", "raw", "gated")], [[], [], []])
+        self.assertEqual(list(map(json.loads, retrieval.getvalue().splitlines())), [
+            dict(case_id="alert", method=method, hits=[]) for method in scale.METHODS
+        ])
+
+    def test_null_service_is_allowed_only_for_alert_input(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "input.jsonl"
+            path.write_text(json.dumps(row("alert", service=None)), encoding="utf-8")
+            self.assertIsNone(scale.read_rows(path, alerts=True)[0]["service"])
+            for options in ({}, {"history": True}):
+                with self.subTest(options=options):
+                    with self.assertRaisesRegex(ValueError, "nonempty string fields"):
+                        scale.read_rows(path, **options)
+
+    def test_full_cli_skips_embeddings_for_null_service_alert(self):
+        db, driver = MagicMock(), MagicMock()
+        driver.connect.return_value.__enter__.return_value = db
+        relevance = SimpleNamespace(assess=Mock())
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name, record in (
+                ("history.jsonl", row("doc")),
+                ("queries.jsonl", row("other", service="other")),
+                ("alert_queries.jsonl", {**row("unused", service=None), "case_id": "alert"}),
+            ):
+                (root / name).write_text(json.dumps(record), encoding="utf-8")
+            with (
+                patch.dict(sys.modules, {"psycopg": driver, "incident_platform.relevance": relevance}),
+                patch.dict(scale.os.environ, {"PGVECTOR_TEST_DSN": "mock"}),
+                patch.object(sys, "argv", ["runner", "--root", directory, "--allow-openai"]),
+                patch.object(sys, "stdout", new_callable=io.StringIO) as stdout,
+                patch.object(scale, "SIZES", (0, 1)),
+                patch.object(scale, "embeddings", wraps=scale.embeddings) as embed,
+            ):
+                scale.main()
+                self.assertEqual(json.loads(stdout.getvalue())["api_usage"]["requests"], 0)
+                self.assertEqual(embed.call_args.args[1], [])
+            hits = (root / "retrieval.jsonl").read_text(encoding="utf-8").splitlines()
+            self.assertEqual(list(map(json.loads, hits)), [
+                dict(case_id="alert", method=method, hits=[]) for method in scale.METHODS
+            ])
 
     def test_gate_examines_at_most_ten_and_preserves_ranking(self):
         ranking = [str(n) for n in range(11)]

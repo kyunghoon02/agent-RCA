@@ -21,6 +21,8 @@ MODEL = "text-embedding-3-small"
 BATCH = 96
 SIZES = (0, 100, 1000, 5000)
 METHODS = ("keyword", "vector", "hybrid")
+CANDIDATE_LIMIT = 10
+RESULT_LIMIT = 3
 
 
 def read_rows(path, *, history=False, alerts=False):
@@ -31,7 +33,11 @@ def read_rows(path, *, history=False, alerts=False):
             source = json.loads(line)
             row = {key: source[key] for key in ("text", "project", "service")}
             row["id"] = source["case_id" if alerts and "case_id" in source else "id"]
-            if any(not isinstance(value, str) or not value.strip() for value in row.values()):
+            if any(
+                not isinstance(value, str) or not value.strip()
+                for key, value in row.items()
+                if not (alerts and not history and key == "service" and value is None)
+            ):
                 raise ValueError(f"{path.name}:{number}: expected nonempty string fields")
             if row["id"] in seen:
                 raise ValueError(f"{path.name}:{number}: duplicate ID")
@@ -153,13 +159,13 @@ def rank(index, size, query, method, vectors):
 
 def gate(query, ranking, documents, assess):
     accepted = []
-    for doc_id in ranking[:10]:
+    for doc_id in ranking[:CANDIDATE_LIMIT]:
         doc = documents[doc_id]
         judgment = assess(query["text"], doc["text"], service=doc["service"],
                           verified=doc["verified"])
         if judgment.decision == "accept":
             accepted.append(doc_id)
-            if len(accepted) == 3:
+            if len(accepted) == RESULT_LIMIT:
                 break
     return accepted
 
@@ -172,21 +178,26 @@ def benchmark(index, documents, queries, alerts, methods, vectors, assess, resul
     by_id = {doc["id"]: doc for _, doc in documents}
     earliest = {}
     for ordinal, doc in documents:
-        earliest.setdefault(scope(doc), ordinal)
+        if doc["verified"]:
+            earliest.setdefault(scope(doc), ordinal)
 
     timings = {}
     for size in SIZES:
         samples = {method: [] for method in methods}
         for is_alert, group in ((False, queries), (True, alerts)):
             for query in group:
-                has_candidates = earliest.get(scope(query), size) < size
+                has_candidates = query["service"] is not None and earliest.get(scope(query), size) < size
                 for method in methods:
                     started = perf_counter()
-                    ranking = rank(index, size, query, method, vectors) if has_candidates else []
-                    gated = gate(query, ranking, by_id, assess)
+                    candidates = (
+                        rank(index, size, query, method, vectors)[:CANDIDATE_LIMIT]
+                        if has_candidates else []
+                    )
+                    gated = gate(query, candidates, by_id, assess)
                     samples[method].append((perf_counter() - started) * 1000)
                     write_row(results, dict(id=query["id"], size=size, method=method,
-                                            raw=ranking[:3], gated=gated))
+                                            candidates=candidates, raw=candidates[:RESULT_LIMIT],
+                                            gated=gated))
                     if is_alert and size == SIZES[-1]:
                         hits = [{"id": doc_id, "text": by_id[doc_id]["text"]} for doc_id in gated]
                         write_row(retrieval, dict(case_id=query["id"], method=method, hits=hits))
@@ -216,7 +227,9 @@ def main():
     queries = read_rows(args.root / "queries.jsonl")
     alert_path = args.root / "alert_queries.jsonl"
     alerts = read_rows(alert_path, alerts=True) if alert_path.exists() else []
-    query_scopes = {scope(row) for row in queries + alerts}
+    alert_ids = {row["id"] for row in alerts}
+    queries = [row for row in queries if row["id"] not in alert_ids]
+    query_scopes = {scope(row) for row in queries + alerts if row["service"] is not None}
     documents = [
         (ordinal, row) for ordinal, row in enumerate(history)
         if row["verified"] and scope(row) in query_scopes
