@@ -15,6 +15,7 @@ from urllib.parse import parse_qsl, unquote
 from .discovery import DiscoveryScope, bounded_text
 from .errors import ContractViolation
 from .http_receiver import HTTPResponse
+from .report_update import analysis_update, latest_sli_report_id
 from .viewer import IncidentViewerQueryService
 from .viewer_extensions import ViewerExtensions, encode_viewer_timestamp
 from .viewer_investigation import investigation_payload
@@ -216,6 +217,7 @@ class IncidentViewerHTTPAPI:
                     payload = investigation_payload(incident_id, result)
                 else:
                     payload = self._service.get_incident_detail(incident_id)
+                    payload = self._with_analysis_update(incident_id, payload)
         except KeyError:
             return _error_response(
                 HTTPStatus.NOT_FOUND,
@@ -258,6 +260,23 @@ class IncidentViewerHTTPAPI:
                 ("X-Request-ID", request_id),
             ),
         )
+
+    def _with_analysis_update(self, incident_id, detail):
+        if self._investigation_reader is None:
+            return detail
+        report_id = latest_sli_report_id(detail)
+        if report_id is None:
+            return detail
+        try:
+            update = analysis_update(incident_id, report_id, self._investigation_reader(incident_id))
+            if update is not None:
+                enriched = {**detail, "analysis_update": update}
+                if len(_encoded_json(enriched)) <= self.config.max_response_bytes:
+                    return enriched
+        except Exception:
+            # An optional investigation read must not break the report route.
+            pass
+        return detail
 
     def _authorize(
         self, authorization: Optional[str], request_id: str

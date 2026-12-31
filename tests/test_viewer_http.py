@@ -123,6 +123,84 @@ class IncidentViewerHTTPAPITests(unittest.TestCase):
         self.assertEqual(work.status, HTTPStatus.OK)
         self.assertEqual(decode(work)["incident_id"], "inc-viewerhttp01")
 
+    def test_detail_projects_current_sli_investigation_without_changing_reports(self):
+        path = "/api/v1/incidents/inc-viewerhttp01"
+        initial = decode(self.request(path))
+        report_id = "rpt-latest01"
+        initial["reports"] = [
+            {"report": {"report_id": "rpt-other001", "root_cause": None}},
+            {"report": {"report_id": report_id, "sli_assessment": {}, "root_cause": None},
+             "markdown": "Initial report"},
+            {"report": {"report_id": "rpt-older001", "sli_assessment": {}, "root_cause": None}},
+        ]
+        self.service.get_incident_detail = lambda _: initial
+        observation = {
+            "service": "api", "subject": "database", "baseline": 0,
+            "at": "2026-08-25T03:05:00+00:00",
+        }
+        candidate = {
+            "resource": "database", "family": "contention", "level": "confirmed",
+            "support_ids": ["api-error", "db-lock"],
+        }
+        finding = {**candidate, "subject": "database", "role": "direct"}
+        result = {
+            "source_report_id": report_id,
+            "stop_reason": "probes_exhausted",
+            "steps": [{"outcome": "success"}],
+            "observations": [
+                {**observation, "evidence_id": "db-lock", "source": "db",
+                 "signal": "lock_conflict", "value": 1},
+                {**observation, "evidence_id": "api-error", "source": "metrics",
+                 "signal": "error_rate", "value": 0.2},
+            ],
+            "findings": [finding, finding],
+            "attribution": {
+                "investigated_service": "api",
+                "cause_candidates": [{**candidate, "raw": "private"}],
+            },
+        }
+        def read(_):
+            if result.get("raise"):
+                raise RuntimeError("private backend failure")
+            return result
+
+        self.api = IncidentViewerHTTPAPI(
+            self.service, ViewerHTTPConfig(bearer_token=TOKEN), investigation_reader=read,
+        )
+        body = decode(self.request(path))
+        self.assertEqual(body.pop("analysis_update"), {
+            "report_id": report_id, "status": "confirmed",
+            "cause_candidates": [candidate], "stop_reason": "probes_exhausted",
+        })
+        self.assertEqual(body, initial)
+        self.assertNotIn("analysis_update", initial)
+
+        finding["counter_ids"] = ["counter"]
+        update = decode(self.request(path))["analysis_update"]
+        self.assertEqual(update["status"], "suspected")
+        self.assertEqual(update["cause_candidates"][0]["level"], "suspected")
+        del finding["counter_ids"]
+
+        result["observations"].pop()
+        update = decode(self.request(path))["analysis_update"]
+        self.assertEqual(update["status"], "inconclusive")
+        self.assertEqual(update["cause_candidates"], [])
+        result["stop_reason"] = "investigation_error"
+        self.assertEqual(decode(self.request(path)), initial)
+        result["stop_reason"] = "probes_exhausted"
+
+        result["source_report_id"] = "rpt-older001"
+        self.assertEqual(decode(self.request(path)), initial)
+        del result["source_report_id"]
+        self.assertEqual(decode(self.request(path)), initial)
+        result["source_report_id"] = report_id
+
+        initial["reports"][2]["report"]["root_cause"] = {"cause_id": "confirmed"}
+        self.assertEqual(decode(self.request(path)), initial)
+        initial["reports"][2]["report"]["root_cause"] = None
+        result["raise"] = True
+        self.assertEqual(decode(self.request(path)), initial)
+
     def test_investigation_requires_authorized_existing_incident(self) -> None:
         requested = []
         self.api = IncidentViewerHTTPAPI(
