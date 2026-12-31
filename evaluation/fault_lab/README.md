@@ -61,7 +61,12 @@ python tools/run_fault_lab_comparison.py --cases "$lab/cases.jsonl" --truth "$la
 
 The baseline counts matching symptoms per service. The request comparison
 uses the same observations and compares errors and service self time within
-each route. The memory variant uses prior reviews to break supported ties.
+each route. The memory variant searches prior reviews only when at least
+two supported services share a rank. By default the history contains unrelated
+services. Repeat with `--history-profile related` and a different output
+directory to give each lab service one error and one latency example.
+All candidates can match, so a lookup may leave a tie intact. Compare
+the lookup counts and service matches in `scores.json` alongside accuracy.
 The lab measures these ranking methods on a small controlled workload.
 It does not measure the full production alert pipeline or model inference.
 

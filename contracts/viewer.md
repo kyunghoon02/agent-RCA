@@ -121,6 +121,10 @@ state, attempt count, lease/claim/completion timestamp, worker ID, last error co
 오류율, 처리 시간 집계값을 담는다. 점수는 조사 우선순위에만 사용한다. 개별 요청과
 span 원문, 경로 이름은 공개하지 않는다.
 
+`cross_service.differential`은 요청 비교 수집 상태(`status`), HTTP 시도 수(`http_requests`),
+상대 추정 비용(`cost`)을 담는다. 실패로 실제 시도 수를 알 수 없으면 상한을 사용한다.
+표본 부족이나 예산 소진으로 비교를 생략해도 다른 조사 결과는 조회할 수 있다.
+
 - `findings`는 대상별 가설과 신뢰 단계, 직접 현상(`direct`) 또는 상위 가설(`upstream`),
   근거와 반증 ID, 추가로 필요한 지표를 담는다. `confirmed`는 해당 관측에만 적용된다.
 - `observations`는 근거 ID별 서비스, 대상, 신호, 출처, 시각, 관측값과 기준값을 담는다.
