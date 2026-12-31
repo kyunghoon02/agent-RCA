@@ -70,20 +70,37 @@ class FaultLabTests(unittest.TestCase):
                     self.check_request(request)
 
     def check_request(self, request):
-        self.assertLessEqual(set(request), {"route", "outcome", "duration_ms", "spans", "cache_hit"})
+        self.assertLessEqual(set(request), {
+            "route", "outcome", "duration_ms", "spans", "cache_hit", "topology_complete",
+        })
+        self.assertIs(request["topology_complete"], True)
         self.assertEqual(request["route"], "/checkout")
         self.assertIn(request["outcome"], {"ok", "error"})
         self.assertGreaterEqual(request["duration_ms"], 0)
         self.assertTrue(request["spans"])
+        *children, app = request["spans"]
+        self.assertEqual({span["span_id"] for span in request["spans"]},
+                         {f"s{index}" for index in range(1, len(request["spans"]) + 1)})
         for span in request["spans"]:
-            self.assertEqual(set(span), {"service", "duration_ms", "self_ms", "error"})
+            expected = {"service", "duration_ms", "self_ms", "error",
+                        "span_id", "parent_span_id", "start_ms"}
+            if span["service"] == "cache" and not span["error"]:
+                expected.add("cache_hit")
+                self.assertIsInstance(span["cache_hit"], bool)
+                if "cache_hit" in request:
+                    self.assertIs(span["cache_hit"], request["cache_hit"])
+            self.assertEqual(set(span), expected)
             self.assertGreaterEqual(span["self_ms"], 0)
             self.assertLessEqual(span["self_ms"], span["duration_ms"])
             self.assertIsInstance(span["error"], bool)
             if span["service"] != "app":
                 self.assertEqual(span["self_ms"], span["duration_ms"])
-        *children, app = request["spans"]
+                self.assertEqual(span["parent_span_id"], app["span_id"])
+                self.assertGreaterEqual(span["start_ms"], 0)
+                self.assertLessEqual(span["start_ms"] + span["duration_ms"], app["duration_ms"] + 0.002)
         self.assertEqual(app["service"], "app")
+        self.assertEqual(app["parent_span_id"], "")
+        self.assertEqual(app["start_ms"], 0)
         self.assertAlmostEqual(
             app["duration_ms"], app["self_ms"] + sum(span["duration_ms"] for span in children),
             delta=0.003,

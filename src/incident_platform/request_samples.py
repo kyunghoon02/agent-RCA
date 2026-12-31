@@ -34,6 +34,7 @@ class _Span:
     error: bool | None
     route: str | None = None
     outcome: str | None = None
+    cache_hit: bool | None = None
 
 
 def _attributes(raw: object, keys: set[str]) -> dict:
@@ -109,7 +110,7 @@ def _read_spans(payload, trace_id, scope, services, routes, entrypoint):
                     raise ValueError("invalid Tempo span interval")
                 parent = span.get("parentSpanId", "")
                 parent = _id(parent, 8) if parent != "" else ""
-                attrs = _attributes(span.get("attributes", []), {"http.route", *_HTTP_CODES})
+                attrs = _attributes(span.get("attributes", []), {"http.route", "cache.hit", *_HTTP_CODES})
                 error, outcome = _span_status(span, attrs)
                 template = attrs.get("http.route", {}).get("stringValue")
                 route = None
@@ -119,7 +120,9 @@ def _read_spans(payload, trace_id, scope, services, routes, entrypoint):
                     and isinstance(template, str)
                 ):
                     route = routes.get(template)
-                spans[span_id] = _Span(service, parent, start, end, error, route, outcome)
+                hit = attrs.get("cache.hit", {}).get("boolValue")
+                spans[span_id] = _Span(service, parent, start, end, error, route, outcome,
+                                       hit if type(hit) is bool else None)
     return spans, foreign
 
 
@@ -147,22 +150,27 @@ def _sample(payload, trace_id, scope, services, routes, entrypoint, first, last,
     for key, span in spans.items():
         children[span.parent].append(key)
     result = []
-    pending = [root_id]
+    pending = [(root_id, "")]
     seen = set()
     while pending:
-        key = pending.pop()
+        key, parent_id = pending.pop()
         span = spans[key]
         if key in seen or not first <= span.start < span.end <= last:
             return None
         seen.add(key)
+        span_id = f"s{len(seen)}"
         row = {"service": span.service, "duration_ms": (span.end - span.start) / 1e6,
-               "error": span.error}
+               "error": span.error, "span_id": span_id, "parent_span_id": parent_id,
+               "start_ms": (span.start - root.start) / 1e6}
+        if span.cache_hit is not None:
+            row["cache_hit"] = span.cache_hit
         if not foreign:
             row["self_ms"] = _self_ns(span, [spans[child] for child in children[key]]) / 1e6
         result.append(row)
-        pending.extend(reversed(children[key]))
+        pending.extend((child, span_id) for child in reversed(children[key]))
+    topology_complete = not foreign and not root.parent and len(seen) == len(spans)
     return {"outcome": expected, "route": root.route, "duration_ms": (root.end - root.start) / 1e6,
-            "spans": result}
+            "spans": result, "topology_complete": topology_complete}
 
 
 class _CountingTransport(BoundedJSONTransport):

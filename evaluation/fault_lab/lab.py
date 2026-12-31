@@ -114,10 +114,19 @@ class Application:
     def handle(self, index):
         spans = []
         timings = []
+        current_span_id = ""
+        span_count = 0
+        root_start = 0
 
-        def measure(service, operation):
+        def measure(service, operation, *, cache_lookup=False):
+            nonlocal current_span_id, span_count, root_start
+            parent_id = current_span_id
+            span_count += 1
+            span_id = current_span_id = f"s{span_count}"
             child_offset = len(timings)
             started = clock_ms()
+            if not parent_id:
+                root_start = started
             failed = True
             try:
                 result = operation()
@@ -127,12 +136,19 @@ class Application:
                 duration = clock_ms() - started
                 child_time = sum(timings[child_offset:])
                 timings[child_offset:] = [duration]
-                spans.append({
+                current_span_id = parent_id
+                span = {
                     "service": service,
+                    "span_id": span_id,
+                    "parent_span_id": parent_id,
+                    "start_ms": round(started - root_start, 3),
                     "duration_ms": round(duration, 3),
                     "self_ms": round(max(0, duration - child_time), 3),
                     "error": failed,
-                })
+                }
+                if cache_lookup and not failed and type(result) is bool:
+                    span["cache_hit"] = result
+                spans.append(span)
 
         def checkout():
             if self.mode == "exception":
@@ -151,7 +167,7 @@ class Application:
                     future.result(timeout=WAIT_LIMIT)
                 finally:
                     future.cancel()
-            hit = measure("cache", self.cached_product)
+            hit = measure("cache", self.cached_product, cache_lookup=True)
             self.database(measure)
             if not hit:
                 # Simulate the cost of rebuilding a checkout response after a miss.
@@ -161,10 +177,12 @@ class Application:
 
         try:
             hit = measure("app", checkout)
-            return 200, {"outcome": "ok", "route": ROUTE, "spans": spans, "cache_hit": hit}
+            return 200, {"outcome": "ok", "route": ROUTE, "spans": spans,
+                         "topology_complete": True, "cache_hit": hit}
         except (RuntimeError, ValueError, MemoryError, TimeoutError, queue.Empty,
                 psycopg.Error, redis.RedisError, OSError):
-            return 503, {"outcome": "error", "route": ROUTE, "spans": spans}
+            return 503, {"outcome": "error", "route": ROUTE, "spans": spans,
+                         "topology_complete": True}
 
 
 class Handler(BaseHTTPRequestHandler):

@@ -183,12 +183,14 @@ class RequestSamplesTests(unittest.TestCase):
         self.assertEqual(len(result), 2)
         for sample, outcome in zip(result, ["error", "ok"]):
             self.assertEqual(sample, {
-                "outcome": outcome, "route": "order", "duration_ms": 100,
+                "outcome": outcome, "route": "order", "duration_ms": 100, "topology_complete": True,
                 "spans": [
                     {"service": "orders", "duration_ms": 100, "error": outcome == "error",
-                     "self_ms": 50},
-                    {"service": "db", "duration_ms": 40, "error": None, "self_ms": 40},
-                    {"service": "db", "duration_ms": 30, "error": None, "self_ms": 30},
+                     "self_ms": 50, "span_id": "s1", "parent_span_id": "", "start_ms": 0},
+                    {"service": "db", "duration_ms": 40, "error": None, "self_ms": 40,
+                     "span_id": "s2", "parent_span_id": "s1", "start_ms": 10},
+                    {"service": "db", "duration_ms": 30, "error": None, "self_ms": 30,
+                     "span_id": "s3", "parent_span_id": "s1", "start_ms": 30},
                 ],
             })
         self.assertEqual(len(self.requests), 4)
@@ -210,8 +212,26 @@ class RequestSamplesTests(unittest.TestCase):
             self.span(self.failed, 4, 10, 99, parentSpanId=self.root(self.failed)["spanId"]),
         ]))
         failed, _ = self.collect()
+        self.assertIs(failed["topology_complete"], False)
         self.assertEqual([span["service"] for span in failed["spans"]], ["orders", "db", "db"])
         self.assertTrue(all("self_ms" not in span for span in failed["spans"]))
+
+    def test_missing_parent_marks_topology_incomplete(self):
+        children = self.traces[self.failed]["batches"][1]["scopeSpans"][0]["spans"]
+        children[0]["parentSpanId"] = f"{99:016x}"
+        failed, _ = self.collect()
+        self.assertIs(failed["topology_complete"], False)
+        self.assertEqual([span["span_id"] for span in failed["spans"]], ["s1", "s2"])
+
+    def test_explicit_cache_hit_requires_a_bool(self):
+        batches = self.traces[self.failed]["batches"]
+        children = batches[1]["scopeSpans"][0]["spans"]
+        children[0]["attributes"] = [{"key": "cache.hit", "value": {"boolValue": False}}]
+        children[1]["attributes"] = [{"key": "cache.hit", "value": {"stringValue": "true"}}]
+        failed, _ = self.collect()
+        _, miss, untyped = failed["spans"]
+        self.assertIs(miss["cache_hit"], False)
+        self.assertNotIn("cache_hit", untyped)
 
     def test_invalid_entry_and_unpaired_routes(self):
         for mutation in (

@@ -70,6 +70,7 @@ def request_trace(trace_id, start_ns, failed, index, child_ms=30):
         "name": "reserve", "kind": 2, "status": {"code": 2 if failed else 1},
         "startTimeUnixNano": str(start_ns + 10_000_000),
         "endTimeUnixNano": str(start_ns + (child_ms + 10) * 1_000_000),
+        "attributes": [{"key": "cache.hit", "value": {"boolValue": not failed}}],
     }
     return [resource_span(SERVICES[0], root), resource_span(SERVICES[1], child)]
 
@@ -188,10 +189,13 @@ class TempoRequestWireTests(unittest.TestCase):
         for sample in samples:
             self.assertEqual(sample["route"], "order")
             self.assertEqual(sample["duration_ms"], 100)
+            self.assertIs(sample["topology_complete"], True)
             failed = sample["outcome"] == "error"
             self.assertEqual(sample["spans"], [
-                {"service": "orders", "duration_ms": 100, "self_ms": 70, "error": failed},
-                {"service": "inventory", "duration_ms": 30, "self_ms": 30, "error": failed},
+                {"service": "orders", "duration_ms": 100, "self_ms": 70, "error": failed,
+                 "span_id": "s1", "parent_span_id": "", "start_ms": 0},
+                {"service": "inventory", "duration_ms": 30, "self_ms": 30, "error": failed,
+                 "span_id": "s2", "parent_span_id": "s1", "start_ms": 10, "cache_hit": not failed},
             ])
         result = compare_requests(samples, services=SERVICES, min_samples=PER_OUTCOME)
         for service in SERVICES:
