@@ -1,0 +1,22 @@
+{
+  "cluster_id": "dev-krca",
+  "namespace": "online-boutique",
+  "environment": "dev",
+  "discovery": {"enabled": true},
+  "open_signals": {
+    "checkoutservice": {
+      "cache_hit_ratio": {"kind": "metric", "alias": "cache_hit_ratio"},
+      "cache_expirations": {"kind": "metric", "alias": "cache_expirations"},
+      "service_request_rate": {"kind": "metric", "alias": "request_rate"},
+      "db_reads": {"kind": "metric", "alias": "db_reads"},
+      "cache_miss_logs": {"kind": "log", "alias": "cache_miss_logs"},
+      "span_delay_ms": {"kind": "trace", "alias": "span_delay_ms"}
+    }
+  },
+  "services": {
+    "checkoutservice": [
+      {"kind": "function", "subject": "place-order", "signal": "duration_ms"},
+      {"kind": "metric", "subject": "checkout-cache", "signal": "cache_hit_ratio"}
+    ]
+  }
+}
