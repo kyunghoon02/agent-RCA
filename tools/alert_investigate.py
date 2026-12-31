@@ -10,6 +10,7 @@ if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
+from tools.build_alert_queries import make_query
 from tools.fault_lab_agent_mcp import analyze, service_metrics
 from tools.fault_lab_mcp import project_request
 from tools.score_fault_lab import jsonl
@@ -80,6 +81,7 @@ def main(argv=None):
     parser.add_argument("--case", required=True, help="Public case ID or 'all' for a compact JSON array.")
     parser.add_argument("--tool", required=True, choices=TOOLS)
     parser.add_argument("--service", help="Filter observations or inspect a service in Agent-RCA.")
+    parser.add_argument("--guidance", action="store_true", help="Include guidance from public evidence in RCA and memory modes.")
     args = parser.parse_args(argv)
 
     started = perf_counter()
@@ -92,13 +94,17 @@ def main(argv=None):
             raise ValueError("tool unavailable")
         if args.tool == "memory" and args.mode not in MEMORY_MODES:
             raise ValueError("tool unavailable")
+        if args.guidance and args.mode == "monitoring":
+            raise ValueError("guidance unavailable")
         public = args.root / "public"
         cases = case_rows(public / "cases.jsonl")
         selected = list(cases) if batch else [args.case] if args.case in cases else []
         if not batch and not selected:
             raise ValueError("unknown case")
         alerts = case_rows(public / "alerts.jsonl")
-        observations = case_rows(public / "observations.jsonl") if args.tool in RAW_TOOLS else {}
+        observations = (
+            case_rows(public / "observations.jsonl") if args.tool in RAW_TOOLS or args.guidance else {}
+        )
         retrieval = (
             case_rows(args.root / "retrieval.jsonl", method=args.mode) if args.tool == "memory" else {}
         )
@@ -111,9 +117,15 @@ def main(argv=None):
                 args.tool, cases[case_id], observations.get(case_id, {}), retrieval.get(case_id, {}),
                 args.service, batch,
             )
-            results.append({"case_id": case_id, "alert": alert, args.tool: result})
+            record = {"case_id": case_id, "alert": alert, args.tool: result}
+            if args.guidance:
+                from incident_platform.common_guidance import suggest
+
+                text, _ = make_query(cases[case_id], alert, observations[case_id])
+                record["guidance"] = suggest(text)
+            results.append(record)
         stdout = json.dumps(results if batch else results[0], separators=(",", ":"))
-    except (OSError, ValueError, KeyError, TypeError):
+    except (OSError, ValueError, KeyError, TypeError, ImportError):
         error = "tool unavailable, unknown case ID, or invalid investigation input"
 
     audit = {
