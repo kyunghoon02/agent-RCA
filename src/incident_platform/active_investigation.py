@@ -14,6 +14,7 @@ from threading import Thread
 from typing import TYPE_CHECKING
 
 from .hypothesis_discrimination import choose_discriminating_probe
+from .model_crosscheck import HypothesisCrosscheck
 from .probe_priority import ProbePriority
 
 if TYPE_CHECKING:
@@ -173,6 +174,10 @@ def investigate(
     competing explanation or conflicting evidence. Accepted model plans and
     reserved open checks retain precedence.
 
+    An accepted registered model hypothesis is collected blind to the engine
+    assessment. Conflicting candidates receive scoped follow-up checks within
+    the same budget. The result includes their model_crosscheck decision.
+
     Set priority_config.enabled to True to enable ranking. Optional costs maps
     catalog keys to positive estimates in common, caller-selected units.
     default_cost is 1, and max_total_cost is an optional nonnegative estimate cap.
@@ -212,6 +217,7 @@ def investigate(
     rounds = 0
     had_error = False
     independent_of = None
+    crosscheck = None
     stop_reason = "probes_exhausted"
     proposals = []
     pending_checks = []
@@ -244,20 +250,21 @@ def investigate(
                     pending_checks = [check["key"] for check in proposal["checks"]]
                     open_method = "fallback"
                     break
-        if not pending_checks and planner is not None and independent_of is None:
+        if (
+            not pending_checks and planner is not None
+            and independent_of is None and crosscheck is None
+        ):
+            # Keep legacy planner fields while withholding the engine assessment
+            # and prior observations from the independent proposal.
             state = {
-                "remaining_keys": list(eligible),
-                "findings": [
-                    {field: finding.get(field) for field in
-                     ("family", "subject", "level", "missing_signals")}
-                    for finding in findings
-                ],
+                "remaining_keys": sorted(eligible) if by_id and priority is not None else list(eligible),
+                "findings": [],
                 "rounds": rounds,
                 "remaining_budget": max_probes - rounds,
                 "signal_hints": dict(signal_hints or {}),
-                "direction_hints": _direction_hints(by_id.values()),
+                "direction_hints": {},
             }
-            if priority is not None:
+            if priority is not None and not by_id:
                 state["probe_priorities"] = {key: ranking[key] for key in eligible}
             try:
                 plan = _bounded_call(planner, deadline, state)
@@ -289,6 +296,10 @@ def investigate(
             break
 
         discriminator = None
+        crosscheck_key = (
+            crosscheck.next_probe(eligible, findings)
+            if crosscheck is not None and not pending_checks else None
+        )
         if pending_checks:
             if priority is not None and len(pending_checks) == len(proposals[-1]["checks"]):
                 priority.admit_open(proposals[-1])
@@ -299,7 +310,12 @@ def investigate(
             family, key = selected
             method = "model"
             independent_of = key.partition(":")[0]
+            crosscheck = HypothesisCrosscheck(independent_of, family)
             reason = "model_selection"
+        elif crosscheck_key is not None:
+            family, key, method = None, crosscheck_key, "fallback"
+            independent_of = None
+            reason = "model_crosscheck"
         else:
             family = None
             method = "fallback"
@@ -330,7 +346,9 @@ def investigate(
         if priority is not None:
             started = time.monotonic()
             priority.spent += priority.cost(key)
+        new_ids = ()
         try:
+            previous_ids = by_id.keys()
             rows = _validated_rows(
                 _bounded_call(catalog[key], deadline), key, service, start, end
             )
@@ -341,6 +359,8 @@ def investigate(
                     raise ValueError("conflicting observations share an evidence ID")
                 batch[evidence_id] = dict(row)
             by_id = batch
+            if crosscheck_key is not None:
+                new_ids = by_id.keys() - previous_ids
             outcome = "missing"
             if rows:
                 probe_keys.append(key)
@@ -351,6 +371,9 @@ def investigate(
         step = {"family": family, "key": key, "method": method, "outcome": outcome}
         if discriminator is not None:
             step.update(decision_reason=reason, discrimination=discriminator.rationale)
+        if crosscheck_key is not None:
+            step["decision_reason"] = reason
+            crosscheck.record_check(key, new_ids)
         if priority is not None:
             step.update(ranking[key], decision_reason=reason,
                         measured_probe_elapsed_seconds=time.monotonic() - started)
@@ -364,6 +387,8 @@ def investigate(
         except Exception:
             had_error = True
             findings = []
+        if crosscheck is not None:
+            crosscheck.observe(findings)
         if time.monotonic() >= deadline:
             stop_reason = "time_budget"
             break
@@ -390,6 +415,13 @@ def investigate(
             # Optional open assessment must not discard the registered findings.
             pass
 
+    crosscheck_result = None
+    if crosscheck is not None:
+        crosscheck_result = crosscheck.result(
+            findings, incomplete=had_error or stop_reason == "time_budget",
+        )
+        findings = crosscheck.apply_hold(findings, crosscheck_result)
+
     if had_error or stop_reason == "time_budget":
         findings = [
             {
@@ -413,6 +445,8 @@ def investigate(
     }
     if priority is not None:
         result["measurement"] = {"incident_started_at": start.isoformat()}
+    if crosscheck_result is not None:
+        result["model_crosscheck"] = crosscheck_result
     if priority is not None and learned_priority is not None:
         result["priority_learning"] = {
             "reviewed_cases": learned_priority.reviewed_cases,
