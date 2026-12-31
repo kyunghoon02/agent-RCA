@@ -9,6 +9,7 @@ observations. Each observation is an object under its tool name. Metrics use
 services[name] fields request_rate, error_rate and latency_ms. Run a metrics
 inspection to obtain the ranking in rca or memory mode. Memory and active
 require the separate live_lab.history lookup to be prepared.
+Alerts include the static deployment catalog shared by all study modes.
 Memory refreshes at the first matching audit prefix with at least two distinct
 usable tool reads. Active refreshes when observed signals can match history and
 the investigator can still probe.
@@ -39,6 +40,25 @@ SIGNALS = {"logs": "error_count", "traces": "error_rate",
            "locks": "lock_wait_ms", "pods": "unavailable"}
 TOOLS = ("metrics", *SIGNALS)
 
+# Keep these names aligned with compose.yaml, observability.yaml and
+# k8s/workloads.yaml. Internal operation ownership comes from app/main.py.
+OBSERVABILITY_SERVICES = ("prometheus", "tempo", "loki")
+DISTRIBUTED_SERVICES = ("gateway", "orders", "profile", "db", "cache")
+DEPLOYMENT_CATALOG = {
+    "mono": {
+        "services": ("monolith", "db", *OBSERVABILITY_SERVICES),
+        "internal_operations": {"profile": "monolith"},
+    },
+    "msa": {
+        "services": (*DISTRIBUTED_SERVICES, *OBSERVABILITY_SERVICES),
+        "internal_operations": {},
+    },
+    "k8s": {
+        "services": (*DISTRIBUTED_SERVICES, *OBSERVABILITY_SERVICES),
+        "internal_operations": {},
+    },
+}
+
 
 class StudyError(Exception):
     pass
@@ -56,7 +76,8 @@ def _cases(root):
             case_id = case["case_id"]
             if not isinstance(case_id, str) or not case_id or case_id in cases:
                 raise StudyError("case IDs must be unique nonempty strings")
-            if case["environment"] not in ("mono", "msa", "k8s"):
+            environment = case["environment"]
+            if not isinstance(environment, str) or environment not in DEPLOYMENT_CATALOG:
                 raise StudyError("unknown case environment")
             case["alert"] = {key: case["alert"][key] for key in ALERT_FIELDS}
             cases[case_id] = case
@@ -460,7 +481,11 @@ def main(argv=None):
         cases = _cases(args.root)
         if args.command == "alerts":
             for case_id, case in cases.items():
-                print(encode({"case_id": case_id, "alert": case["alert"]}))
+                print(encode({
+                    "case_id": case_id,
+                    "alert": case["alert"],
+                    "deployment_catalog": DEPLOYMENT_CATALOG[case["environment"]],
+                }))
         elif args.case not in cases:
             raise StudyError("unknown case ID")
         elif args.command == "_serve":

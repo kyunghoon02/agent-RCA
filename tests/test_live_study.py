@@ -49,8 +49,33 @@ class StudyTest(TestCase):
         )
 
     def test_alerts_are_allowlisted(self):
+        cases_file = self.root / "cases.jsonl"
+        case = json.loads(cases_file.read_text(encoding="utf-8"))
+        environments = ("mono", "msa", "k8s")
+        cases = [
+            {**case, "case_id": f"opaque-{index}", "environment": environment}
+            for index, environment in enumerate(environments)
+        ]
+        cases_file.write_text(
+            "".join(json.dumps(row) + "\n" for row in cases), encoding="utf-8",
+        )
         response = self.cli("alerts")
-        self.assertEqual(json.loads(response.stdout), {"case_id": "opaque-id", "alert": ALERT})
+        distributed = {
+            "services": ["gateway", "orders", "profile", "db", "cache",
+                         "prometheus", "tempo", "loki"],
+            "internal_operations": {},
+        }
+        monolith = {
+            "services": ["monolith", "db", "prometheus", "tempo", "loki"],
+            "internal_operations": {"profile": "monolith"},
+        }
+        self.assertEqual(
+            [json.loads(line) for line in response.stdout.splitlines()],
+            [
+                {"case_id": row["case_id"], "alert": ALERT, "deployment_catalog": catalog}
+                for row, catalog in zip(cases, (monolith, distributed, distributed))
+            ],
+        )
         self.assertFalse((self.root / "audit.sqlite3").exists())
 
     def test_mcp_calls_only_return_selected_payload_and_charge_per_mode(self):
