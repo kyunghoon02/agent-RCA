@@ -44,10 +44,10 @@ class AlertGradeTests(unittest.TestCase):
         return [json.loads(line) for line in
                 (self.root / name).read_text(encoding="utf-8").splitlines()]
 
-    def run_cli(self, command):
+    def run_cli(self, command, *flags):
         return subprocess.run(
             [sys.executable, str(Path(alert_grade.__file__).resolve()), command,
-             "--root", str(self.root)],
+             "--root", str(self.root), *flags],
             capture_output=True, text=True, encoding="utf-8", check=False,
         )
 
@@ -84,6 +84,58 @@ class AlertGradeTests(unittest.TestCase):
             "correct": dict.fromkeys(alert_grade.FIELDS, 1) | {"cause": 0},
             "abstentions": 0, "wrong_confirmed_causes": 2, "control_false_positives": 1,
         })
+
+    def write_guided_predictions(self):
+        for mode in ("existing", "rag"):
+            self.write(f"pred/{mode}.jsonl", self.predictions)
+        self.write("pred/guided.jsonl", [
+            dict(self.predictions[0], confidence="abstain"), self.predictions[1],
+        ])
+
+    def test_guided_roundtrip(self):
+        self.write_guided_predictions()
+        prepared = self.run_cli("prepare", "--guided")
+        self.assertEqual(prepared.returncode, 0, prepared.stderr)
+        groups = self.read("grading.jsonl")
+        self.assertEqual([group["truth"] for group in groups], self.cases)
+        self.assertEqual([len(group["answers"]) for group in groups], [4, 4])
+        self.write("grades.jsonl", [
+            {"id": answer["id"], **dict.fromkeys(alert_grade.FIELDS, False)}
+            for group in groups for answer in group["answers"]
+        ])
+        summarized = self.run_cli("summarize", "--guided")
+        self.assertEqual(summarized.returncode, 0, summarized.stderr)
+        summary = json.loads(summarized.stdout)
+        self.assertEqual(set(summary), {"monitoring", "existing", "rag", "guided"})
+        self.assertEqual(summary["guided"]["abstentions"], 2)
+        self.assertEqual(summary["guided"]["positive_abstentions"], 1)
+        self.assertEqual(summary["existing"]["positive_abstentions"], 0)
+        self.assertEqual(summary["guided"]["confirmed"], 0)
+        self.assertEqual(summary["monitoring"]["confirmed"], 2)
+        self.assertEqual(summary["monitoring"]["wrong_confirmed_causes"], 2)
+        self.assertEqual(self.run_cli("summarize").returncode, 2)
+
+    def test_guided_rejects_incomplete_predictions_and_incomplete_or_mixed_map(self):
+        self.write_guided_predictions()
+        self.write("pred/guided.jsonl", self.predictions[:1])
+        prepared = self.run_cli("prepare", "--guided")
+        self.assertEqual(prepared.returncode, 2)
+        self.assertIn("missing IDs", prepared.stderr)
+        self.assertFalse((self.root / "grading.jsonl").exists())
+
+        self.write_guided_predictions()
+        alert_grade.prepare(self.root, guided=True)
+        path = "private/grading-map.jsonl"
+        mapping = self.read(path)
+        for rows, message in (
+            (mapping[:-1], "missing IDs"),
+            ([*mapping, dict(mapping[-1], id="legacy", mode="rca")], "invalid 'mode'"),
+        ):
+            with self.subTest(message=message):
+                self.write(path, rows)
+                result = self.run_cli("summarize", "--guided")
+                self.assertEqual(result.returncode, 2)
+                self.assertIn(message, result.stderr)
 
     def test_prepare_rejects_invalid_predictions_before_writing(self):
         for rows, message in (

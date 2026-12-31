@@ -13,6 +13,9 @@ Correct field counts use positive cases (nonempty truth services). A control
 false positive means the prediction named a service. Abstentions and wrong
 confirmed causes are counted across all cases, using confidence and the
 grader's cause boolean.
+Pass --guided to both commands to use monitoring, existing, rag, and guided.
+In that mode the summary also reports positive_abstentions (positive cases
+only) and confirmed (all cases).
 Both commands exit 2 on invalid input. All files use UTF-8 JSON Lines.
 """
 
@@ -24,6 +27,7 @@ import uuid
 
 
 MODES = ("monitoring", "rca", "keyword", "vector", "hybrid")
+GUIDED_MODES = ("monitoring", "existing", "rag", "guided")
 FIELDS = ("service", "function", "mechanism", "cause", "recovery")
 CONFIDENCES = ("confirmed", "suspected", "abstain")
 
@@ -41,7 +45,7 @@ PREDICTION_SCHEMA = {
 }
 GRADE_SCHEMA = {"id": str, **dict.fromkeys(FIELDS, bool)}
 MAP_SCHEMA = {
-    "id": str, "case_id": str, "mode": MODES.__contains__,
+    "id": str, "case_id": str, "mode": str,
     "positive": bool, "service": str, "confidence": CONFIDENCES.__contains__,
 }
 
@@ -94,10 +98,11 @@ def write_rows(path, rows):
             target.write(json.dumps(row, ensure_ascii=False) + "\n")
 
 
-def prepare(root):
+def prepare(root, *, guided=False):
     truth = read_rows(root / "private" / "truth.jsonl", TRUTH_SCHEMA, "case_id")
     predictions = {}
-    for mode in MODES:
+    modes = GUIDED_MODES if guided else MODES
+    for mode in modes:
         path = root / "pred" / f"{mode}.jsonl"
         predictions[mode] = read_rows(path, PREDICTION_SCHEMA, "case_id")
         require_same_keys(path, predictions[mode].keys(), truth.keys())
@@ -126,9 +131,11 @@ def prepare(root):
     write_rows(root / "grading.jsonl", groups)
 
 
-def summarize(root):
+def summarize(root, *, guided=False):
+    selected_modes = GUIDED_MODES if guided else MODES
+    expected_modes = set(selected_modes)
     path = root / "private" / "grading-map.jsonl"
-    mapping = read_rows(path, MAP_SCHEMA, "id")
+    mapping = read_rows(path, {**MAP_SCHEMA, "mode": expected_modes.__contains__}, "id")
     case_modes = {}
     for row in mapping.values():
         modes = case_modes.setdefault(row["case_id"], {})
@@ -136,7 +143,7 @@ def summarize(root):
             raise ValueError(f"{path}: duplicate mode {row['mode']!r} for case {row['case_id']!r}")
         modes[row["mode"]] = row["positive"]
     for case_id, modes in case_modes.items():
-        require_same_keys(f"{path}: case {case_id!r}", modes.keys(), set(MODES))
+        require_same_keys(f"{path}: case {case_id!r}", modes.keys(), expected_modes)
         if len(set(modes.values())) != 1:
             raise ValueError(f"{path}: inconsistent positive status for case {case_id!r}")
 
@@ -151,8 +158,9 @@ def summarize(root):
             "abstentions": 0,
             "wrong_confirmed_causes": 0,
             "control_false_positives": 0,
+            **({"positive_abstentions": 0, "confirmed": 0} if guided else {}),
         }
-        for mode in MODES
+        for mode in selected_modes
     }
     for answer_id, row in mapping.items():
         stats = summary[row["mode"]]
@@ -166,6 +174,9 @@ def summarize(root):
             stats["control_false_positives"] += bool(row["service"])
         stats["abstentions"] += row["confidence"] == "abstain"
         stats["wrong_confirmed_causes"] += row["confidence"] == "confirmed" and not grade["cause"]
+        if guided:
+            stats["positive_abstentions"] += row["positive"] and row["confidence"] == "abstain"
+            stats["confirmed"] += row["confidence"] == "confirmed"
     return summary
 
 
@@ -178,12 +189,13 @@ def main(argv=None):
     ):
         command = commands.add_parser(name, help=help_text)
         command.add_argument("--root", required=True, type=Path)
+        command.add_argument("--guided", action="store_true", help="Use the four guided evaluation modes")
     args = parser.parse_args(argv)
     try:
         if args.command == "prepare":
-            prepare(args.root)
+            prepare(args.root, guided=args.guided)
         else:
-            print(json.dumps(summarize(args.root), indent=2))
+            print(json.dumps(summarize(args.root, guided=args.guided), indent=2))
     except (OSError, ValueError) as error:
         parser.error(str(error))
     return 0
