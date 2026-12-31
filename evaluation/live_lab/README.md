@@ -4,6 +4,7 @@ Run from the repository root with Python 3.12, the repository dependencies,
 Docker Desktop and free loopback ports 18100, 18110, 18118, 18120, 18132,
 18133 and 18190. Use a disposable local engine. The lab uses fixed development
 credentials, recreates services and deliberately blocks a database row.
+The expanded MSA run also stops and restarts the lab Redis container.
 Never point it at a shared environment.
 
 ## Collect a run
@@ -24,6 +25,17 @@ python -m evaluation.live_lab.history prepare
 docker @stack --profile $profileName up --wait -d
 python -m evaluation.live_lab.run --environment $profileName --output $root --duration 32 --live-active
 docker @stack --profile $profileName down -v
+```
+
+To vary traffic and delay, replace the collection command above with
+the following while the `msa` profile is running. Use a fresh directory.
+The seed fixes trial order and requested intensities. Actual response times
+depend on the host. Each repeat includes normal, low and high traffic
+controls, a row lock, a delayed profile request, both faults together,
+and a cache outage. The monolith and Kubernetes omit the cache outage.
+
+```powershell
+python -m evaluation.live_lab.run --environment msa --output $root --expanded --repeats 2 --seed 7319 --duration 28 --live-active
 ```
 
 For Kubernetes, follow the [kind instructions](k8s/README.md). With the
@@ -60,9 +72,14 @@ Each case and mode has four observation calls in total, including the
 examples above. Available sources are metrics, logs, traces, locks and
 Kubernetes pods. Metrics enable the RCA ranking, which uses relative
 service latency as a proxy. This snapshot has no time-series correlation
-or inferred call graph. Memory searches approved synthetic incidents
-using alert symptoms. Historical matches are references. The active
-investigator chooses probes within the budget.
+or inferred call graph. A checkout alert alone returns no history.
+Memory looks for specific signals such as a lock wait or a profile timeout
+in observations already retrieved. It restricts results to reviewed examples
+in the same environment and service. A matching signal is required even for
+vector hits. Local Ollama and pgvector help rank matches when available,
+with keyword search as a fallback. The synthetic signal catalog is specific
+to this lab. Historical matches can suggest the next tool but cannot establish
+the cause. An empty result leaves the remaining investigation budget intact.
 
 Save one prediction per case in `pred/{mode}.jsonl` using the schema in
 [alert_grade.py](../../tools/alert_grade.py). Give a separate grader only
