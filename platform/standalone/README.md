@@ -410,6 +410,17 @@ Viewer의 추가 조사 패널에서 알림 진입점과 실제 조사 대상을
 저장된 결과의 `priority_learning`에서 활용한 사례 수와 가중치를 적용한 조회 항목 수,
 실제 조회 횟수와 성공 횟수, 추정 비용과 조회 소요 시간을 확인할 수 있다.
 
+이력은 같은 증상의 과거 사례로 제한한다. 반복적으로 잘못된 가설을 지지한 조회,
+결과를 자주 수집하지 못한 신호, 복구 검증에 실패한 단일 조치를 구분해 가중치를 조정한다.
+학습 전후의 순서를 비교하려면 검토 이력을 기준일 전후로 분리한다.
+아래 명령은 `scope`, `training`, `holdout`이 있는 JSON 파일을 읽는다.
+각 평가 사례의 `catalog`에는 당시 조회할 수 있던 항목만 넣는다.
+
+```powershell
+$env:PYTHONPATH = 'src'
+python -m incident_platform.evaluate_review_priority cases.json --cutoff 2026-12-01T00:00:00Z --as-of 2026-12-31T00:00:00Z
+```
+
 ### 로그와 트레이스 직접 조회
 
 [설정 예시](../../config/examples/deep-probes.json)의 `deep_probes`를 기존 조사 JSON에
@@ -495,6 +506,12 @@ python tools/build_route_baselines.py --input history.jsonl --output checkout-ba
 표본이 부족한 경로는 설정한 고정 임계값을 쓴다. 동적 기준선을 사용해도 고정 목표와의
 비교는 별도로 남긴다. 표본으로 뽑은 트레이스만으로 전체 요청의 목표 달성률을 계산할 수는 없다.
 
+주기적으로 기준선을 다시 만들려면 위 명령의 `--start`와 `--end` 대신
+`--refresh-days 28`을 지정한다. 실행할 때마다 마지막 UTC 정각 전 28일을 집계한다.
+실행 주기는 운영 환경의 스케줄러에서 설정한다. 과거 행의 `requests_per_second`와
+현재 `route_baselines.route_rps`의 경로별 초당 요청 수가 있으면 1, 10, 100을
+경계로 같은 트래픽 구간을 먼저 찾는다. 표본이 적으면 해당 시간대 전체를 사용한다.
+
 `segments`를 켜면 같은 경로에서 버전, 리전, DB 인스턴스, 외부 의존성, 캐시 적중 여부,
 DB 호출 횟수에 따라 오류나 지연이 집중되는지 비교한다. 각 집단에 최소 5건이 필요하다.
 여러 특성을 동시에 검사할 때는 Fisher 정확 검정에 Holm 보정을 적용한다.
@@ -519,6 +536,21 @@ DB 호출 횟수에 따라 오류나 지연이 집중되는지 비교한다. 각
 `lookback_seconds`는 조사 시작 전 배포를 얼마나 거슬러 찾을지 정한다.
 기본값은 0초, 예시는 30분, 상한은 24시간이다. 관측 구간은 늘어나지 않는다.
 배포 전후 SHA와 변경 줄이 관측된 함수에 겹쳐도 해당 배포를 장애 원인으로 확정하지 않는다.
+
+실행 기록을 함께 비교하려면 서비스 설정에 `"runtime_metadata_env": "KRCA_CHECKOUT_METADATA"`를
+추가하고 워커 환경변수에 UTF-8 JSON 배열 파일의 절대 경로를 지정한다.
+최대 256건, 256 KiB까지 허용한다. 환경·클러스터·네임스페이스·서비스와
+`at`, `evidence_id`, `subject`가 기존 관측과 일치해야 한다.
+`functions`에 등록한 파일과 함수, `operations` 목록에 있는 연산만 사용한다.
+
+```json
+[{"environment":"lab","cluster_id":"local","namespace":"shop","service":"checkout","at":"2026-12-01T10:00:00Z","evidence_id":"span-1","subject":"runtime","trace_operation":"checkout.place","stack_frame":{"file":"orders.py","function":"place_order"},"sql_call_counts":{"calls":6,"requests":2,"baseline_calls":2,"baseline_requests":2}}]
+```
+
+같은 연산의 요청당 SQL 호출 수가 늘고 변경된 Python 반복문과 실행 기록이 겹치면
+`n-plus-one-loop` 가설을 제시한다. 설정과 기능 플래그는 `revisions`에 등록한
+키의 변경 기록과 이후 실행 버전을 대조한다. 원본 SQL이나 설정값을 넣지 말고
+리비전 ID만 제공한다. GitHub와 GitLab 저장소는 로컬에 있는 커밋을 사용한다.
 
 ### 미등록 원인 조사
 
