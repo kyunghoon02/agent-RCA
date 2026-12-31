@@ -28,7 +28,8 @@ class ComparisonTest(unittest.TestCase):
         steps = []
 
         @contextmanager
-        def history():
+        def history(profile):
+            self.assertEqual(profile, "irrelevant")
             steps.append("freeze")
             yield "ephemeral-reader-dsn"
             steps.append("cleanup")
@@ -40,7 +41,14 @@ class ComparisonTest(unittest.TestCase):
                 self.assertNotIn(self.truth, args)
                 self.assertEqual(env["FAULT_LAB_HISTORY_DSN"], "ephemeral-reader-dsn")
                 self.assertNotIn("PGSERVICE", env)
-                artifact.write_text('{"method": "agent_rca"}\n', encoding="utf-8")
+                dump_rows(artifact, [
+                    {"method": "agent_rca_memory", "external_calls": 1,
+                     "history_retrieved_services": ["db", "app"], "history_matched_services": ["db"]},
+                    {"method": "agent_rca_memory", "external_calls": 1,
+                     "history_retrieved_services": ["db"], "history_matched_services": []},
+                    {"method": "agent_rca_memory", "external_calls": 0,
+                     "history_retrieved_services": [], "history_matched_services": []},
+                ])
                 steps.append("predict")
                 return
 
@@ -63,10 +71,13 @@ class ComparisonTest(unittest.TestCase):
         score = json.loads((self.output / "scores.json").read_text(encoding="utf-8"))
         self.assertEqual(score["case_count"], 1)
         self.assertEqual(score["comparison"]["history"]["record_count"], len(runner.HISTORY))
+        self.assertEqual(score["comparison"]["history"]["lookup_count"], 2)
+        self.assertEqual(score["comparison"]["history"]["retrieved_cases_by_service"], {"db": 2, "app": 1})
+        self.assertEqual(score["comparison"]["history"]["matched_cases_by_service"], {"db": 1})
 
     def test_failed_analysis_skips_scoring_and_discards_partial_predictions(self):
         @contextmanager
-        def history():
+        def history(_profile):
             yield "ephemeral-reader-dsn"
 
         def fail(script, args, artifact, env):
@@ -95,20 +106,20 @@ class ComparisonTest(unittest.TestCase):
 @unittest.skipUnless(os.environ.get("FAULT_LAB_COMPARISON_DOCKER") == "1",
                      "set FAULT_LAB_COMPARISON_DOCKER=1 to run with disposable local pgvector")
 class DockerComparisonTest(unittest.TestCase):
-    def test_cli_scores_three_methods_using_real_frozen_history(self):
+    def test_cli_compares_both_profiles_using_real_frozen_history(self):
         def request(outcome):
             return {
                 "outcome": outcome, "duration_ms": 50, "route": "/fixture",
                 "spans": [
                     {"service": service, "duration_ms": 20, "self_ms": 10,
                      "error": outcome == "error"}
-                    for service in ("gateway", "notification")
+                    for service in ("app", "db")
                 ],
             }
 
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            cases, truth, output = root / "cases.jsonl", root / "truth.jsonl", root / "out"
+            cases, truth = root / "cases.jsonl", root / "truth.jsonl"
             dump_rows(cases, [
                 {"case_id": "fixture-control", "requests": [request("ok")] * 5},
                 {"case_id": "fixture-affected",
@@ -116,26 +127,31 @@ class DockerComparisonTest(unittest.TestCase):
             ])
             dump_rows(truth, [
                 {"case_id": "fixture-control", "services": []},
-                {"case_id": "fixture-affected", "services": ["notification"]},
+                {"case_id": "fixture-affected", "services": ["app"]},
             ])
-            self.assertEqual(runner.main([
-                "--cases", str(cases), "--truth", str(truth), "--output-dir", str(output),
-                "--latency-threshold-ms", "150",
-            ]), 0)
-            predictions = [json.loads(line) for line in
-                           (output / "predictions.jsonl").read_text(encoding="utf-8").splitlines()]
-            report = json.loads((output / "scores.json").read_text(encoding="utf-8"))
-
-        self.assertEqual(len(predictions), 6)
-        by_method = {row["method"]: row for row in predictions if row["case_id"] == "fixture-affected"}
-        self.assertEqual(by_method["sli_baseline"]["ranked_services"], [["gateway", "notification"]])
-        self.assertEqual(by_method["agent_rca"]["ranked_services"], [["gateway", "notification"]])
-        self.assertEqual(by_method["agent_rca_memory"]["ranked_services"], [["notification"], ["gateway"]])
-        self.assertEqual(by_method["agent_rca_memory"]["external_calls"], 1)
-        self.assertTrue(all(row["elapsed_ms"] >= 0 for row in predictions))
-        self.assertEqual(report["latency_threshold_ms"], 150)
-        self.assertEqual(report["case_count"], 2)
-        memory_score = report["methods"]["agent_rca_memory"]
-        self.assertEqual(memory_score["top1_exact"], {"numerator": 1, "denominator": 1, "value": 1})
-        self.assertEqual(memory_score["measurements"]["external_calls"],
-                         {"mean": 0.5, "measured": 2, "denominator": 2})
+            for profile, matches in (("irrelevant", {}), ("related", {"app": 1, "db": 1})):
+                with self.subTest(profile=profile):
+                    output = root / profile
+                    self.assertEqual(runner.main([
+                        "--cases", str(cases), "--truth", str(truth), "--output-dir", str(output),
+                        "--latency-threshold-ms", "150", "--history-profile", profile,
+                    ]), 0)
+                    predictions = [json.loads(line) for line in
+                                   (output / "predictions.jsonl").read_text(encoding="utf-8").splitlines()]
+                    report = json.loads((output / "scores.json").read_text(encoding="utf-8"))
+                    self.assertEqual(len(predictions), 6)
+                    for row in predictions:
+                        affected = row["case_id"] == "fixture-affected"
+                        self.assertEqual(row["ranked_services"], [["app", "db"]] if affected else [])
+                        self.assertEqual(row["external_calls"], int(affected and row["method"] == "agent_rca_memory"))
+                        self.assertGreaterEqual(row["elapsed_ms"], 0)
+                    history = report["comparison"]["history"]
+                    self.assertEqual(history["profile"], profile)
+                    self.assertEqual(history["lookup_count"], 1)
+                    self.assertEqual(history["retrieved_cases_by_service"], matches)
+                    self.assertEqual(history["matched_cases_by_service"], matches)
+                    self.assertEqual(report["latency_threshold_ms"], 150)
+                    self.assertEqual(report["case_count"], 2)
+                    memory_score = report["methods"]["agent_rca_memory"]
+                    self.assertEqual(memory_score["measurements"]["external_calls"],
+                                     {"mean": 0.5, "measured": 2, "denominator": 2})

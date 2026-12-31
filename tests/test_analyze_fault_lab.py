@@ -8,6 +8,7 @@ import tempfile
 import unittest
 import uuid
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from incident_platform.incident_memory import PostgreSQLIncidentMemoryRepository
@@ -36,6 +37,47 @@ def run_cli(cases, *options):
         with contextlib.redirect_stdout(output):
             cli.main([str(path), *options])
     return [json.loads(line) for line in output.getvalue().splitlines()]
+
+
+def candidate(service, rank, status="supported"):
+    return {
+        "service": service, "rank": rank,
+        "ranking": {"status": status, "adjustments": [{"reason": "error_request_difference"}]},
+    }
+
+
+class MemoryRankingTest(unittest.TestCase):
+    def setUp(self):
+        self.memory = cli.ReviewedMemory("unused", "lab", "shop", None, [])
+
+    def test_no_lookup_without_two_supported_candidates_at_same_rank(self):
+        rows = [
+            candidate("app", 1), candidate("cache", 1, "neutral"),
+            candidate("db", 2), candidate("network", 3, "neutral"),
+        ]
+        with patch.object(self.memory.repository, "find_documents") as search:
+            self.assertEqual(self.memory.rank(rows), (
+                [["app", "cache"], ["db"], ["network"]], 0, [], [],
+            ))
+        search.assert_not_called()
+
+    def test_only_supported_ties_are_queried_and_split(self):
+        rows = [
+            candidate("app", 1), candidate("db", 1), candidate("cache", 1, "neutral"),
+            candidate("network", 4), candidate("proxy", 4), candidate("queue", 6),
+        ]
+        document = SimpleNamespace(
+            metadata={"past_incident": {"service": "db"}}, content="Request error",
+        )
+        with patch.object(
+            self.memory.repository, "find_documents", return_value=[document],
+        ) as search:
+            self.assertEqual(self.memory.rank(rows), (
+                [["cache", "db"], ["app"], ["network", "proxy"], ["queue"]],
+                1, ["db"], ["db"],
+            ))
+        search.assert_called_once()
+        self.assertEqual(search.call_args.args[0].services, ("app", "db", "network", "proxy"))
 
 
 class BlindPredictionsTest(unittest.TestCase):
@@ -154,6 +196,8 @@ class HistoryPredictionsTest(unittest.TestCase):
             self.assertEqual(rows[2]["ranked_services"], [["gateway"], ["checkout"]])
             self.assertEqual(rows[2]["method"], "agent_rca_memory")
             self.assertEqual(rows[2]["external_calls"], 1)
+            self.assertEqual(rows[2]["history_retrieved_services"], ["gateway"])
+            self.assertEqual(rows[2]["history_matched_services"], ["gateway"])
             self.assertEqual(rows[2]["confirmed_services"], [])
 
             repository.record({**historical, "incident_id": cases[0]["case_id"]})
