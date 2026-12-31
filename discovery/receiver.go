@@ -218,6 +218,18 @@ func extractSpan(span *trace.Span, service string) (observation, bool) {
 	if key.traceID == [16]byte{} || key.spanID == [8]byte{} || key == parent {
 		return observation{}, false
 	}
-	return observation{key: key, parent: parent, api: api{service, operation(span)},
-		kind: span.GetKind(), start: time.Unix(0, int64(start)).UTC()}, true
+	result := observation{key: key, parent: parent, api: api{service, operation(span)},
+		kind: span.GetKind(), start: time.Unix(0, int64(start)).UTC()}
+	if end := span.GetEndTimeUnixNano(); end >= start && end <= uint64(1<<63-1) {
+		result.end = int64(end)
+	}
+	result.failed = span.GetStatus().GetCode() == trace.Status_STATUS_CODE_ERROR
+	if result.kind == trace.Span_SPAN_KIND_CLIENT {
+		for _, attr := range span.GetAttributes() {
+			if attr.GetKey() == "db.system.name" || attr.GetKey() == "db.system" {
+				result.database = true
+			}
+		}
+	}
+	return result, true
 }
