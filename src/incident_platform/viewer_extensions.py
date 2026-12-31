@@ -5,51 +5,25 @@ from __future__ import annotations
 from datetime import datetime, timezone
 
 from .discovery import DiscoveryRepository, DiscoveryScope
+from .embeddings import OllamaEmbeddingProvider
 from .errors import ContractViolation
-from .postgresql import ConnectionFactory, _connection
+from .memory_search import MemorySearch
+from .postgresql import ConnectionFactory
 from .postgresql_recovery import PostgreSQLRecoveryRepository
 
 
 class ViewerExtensions:
-    def __init__(self, connect: ConnectionFactory) -> None:
-        self._connect = connect
+    def __init__(
+        self, connect: ConnectionFactory, memory_embedder: OllamaEmbeddingProvider | None = None
+    ) -> None:
+        self._memory = MemorySearch(connect, memory_embedder)
         self._discovery = DiscoveryRepository(connect)
         self._recovery = PostgreSQLRecoveryRepository(connect)
 
     def search_memory(
         self, cluster_id: str, namespace: str, service: str, query: str, limit: int
     ) -> dict:
-        # Literal substring matching keeps wildcard syntax out of the query and
-        # works with operator text in languages without a PostgreSQL dictionary.
-        terms = list(dict.fromkeys(query.lower().split()))
-        with _connection(self._connect) as connection, connection.cursor() as cursor:
-            cursor.execute(
-                """
-                SELECT memory.document, memory.reference_document_id, memory.revision
-                FROM incident_memories AS memory
-                CROSS JOIN LATERAL (
-                    SELECT sum(
-                        8 * (strpos(lower(memory.title), term) > 0)::int
-                        + (strpos(lower(memory.content), term) > 0)::int
-                    ) AS score
-                    FROM unnest(%s::text[]) AS term
-                ) AS ranking
-                WHERE (memory.cluster_id, memory.namespace, memory.service) = (%s, %s, %s)
-                  AND memory.review_status = 'approved'
-                  AND memory.occurred_at < CURRENT_TIMESTAMP
-                  AND memory.reviewed_at <= CURRENT_TIMESTAMP
-                  AND ranking.score > 0
-                ORDER BY ranking.score DESC, memory.occurred_at DESC, memory.incident_id
-                LIMIT %s
-                """,
-                (terms, cluster_id, namespace, service, limit),
-            )
-            return {
-                "matches": [
-                    {**document, "reference_document_id": reference_id, "revision": revision}
-                    for document, reference_id, revision in cursor.fetchall()
-                ]
-            }
+        return self._memory.search(cluster_id, namespace, service, query, limit)
 
     def discovery_graph(
         self, scope: DiscoveryScope, as_of: datetime, service: str | None
