@@ -3,6 +3,7 @@ import os
 import threading
 import time
 import unittest
+from base64 import b64encode
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
@@ -100,8 +101,14 @@ class DeepProbeTests(unittest.TestCase):
             ]}}
         current = first == incident_start
         trace_id = ("a" if current else "b") * 32
+        search_id = trace_id
+        if self.mode == "abbreviated_trace":
+            search_id = "a" if current else "b" * 31
+            trace_id = search_id.zfill(32)
         if path == "/api/search":
-            return {"traces": [{"traceID": trace_id}]}
+            if isinstance(self.mode, tuple):
+                return {"traces": [{"traceID": value} for value in self.mode]}
+            return {"traces": [{"traceID": search_id}]}
         began = first * 10**9
         span = {
             "traceId": trace_id,
@@ -128,6 +135,8 @@ class DeepProbeTests(unittest.TestCase):
         outside = dict(slow, startTimeUnixNano=str(began - 1))
         if self.mode == "wrong_trace":
             span["traceId"] = "c" * 32
+        if self.mode == "abbreviated_trace":
+            span["traceId"] = b64encode(bytes.fromhex(trace_id)).decode("ascii")
         return {"batches": [batch(attributes, [span, outside]), batch(foreign, [slow])]}
 
     def build(self):
@@ -188,6 +197,33 @@ class DeepProbeTests(unittest.TestCase):
                     self.assertIn(matcher, query["q"][0])
         self.mode = "wrong_trace"
         self.assertEqual([], self.build()[key]())
+
+    def test_tempo_pads_abbreviated_search_ids_and_matches_base64_span_ids(self):
+        self.mode = "abbreviated_trace"
+        row, = self.build()["place-order:deep_span_p95_ms_increase"]()
+        self.assertEqual((80, 10), (row["value"], row["baseline"]))
+        self.assertEqual(
+            ["/api/search", "/api/traces/" + "a".zfill(32),
+             "/api/search", "/api/traces/0" + "b" * 31],
+            [path for path, _, _ in self.requests],
+        )
+
+    def test_tempo_rejects_invalid_and_duplicate_search_ids(self):
+        key = "place-order:deep_span_p95_ms_increase"
+        for value in ("0", "0" * 32, "", "a" * 33, "A", "g", None, 1):
+            with self.subTest(value=value):
+                self.mode = (value,)
+                self.requests.clear()
+                self.assertEqual([], self.build()[key]())
+                self.assertEqual(["/api/search"], [path for path, _, _ in self.requests])
+
+        self.mode = ("a", "0a")
+        self.requests.clear()
+        self.assertEqual([], self.build()[key]())
+        self.assertEqual(
+            ["/api/search", "/api/traces/" + "a".zfill(32)],
+            [path for path, _, _ in self.requests],
+        )
 
     def test_malformed_foreign_and_truncated_loki_responses_are_cached_as_empty(self):
         for mode in ("foreign", "time", "cap", "size"):
