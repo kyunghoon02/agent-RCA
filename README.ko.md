@@ -101,7 +101,7 @@ Ingress 없이 RCA control cluster의 `ClusterIP`로만 배포하며, private ac
 예를 들어 주문 API의 p95 응답 시간이 급증하면 다음 순서로 조사합니다.
 
 1. **어디서 느려졌는지 찾습니다.** 주문 API가 호출한 서비스별로 응답 시간과 오류율이 언제부터 얼마나 달라졌는지 비교합니다. [요청 경로](discovery/README.md)가 수집된 경우 각 구간이 전체 지연에 얼마나 기여했는지도 확인합니다.
-2. **원인 후보를 검토합니다.** 같은 시점의 배포와 설정 변경을 확인하고 [Incident Memory](knowledge/README.md)에서 비슷한 장애를 찾습니다. 이전에 효과가 있었던 조치는 이번 조사에 참고합니다.
+2. **원인 후보를 검토합니다.** [교차 조사](platform/standalone/README.md#서비스-순위와-조사-순서)를 켜면 주문과 결제 중 어디서 먼저 오류가 늘었는지 비교합니다. 최근 배포에서 [관련 함수가 바뀌었는지](platform/standalone/README.md#배포와-함수-변경-대조) 확인하고 [Incident Memory](knowledge/README.md)에서 비슷한 장애와 당시 조치를 찾습니다.
 3. **결론을 검증합니다.** 모델이 인용한 관측 기록이 이번 장애에 속하는지, 원인별로 필요한 조건을 충족하는지 검사합니다. 지연만 관측됐다면 해당 서비스를 조사 후보로 남깁니다.
 4. **조치 후 다시 확인합니다.** [기능별 SLO](config/examples/slo-checkout.md)로 요청에 미친 영향을 살펴보고 [복구 검사](platform/standalone/README.md#복구-조치-후-sli-확인)로 정상화 여부를 확인합니다. 요청이 끊겨 오류가 사라진 경우에는 복구 판정을 보류합니다.
 
