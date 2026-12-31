@@ -126,6 +126,32 @@ Windows에서는 `./agent-rca` 대신 `.\agent-rca.cmd`를 쓴다.
 - 해제할 때는 실행 중인 도우미와 별도 exporter를 중지하고 앱을 기존 명령으로 실행한다.
   `./agent-rca instrument remove --approve`는 관리 파일을 검사하고 사용자 변경이 있으면 중단한다.
 
+#### Python과 Node 계측 패키지를 오프라인으로 설치하기
+
+검토한 ZIP과 신뢰할 수 있는 배포처에서 받은 SHA-256 값이 있으면 앱과 분리해 설치할 수 있다.
+아래 예시의 `$SHA256`은 해당 값으로 바꾼다.
+
+```sh
+./agent-rca instrument plan --runtime python --otel --offline-bundle bundle.zip --bundle-sha256 "$SHA256"
+./agent-rca instrument apply --runtime python --otel --offline-bundle bundle.zip --bundle-sha256 "$SHA256" --approve
+./agent-rca instrument status
+```
+
+ZIP 최상위에 `bundle.json`을 둔다. Python은 순수 Python 패키지와 의존성을 설치한 디렉터리의
+내용을 압축한다. 아래는 Python용 `bundle.json` 예시다.
+
+```json
+{"version":1,"runtime":"python","entry":"opentelemetry/instrumentation/auto_instrumentation/__init__.py"}
+```
+
+Node는 명령에 `--runtime node`를 쓰고 `runtime`을 `node`로 바꾼다. 의존성을 포함한
+`node_modules`를 ZIP 최상위에 넣고 `entry`에 `node_modules/@opentelemetry/auto-instrumentations-node/`
+아래 실제 등록 파일 경로를 지정한다.
+
+설치 중에는 번들 코드를 실행하지 않는다. 실행 도우미로 앱을 시작하면
+`.agent-rca/instrumentation/offline/`의 파일을 검사한 뒤 계측 코드를 앱 권한으로 실행한다.
+해시 일치는 파일이 같은지를 확인하므로 번들 출처와 내용은 별도로 검토한다.
+
 ### 명령 인자로 초기화하기
 
 기존 자동화에서는 `init --non-interactive`로 질문을 건너뛴다. 여러 설정을 한 번에 적용하려면
