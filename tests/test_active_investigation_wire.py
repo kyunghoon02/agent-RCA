@@ -1,0 +1,174 @@
+"""Run with PYTHONPATH=src, RUN_ACTIVE_INVESTIGATION_WIRE=1 and POSTGRES_TEST_DSN.
+
+Use a disposable PostgreSQL database and a local Docker daemon. Prometheus
+serves synthetic samples from a random loopback port and scrapes no targets.
+"""
+
+import json
+import os
+import tempfile
+import time
+import unittest
+from datetime import timedelta
+from pathlib import Path
+from urllib.request import urlopen
+from uuid import uuid4
+
+from incident_platform.evidence import format_time
+from incident_platform.investigation_history import InvestigationHistory
+from incident_platform.investigation_runtime import investigation_from_environment
+from incident_platform.postgresql import apply_migrations
+from tests import test_sli_rca_pipeline as sli
+from tests.test_recovery_prometheus import START_SCRIPT, docker
+
+
+SCOPE = {"cluster_id": "bookstore-prod", "namespace": "bookstore", "environment": "wire"}
+SERVICE = "storefront"
+SUBJECT = "orders-api"
+SIGNALS = {"latency_ms": (20, 300), "timeout_rate": (0, 0.25)}
+WINDOW_SECONDS = 120
+
+
+def openmetrics():
+    start = int(sli.FIRED_AT.timestamp())
+    lines = []
+    for signal, (baseline, elevated) in SIGNALS.items():
+        metric = f"rca_investigation_{signal}"
+        lines.append(f"# TYPE {metric} gauge")
+        for namespace, value in ((SCOPE["namespace"], elevated), ("other", elevated * 2)):
+            labels = dict(
+                SCOPE, namespace=namespace, service=SERVICE, kind="dependency",
+                subject=SUBJECT, signal=signal,
+            )
+            selectors = ",".join(f"{key}={json.dumps(label)}" for key, label in labels.items())
+            for offset in range(-240, WINDOW_SECONDS + 1, 30):
+                reading = baseline if offset < 0 else value
+                lines.append(f"{metric}{{{selectors}}} {reading} {start + offset}")
+    return "\n".join([*lines, "# EOF", ""])
+
+
+@unittest.skipUnless(
+    os.environ.get("RUN_ACTIVE_INVESTIGATION_WIRE") == "1"
+    and os.environ.get("POSTGRES_TEST_DSN"),
+    "requires RUN_ACTIVE_INVESTIGATION_WIRE=1, POSTGRES_TEST_DSN and local Docker",
+)
+class ActiveInvestigationWireTests(unittest.TestCase):
+    def setUp(self):
+        import psycopg
+        from psycopg import sql
+
+        dsn = os.environ["POSTGRES_TEST_DSN"]
+        schema = sql.Identifier(f"investigation_wire_{uuid4().hex}")
+        admin = psycopg.connect(dsn, autocommit=True)
+        self.addCleanup(admin.close)
+        admin.execute(sql.SQL("CREATE SCHEMA {}").format(schema))
+        self.addCleanup(admin.execute, sql.SQL("DROP SCHEMA {} CASCADE").format(schema))
+
+        options = sql.SQL("-c search_path={}").format(schema).as_string()
+
+        def connect():
+            return psycopg.connect(dsn, options=options)
+
+        apply_migrations(connect)
+        self.history = InvestigationHistory(connect)
+        self.connect = connect
+
+    def configure_investigation(self):
+        directory = self.enterContext(
+            tempfile.TemporaryDirectory(prefix="agent-rca-investigation-")
+        )
+        root = Path(directory)
+        config = root / "probes.json"
+        config.write_text(json.dumps({
+            **SCOPE,
+            "services": {SERVICE: [
+                {"kind": "dependency", "subject": SUBJECT, "signal": signal}
+                for signal in SIGNALS
+            ]},
+        }), encoding="utf-8")
+        return investigation_from_environment({
+            "ACTIVE_INVESTIGATION_CONFIG": str(config),
+            "PROMETHEUS_URL": self.start_prometheus(root),
+        }, self.connect)
+
+    def start_prometheus(self, root):
+        container = docker(
+            "create", "--publish", "127.0.0.1::9090", "--cap-drop=ALL",
+            "--security-opt=no-new-privileges", "--entrypoint", "/bin/sh",
+            "prom/prometheus:v3.5.0", "-c", START_SCRIPT,
+        )
+        self.addCleanup(docker, "rm", "--force", "--volumes", container)
+        for name, content in (("samples.om", openmetrics()), ("prometheus.yml", "global: {}\n")):
+            path = root / name
+            path.write_text(content, encoding="utf-8", newline="\n")
+            path.chmod(0o644)
+            docker("cp", str(path), f"{container}:/tmp/{name}")
+        docker("start", container)
+        address = docker("port", container, "9090/tcp").splitlines()[0]
+        url = f"http://{address}"
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline:
+            if docker("inspect", "--format", "{{.State.Running}}", container) != "true":
+                break
+            try:
+                with urlopen(f"{url}/-/ready", timeout=2):
+                    return url
+            except OSError:
+                time.sleep(0.5)
+        self.fail(f"Prometheus did not start: {docker('logs', container)[-2000:]}")
+
+    def test_persists_scoped_observations_gate_findings_and_probe_history(self):
+        follow_up = self.configure_investigation()
+        pipeline = sli.SLIRCAPipelineTests()
+        pipeline.setUp()
+        telemetry = sli.healthy_telemetry()
+        telemetry[SERVICE, "latency"] = sli.step(120.0, 1000.0)
+        report = pipeline.report_for(
+            telemetry, sli.LATENCY_ALERT, environment=SCOPE["environment"]
+        )
+        incident = pipeline.incidents.get(pipeline.incident_id)
+        incident["window"]["incident_end"] = format_time(
+            sli.FIRED_AT + timedelta(seconds=WINDOW_SECONDS)
+        )
+        self.assertIsNotNone(follow_up)
+        follow_up(incident, report)
+        result = self.history.get(incident["incident_id"])
+
+        wrong_id = f'{incident["incident_id"]}-other'
+        wrong_scope = {
+            **incident, "incident_id": wrong_id,
+            "alert": {
+                **incident["alert"],
+                "labels": {**incident["alert"]["labels"], "namespace": "other"},
+            },
+        }
+        follow_up(wrong_scope, report)
+        self.assertIsNone(self.history.get(wrong_id))
+
+        self.assertIsNotNone(result)
+        observations = {row["signal"]: row for row in result["observations"]}
+        self.assertEqual(len(result["observations"]), len(SIGNALS))
+        self.assertEqual(set(observations), set(SIGNALS))
+        for signal, (baseline, elevated) in SIGNALS.items():
+            row = observations[signal]
+            self.assertEqual((row["baseline"], row["value"]), (baseline, elevated))
+            self.assertEqual(
+                (row["service"], row["subject"], row["source"]),
+                (SERVICE, SUBJECT, "prometheus:dependency"),
+            )
+        evidence_ids = {row["evidence_id"] for row in observations.values()}
+        self.assertEqual(len(evidence_ids), len(SIGNALS))
+        (finding,) = [
+            item for item in result["findings"]
+            if item["family"] == "dependency" and item["subject"] == SUBJECT
+        ]
+        self.assertEqual(finding["level"], "suspected")
+        self.assertEqual(set(finding["support_ids"]), evidence_ids)
+        keys = [f"{SUBJECT}:{signal}" for signal in SIGNALS]
+        self.assertEqual(result["probe_keys"], keys)
+        self.assertEqual(result["rounds"], len(keys))
+        self.assertEqual(
+            [(step["key"], step["outcome"]) for step in result["steps"]],
+            [(key, "success") for key in keys],
+        )
+        self.assertEqual(result["stop_reason"], "probes_exhausted")
