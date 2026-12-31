@@ -2,7 +2,8 @@
 
 from dataclasses import dataclass
 
-from .hypothesis_gate import _DIRECT_CONTENTION, _RULES
+from .hypothesis_gate import _DIRECT_CONTENTION, _RULES, _parse
+from .open_hypotheses import _direction
 
 
 # These signals describe mechanisms more directly than generic latency or errors.
@@ -23,6 +24,19 @@ _DNS_ALIASES = frozenset({
     "dns_failure_rate", "dns_resolution_failure_rate", "dns_resolution_latency_ms",
 })
 _SUPPORT_LEVELS = {"suspected", "likely", "highly_likely", "confirmed"}
+_SYMPTOM_SIGNALS = frozenset({"timeout_rate", "latency_ms", "duration_ms", "error_rate"})
+
+# Prefer signals that directly distinguish a mechanism from a shared symptom.
+# A lower tier measures a secondary effect shared by multiple mechanisms.
+_SYMPTOM_CHECKS = {
+    "availability": {"unavailable": 2},  # Loss of service availability
+    "saturation": {"cpu_throttle": 2},  # CPU enforcement under load
+    "contention": {"lock_conflict": 2, "lock_wait_ms": 1},  # Lock interference
+    "exhaustion": {"utilization": 1, "queue_depth": 1, "wait_ms": 1},  # Resource pressure
+    "dependency": {"timeout_rate": 1},  # Calls exceeding their deadline
+    "regression": {"change": 1},  # A change coinciding with the symptom
+    "traffic": {"request_rate": 1},  # Increased incoming load
+}
 
 
 @dataclass(frozen=True)
@@ -50,8 +64,42 @@ def _tests_family(signal, family):
     return any(signal in group for group in groups)
 
 
+def _choose_symptom_probe(eligible, observations, assessments, independent_of, cost):
+    symptoms = {}
+    for row in observations:
+        if row["signal"] not in _SYMPTOM_SIGNALS:
+            continue
+        try:
+            observation = _parse(row, row["evidence_id"])
+        except (ValueError, OverflowError):
+            continue
+        if _direction(observation) == "rise":
+            symptoms.setdefault(observation.subject, []).append(observation.evidence_id)
+
+    best = None
+    for key in eligible:
+        subject, _, signal = key.partition(":")
+        if subject == independent_of or subject not in symptoms:
+            continue
+        for family, signals in _SYMPTOM_CHECKS.items():
+            if signal not in signals or assessments.get((subject, family), {}).get("level") == "rejected":
+                continue
+            score = (signals[signal], -cost(key) if cost is not None else 0)
+            if best is None or score > best[0]:
+                best = score, DiscriminatingProbe(key, {
+                    "reason": "test_observed_symptom",
+                    "target_family": family,
+                    "reference_family": "symptom",
+                    "reference_subject": subject,
+                    "support_ids": symptoms[subject],
+                    "counter_ids": [],
+                })
+    return best[1] if best is not None else None
+
+
 def choose_discriminating_probe(
     eligible, findings, signal_hints, independent_of=None, *, guided=False,
+    observations=(), cost=None,
 ):
     """Compare unread signatures against evidence assessed by the gate.
 
@@ -59,6 +107,8 @@ def choose_discriminating_probe(
     A rejected signature does not warrant another targeted check. Missing or
     failed reads do not reject a hypothesis. Use caller order for equal checks
     so history and cost can still rank comparable probes.
+    In the absence of support, a rising symptom can motivate a local
+    mechanism check. Its evidence IDs refer only to the symptom.
     """
     supported = {}
     assessments = {}
@@ -68,7 +118,7 @@ def choose_discriminating_probe(
         if finding.get("level") in _SUPPORT_LEVELS and finding.get("support_ids"):
             supported[candidate] = finding
     if not supported:
-        return None
+        return _choose_symptom_probe(eligible, observations, assessments, independent_of, cost)
 
     best = None
     for key in eligible:

@@ -22,6 +22,67 @@ class HypothesisDiscriminationTests(unittest.TestCase):
             probes=probes, prior_keys=prior_keys, **options,
         )
 
+    def test_error_only_selects_a_specific_check_on_the_observed_subject(self):
+        error, queue, foreign, unavailable = (
+            "api:error_rate", "api:queue_depth", "db:unavailable", "api:unavailable",
+        )
+        probes = {
+            error: self.probe(error, 0.2, 0),
+            queue: self.probe(queue, 10, 0),
+            foreign: self.probe(foreign, 1, 0),
+            unavailable: Mock(return_value=[]),
+        }
+        result = self.investigate(probes, error, foreign, queue, max_probes=2)
+        self.assertEqual([step["key"] for step in result["steps"]], [error, unavailable])
+        self.assertEqual(result["steps"][1]["outcome"], "missing")
+        self.assertEqual(result["steps"][1]["decision_reason"], "hypothesis_discrimination")
+        self.assertEqual(result["steps"][1]["discrimination"], {
+            "reason": "test_observed_symptom", "target_family": "availability",
+            "reference_family": "symptom", "reference_subject": "api",
+            "support_ids": [error], "counter_ids": [],
+        })
+        finding = next(f for f in result["findings"] if f["family"] == "availability")
+        self.assertEqual(finding["level"], "unknown")
+
+    def test_symptom_checks_respect_budget_and_prefer_lower_cost_on_ties(self):
+        latency, unavailable, lock, throttle = (
+            "api:latency_ms", "api:unavailable", "api:lock_conflict", "api:cpu_throttle",
+        )
+        probes = {
+            latency: self.probe(latency, 300, 20),
+            unavailable: self.probe(unavailable, 1, 0),
+            lock: self.probe(lock, 1, 0),
+            throttle: self.probe(throttle, 0.2, 0),
+        }
+        result = self.investigate(probes, latency, lock, max_probes=2, priority_config={
+            "enabled": True, "costs": {latency: 0.1, unavailable: 5, lock: 2, throttle: 1},
+            "max_total_cost": 3, "max_exploration_probes": 0,
+        })
+        self.assertEqual(result["probe_keys"], [latency, throttle])
+        self.assertEqual(result["steps"][1]["discrimination"]["target_family"], "saturation")
+        probes[unavailable].assert_not_called()
+
+        result = self.investigate(probes, latency, lock, max_probes=2)
+        self.assertEqual(result["probe_keys"], [latency, lock])
+
+    def test_symptom_selection_requires_a_valid_observed_increase(self):
+        error, fallback, unavailable = "api:error_rate", "db:opaque", "api:unavailable"
+        for symptom in (
+            self.probe(error, 0.01, 0.01),
+            self.probe(error, 0.01, 0.2),
+            self.probe(error, 2, 0),
+            Mock(return_value=[]),
+            Mock(side_effect=RuntimeError("failed read")),
+        ):
+            with self.subTest(symptom=symptom):
+                result = self.investigate({
+                    error: symptom,
+                    fallback: self.probe(fallback, 0, 0),
+                    unavailable: self.probe(unavailable, 1, 0),
+                }, error, fallback, max_probes=2, assessor=lambda *args, **kwargs: [])
+                self.assertEqual([step["key"] for step in result["steps"]], [error, fallback])
+                self.assertNotIn("discrimination", result["steps"][1])
+
     def test_application_latency_selects_direct_lock_check_after_model(self):
         app, errors, lock = "a:duration_ms", "b:error_rate", "c:lock_conflict"
         probes = {

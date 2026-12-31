@@ -227,9 +227,9 @@ def investigate(
 ) -> dict:
     """Collect scoped evidence and optionally rank probes by estimated information gain.
 
-    After gated evidence appears, fallback can prefer a catalog check for a
-    competing explanation or conflicting evidence. Accepted model plans and
-    reserved open checks retain precedence.
+    Fallback can prefer a catalog check for an observed symptom, a competing
+    explanation, or conflicting evidence. Accepted model plans and reserved
+    open checks retain precedence.
 
     A single uncontested, confirmed direct finding can end collection early
     once remaining probes have no competing signature or verification work.
@@ -460,6 +460,8 @@ def investigate(
                 discriminator = choose_discriminating_probe(
                     eligible, findings, signal_hints or {}, independent_of,
                     guided=guidance is not None,
+                    observations=by_id.values(),
+                    cost=priority.cost if priority is not None else None,
                 )
             if refreshed_key is not None:
                 key = refreshed_key
