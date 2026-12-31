@@ -1,0 +1,136 @@
+"""Regression coverage for interactive and scripted agent-rca setup."""
+
+from contextlib import redirect_stderr, redirect_stdout
+import io
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+from tools import agent_rca_cli as cli
+
+
+class InteractiveOnboardingTest(unittest.TestCase):
+    def setUp(self):
+        workspace = tempfile.TemporaryDirectory()
+        self.addCleanup(workspace.cleanup)
+        self.project = Path(workspace.name) / "project"
+
+    def run_cli(self, command, *options):
+        output = io.StringIO()
+        with redirect_stdout(output), redirect_stderr(io.StringIO()):
+            code = cli.main([command, "--project-dir", str(self.project), "--json", *options])
+        return code, json.loads(output.getvalue())
+
+    def test_explicit_interactive_selects_discovered_scope(self):
+        detected = {"services": [{"service": "catalog", "operation": "GET /items"}]}
+        with (patch.object(cli, "import_module", return_value=SimpleNamespace(
+                detect=lambda *_: detected)),
+              patch.object(cli, "integration", return_value=None),
+              patch("builtins.input", side_effect=["", "", "", "1", "", "y"])):
+            code, result = self.run_cli("init", "--interactive")
+        self.assertEqual((code, result["status"]), (0, "initialized"))
+        _, adapter = cli.load_project(self.project)
+        self.assertEqual(adapter.profiles[0].alerting_api.service, "catalog")
+        self.assertEqual(adapter.profiles[0].alerting_api.operation, "GET /items")
+
+    def test_interactive_eof_cancels_without_files(self):
+        with patch("builtins.input", side_effect=EOFError):
+            code, result = self.run_cli("init", "--interactive")
+        self.assertEqual((code, result["status"]), (130, "cancelled"))
+        self.assertFalse(self.project.exists())
+
+    def test_bare_init_auto_prompts_only_on_tty(self):
+        with (patch.object(cli.sys.stdin, "isatty", return_value=True),
+              patch.object(cli.sys.stdout, "isatty", return_value=True),
+              patch.object(cli, "interactive_init", return_value=False) as prompt,
+              patch("builtins.print")):
+            self.assertEqual(cli.main(["init"]), 0)
+            prompt.assert_called_once()
+
+    def test_scripted_init_overrides_yaml_and_rejects_unknown_keys(self):
+        config = self.project.with_suffix(".yaml")
+        config.write_text("env: {ANTHROPIC_API_KEY: secret}\n", encoding="utf-8")
+        options = ("--config", str(config), "--non-interactive")
+        with patch("builtins.input", side_effect=AssertionError):
+            self.assertEqual(self.run_cli("init", *options)[0], 1)
+            self.assertFalse(self.project.exists())
+            config.write_text("namespace: yaml-app\noperation: GET /health\n", encoding="utf-8")
+            self.assertEqual(self.run_cli("init", *options, "--namespace", "cli-app")[0], 0)
+        _, adapter = cli.load_project(self.project)
+        self.assertEqual(adapter.namespace, "cli-app")
+        self.assertEqual(adapter.profiles[0].alerting_api.operation, "GET /health")
+
+    def test_partial_integration_setup_is_rolled_back(self):
+        source = self.project.with_suffix(".yaml")
+        source.write_text("git: {path: ., service: app-server}\notel: {language: python, service: app-server}\n",
+                          encoding="utf-8")
+
+        def configure(project, options):
+            (project / options.get("language", "git")).mkdir()
+            if "language" in options:
+                raise ValueError("installation failed")
+
+        with patch.object(cli, "integration", return_value=SimpleNamespace(configure=configure)):
+            self.assertEqual(self.run_cli("init", "--config", str(source), "--non-interactive")[0], 1)
+        self.assertFalse(self.project.exists())
+
+    def test_prometheus_and_model_connections_preserve_adapter_and_credentials(self):
+        self.assertEqual(self.run_cli("init")[0], 0)
+        private_files = {name: (self.project / name).read_bytes() for name in ("adapter.yaml", ".env")}
+        self.assertEqual(self.run_cli("connect", "prometheus", "--url", "https://metrics.test/private")[0], 0)
+        self.assertEqual(self.run_cli("connect", "model", "openai")[0], 1)
+        self.assertEqual(self.run_cli("connect", "model", "anthropic")[0], 0)
+        with patch.dict(os.environ, {"ANTHROPIC_API_KEY": "private-token"}):
+            config, adapter = cli.load_project(self.project)
+            env = cli.runtime_env(self.project, config, adapter)
+            self.assertEqual(env["AGENT_RCA_MODEL_ENABLED"], "true")
+            self.assertEqual(env["ANTHROPIC_API_KEY"], "private-token")
+            code, view = self.run_cli("config")
+            self.assertEqual(code, 0)
+            self.assertEqual(view["prometheus_url"], "https://metrics.test/[redacted]")
+            self.assertNotIn("private-token", json.dumps(view))
+        self.assertEqual(self.run_cli("disconnect", "model")[0], 0)
+        self.assertEqual(self.run_cli("disconnect", "prometheus")[0], 0)
+        self.assertEqual(self.run_cli("status")[1]["prometheus"], "disconnected")
+        for filename, original in private_files.items():
+            self.assertEqual((self.project / filename).read_bytes(), original)
+
+    def test_configuration_replace_failure_preserves_existing_project(self):
+        self.assertEqual(self.run_cli("init")[0], 0)
+        config_path = self.project / "project.json"
+        before = config_path.read_bytes()
+        with patch.object(Path, "replace", side_effect=OSError("write failed")):
+            code, _ = self.run_cli("connect", "prometheus", "--url", "http://new-metrics.test")
+        self.assertEqual(code, 1)
+        self.assertEqual(config_path.read_bytes(), before)
+        self.assertFalse((self.project / ".connection-lock").exists())
+
+    def test_compose_applies_integration_files_and_uses_managed_secret(self):
+        self.assertEqual(self.run_cli("init")[0], 0)
+        git_file = self.project / "git.yaml"
+        git_file.write_text("services: {}\n", encoding="utf-8")
+        otel_file = self.project / "otel.yaml"
+        otel_file.write_text("services: {} # ${DISCOVERY_TOKEN}\n", encoding="utf-8")
+        setups = {
+            "git": SimpleNamespace(compose_files=lambda _: [git_file]),
+            "otel": SimpleNamespace(compose_files=lambda _: [otel_file],
+                                    compose_env=lambda _: {"DISCOVERY_TOKEN": "managed-secret"}),
+        }
+
+        def docker(command, env):
+            return subprocess.CompletedProcess(command, 0, "default" if "show" in command
+                                               else "unix:///var/run/docker.sock")
+
+        with (patch.dict(os.environ, {"DISCOVERY_TOKEN": "foreign-secret"}),
+              patch.object(cli, "integration", side_effect=lambda target, **_: setups[target]),
+              patch.object(cli, "docker_call", side_effect=docker)):
+            config, adapter = cli.load_project(self.project)
+            command, env = cli.compose_command(self.project, cli.runtime_env(self.project, config, adapter))
+        self.assertEqual(command[-4:], ["-f", str(git_file), "-f", str(otel_file)])
+        self.assertEqual(env["DISCOVERY_TOKEN"], "managed-secret")
+        self.assertNotIn("managed-secret", command)

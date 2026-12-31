@@ -1,9 +1,11 @@
-﻿"""Read-only onboarding checks and explicit local standalone startup."""
+"""Onboard, configure and start a local standalone agent-rca project."""
 
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 from datetime import datetime, timezone
+from importlib import import_module
 import hashlib
 import json
 import math
@@ -11,8 +13,10 @@ import os
 from pathlib import Path
 import re
 import secrets
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from urllib.error import HTTPError
 from urllib.parse import urlencode, urlsplit
@@ -30,6 +34,7 @@ NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,62}")
 LABEL = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 LIMIT = 500
 TIMEOUT = 5
+sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "src"))
 
 
@@ -70,6 +75,155 @@ def private_write(path, content):
         file.write(content)
 
 
+INTEGRATIONS = {"git": ("path", "service"), "otel": ("language", "service")}
+MODELS = ("anthropic", "off")
+INIT_OPTIONS = {
+    "cluster": "single-host", "cluster_label": None, "namespace": "app",
+    "environment": "standalone", "service": "app-server", "operation": "handle-request",
+    "alertname": "AppServerRequestSlow", "prometheus_url": "http://localhost:9090",
+    "runtime_prometheus_url": None, "viewer_url": None, "webhook_port": 8080,
+    "viewer_port": 3100,
+}
+
+
+def integration(target, required=True):
+    module = f"tools.rca_{target}_setup"
+    try:
+        return import_module(module)
+    except ModuleNotFoundError as error:
+        if error.name != module:
+            raise
+        if required:
+            raise CheckError(f"{target} setup support is unavailable.") from None
+        return None
+
+
+def integration_options(target, options):
+    fields = INTEGRATIONS[target]
+    if (not isinstance(options, dict) or set(options) != set(fields)
+            or any(not isinstance(value, str) or not value.strip() for value in options.values())):
+        raise CheckError(f"{target} requires nonempty strings for {', '.join(fields)}.")
+    return options
+
+
+def change_integration(project, target, options=None):
+    setup = integration(target)
+    try:
+        if options is None:
+            return setup.disconnect(project)
+        return setup.configure(project, integration_options(target, options))
+    except ValueError as error:
+        # Setup helpers use ValueError for diagnostics safe to show to the operator.
+        raise CheckError(str(error)) from None
+
+
+def model_option(value):
+    if value not in MODELS:
+        raise CheckError("RCA generation supports anthropic or off. OpenAI and Ollama are available for embeddings only.")
+    return value
+
+
+def load_init_options(args):
+    import yaml
+
+    values = {}
+    if args.config:
+        class UniqueLoader(yaml.SafeLoader):
+            def construct_mapping(self, node, deep=False):
+                mapping = super().construct_mapping(node, deep=deep)
+                if len(mapping) != len(node.value):
+                    raise CheckError("YAML configuration contains duplicate keys.")
+                return mapping
+
+        try:
+            with args.config.open(encoding="utf-8") as file:
+                source = file.read(65537)
+            if len(source) > 65536:
+                raise CheckError("YAML configuration exceeds 64 KiB.")
+            values = yaml.load(source, Loader=UniqueLoader)
+        except yaml.YAMLError:
+            raise CheckError("Provide a valid YAML configuration mapping.") from None
+        if not isinstance(values, dict) or set(values) - {
+            *INIT_OPTIONS, *INTEGRATIONS, "model", "project_dir"
+        }:
+            raise CheckError("YAML configuration contains unsupported settings.")
+        for key, value in values.items():
+            if key in INTEGRATIONS:
+                integration_options(key, value)
+            elif key == "model":
+                model_option(value)
+            elif key in ("webhook_port", "viewer_port"):
+                if type(value) is not int:
+                    raise CheckError(f"{key} must be an integer.")
+            elif value is None and key in INIT_OPTIONS and INIT_OPTIONS[key] is None:
+                continue
+            elif not isinstance(value, str) or not value.strip():
+                raise CheckError(f"{key} must be a nonempty string.")
+    for key, default in INIT_OPTIONS.items():
+        setattr(args, key, getattr(args, key, values.get(key, default)))
+    args.project_dir = getattr(args, "project_dir", Path(values.get("project_dir", ".agent-rca")))
+    args.model = getattr(args, "model", values.get("model", "off"))
+    args.integrations = {key: values[key] for key in INTEGRATIONS if key in values}
+
+
+def ask(label, default=""):
+    print(f"{label} [{default}]: ", end="", flush=True, file=sys.stderr)
+    return input().strip() or default
+
+
+def interactive_init(args):
+    args.project_dir = Path(ask("프로젝트 경로", str(args.project_dir)))
+    args.namespace = name(ask("네임스페이스", args.namespace))
+    args.prometheus_url = endpoint(ask("Prometheus 주소", args.prometheus_url))
+    try:
+        probe = import_module("tools.rca_setup_probe")
+    except ModuleNotFoundError as error:
+        if error.name != "tools.rca_setup_probe":
+            raise
+        detected = {}
+    else:
+        detected = probe.detect(args.prometheus_url, args.namespace)
+    for target in ("docker", "git", "kubernetes", "otel", "prometheus"):
+        print(f"{target}: {'감지됨' if detected.get(target) else '감지되지 않음'}", file=sys.stderr)
+    choices = detected.get("services", [])[:20]
+    for index, item in enumerate(choices, 1):
+        service, operation = item["service"], item["operation"]
+        print(f"{index}. {ascii(service)} / {ascii(operation)}", file=sys.stderr)
+    while choices:
+        selected = ask("서비스와 작업 번호를 선택하세요. 직접 입력하려면 0", "1")
+        if selected == "0":
+            break
+        if selected in {str(index) for index in range(1, len(choices) + 1)}:
+            choice = choices[int(selected) - 1]
+            args.service, args.operation = choice["service"], choice["operation"]
+            break
+        print("목록에 있는 번호를 입력하세요.", file=sys.stderr)
+    else:
+        selected = "0"
+    if selected == "0":
+        args.service = ask("서비스 이름", args.service)
+        args.operation = ask("작업 이름", args.operation)
+    if integration("git", required=False) and ask("Git 저장소를 연결할까요? (y/N)", "n").lower() == "y":
+        args.integrations["git"] = {"path": ask("Git 저장소 경로", "."), "service": args.service}
+    if integration("otel", required=False) and ask("OpenTelemetry를 설정할까요? (y/N)", "n").lower() == "y":
+        args.integrations["otel"] = {
+            "language": ask("애플리케이션 언어 (python/java/node/generic)", "generic"),
+            "service": args.service,
+        }
+    args.model = model_option(ask("RCA 모델 (anthropic/off, Anthropic은 ANTHROPIC_API_KEY 환경 변수 필요)",
+                                  args.model))
+    return ask("이 설정으로 초기화할까요? (y/N)", "n").lower() == "y"
+
+
+def runtime_prometheus_url(host_url, override=None):
+    url = endpoint(override or host_url)
+    host = urlsplit(url).hostname
+    if not override and host in {"localhost", "127.0.0.1", "::1"}:
+        address = f"[{host}]" if ":" in host else host
+        return url.replace(f"://{address}", "://host.docker.internal", 1)
+    return url
+
+
 def init(args, project):
     import yaml
     from incident_platform.krca_runtime import load_krca_runtime_config
@@ -81,11 +235,9 @@ def init(args, project):
     }
     cluster = name(args.cluster)
     namespace = name(args.namespace)
-    runtime_url = endpoint(args.runtime_prometheus_url or args.prometheus_url)
-    host = urlsplit(runtime_url).hostname
-    if not args.runtime_prometheus_url and host in {"localhost", "127.0.0.1", "::1"}:
-        address = f"[{host}]" if ":" in host else host
-        runtime_url = runtime_url.replace(f"://{address}", "://host.docker.internal", 1)
+    runtime_url = runtime_prometheus_url(args.prometheus_url, args.runtime_prometheus_url)
+    if args.model != "off":
+        config["model"] = args.model
     adapter = yaml.safe_load((EXAMPLES / "standalone-adapter.yaml").read_text(encoding="utf-8"))
     adapter.update(cluster_id=cluster, namespace=namespace)
     if args.cluster_label:
@@ -111,7 +263,6 @@ def init(args, project):
     }
     validate_ports(env)
     env.update({key: secrets.token_hex(32) for key in CREDENTIALS})
-    files = []
     try:
         project.mkdir(mode=0o700, parents=True)
     except FileExistsError:
@@ -121,20 +272,23 @@ def init(args, project):
             "adapter.yaml": yaml.safe_dump(adapter, sort_keys=False),
             "project.json": json.dumps(config, indent=2) + "\n",
             ".env": "".join(f"{k}={v}\n" for k, v in env.items()),
+            ".gitignore": "/.env\n/otel/settings.json\n",
         }.items():
             path = project / filename
             private_write(path, content)
-            files.append(path)
         try:
             load_krca_runtime_config(project / "adapter.yaml")
         except ValueError:
             raise CheckError("Service or operation name does not fit the runtime adapter schema.") from None
-    except Exception:
-        for path in files:
-            path.unlink()
-        project.rmdir()
+        for target, options in args.integrations.items():
+            change_integration(project, target, options)
+    except BaseException:
+        shutil.rmtree(project)
         raise
-    return {"status": "initialized", "files": ["adapter.yaml", "project.json", ".env"]}, 0
+    result = {"status": "initialized", "files": ["adapter.yaml", "project.json", ".env"]}
+    if args.model == "anthropic":
+        result["detail"] = "Set ANTHROPIC_API_KEY in the process environment before starting."
+    return result, 0
 
 
 def validate_ports(env):
@@ -151,7 +305,11 @@ def load_project(project):
     config = json.loads((project / "project.json").read_text(encoding="utf-8"))
     adapter_file = project / "adapter.yaml"
     adapter = load_krca_runtime_config(adapter_file)
-    endpoint(config["prometheus_url"])
+    if config["prometheus_url"] is not None:
+        endpoint(config["prometheus_url"])
+    if "runtime_prometheus_url" in config:
+        endpoint(config["runtime_prometheus_url"])
+    model_option(config.get("model", "off"))
     if config.get("viewer_url"):
         endpoint(config["viewer_url"])
     name(config["environment"])
@@ -184,6 +342,8 @@ def compose_env(project, adapter):
 
 
 def read_json(base, path, params, token=None):
+    if base is None:
+        raise CheckError("Configure Prometheus with connect prometheus.")
     request = Request(f"{endpoint(base)}{path}?{urlencode(params)}")
     if token:
         request.add_header("Authorization", f"Bearer {token}")
@@ -317,7 +477,15 @@ def docker_call(command, env, timeout=15):
 def compose_command(project, values):
     # Explicit interpolation values and environment prevent loading settings from
     # the invoking shell or a .env belonging to the checkout.
-    interpolation = set(re.findall(r"\$\{([A-Z_0-9]+)", COMPOSE.read_text(encoding="utf-8")))
+    files = [COMPOSE, IMAGE_OVERRIDE]
+    for target in INTEGRATIONS:
+        setup = integration(target, required=False)
+        if setup:
+            files.extend(setup.compose_files(project))
+    interpolation = {
+        key for path in files
+        for key in re.findall(r"\$\{([A-Z_0-9]+)", path.read_text(encoding="utf-8"))
+    }
     blocked = interpolation | {
         "DOCKER_HOST", "DOCKER_CONTEXT", "BUILDKIT_HOST", "BUILDX_BUILDER",
         "DOCKER_TLS_VERIFY", "DOCKER_CERT_PATH",
@@ -338,8 +506,9 @@ def compose_command(project, values):
     project_id = hashlib.sha256(os.path.normcase(str(project)).encode("utf-8")).hexdigest()
     project_name = f"agent-rca-{project_id[:16]}"
     env["AGENT_RCA_LOCAL_IMAGE_PREFIX"] = project_name
-    command = docker + ["compose", "--project-name", project_name,
-                        "--env-file", os.devnull, "-f", str(COMPOSE), "-f", str(IMAGE_OVERRIDE)]
+    command = docker + ["compose", "--project-name", project_name, "--env-file", os.devnull]
+    for path in files:
+        command.extend(("-f", str(path)))
     if docker_call(command + ["config", "--quiet"], env).returncode:
         raise CheckError("Compose rejected the project. Check Docker Compose v2 and project settings.")
     if docker_call(docker + ["info", "--format", "{{.ServerVersion}}"], env).returncode:
@@ -354,10 +523,11 @@ def doctor(project, config, adapter):
                        "detail": "Prometheus scope uses namespace without a cluster label. Use a distinct namespace or add cluster labeling when clusters share Prometheus."})
     command = None
     try:
-        command = compose_command(project, compose_env(project, adapter))
+        command = compose_command(project, runtime_env(project, config, adapter))
         checks.append({"check": "compose", "status": "ok", "detail": "Local Docker and Compose config are accessible."})
-    except (CheckError, OSError) as error:
-        detail = str(error) if isinstance(error, CheckError) else "Read the project .env and check file permissions."
+    except (CheckError, OSError, ValueError) as error:
+        detail = str(error) if isinstance(error, (CheckError, ValueError)) else (
+            "Read the project .env and check file permissions.")
         checks.append({"check": "compose", "status": "error", "detail": detail})
     profiles = []
     try:
@@ -403,11 +573,123 @@ def doctor(project, config, adapter):
     return {"status": "blocked" if failed else "ready", "checks": checks, "profiles": profiles}, command
 
 
+def runtime_env(project, config, adapter):
+    values = compose_env(project, adapter)
+    if config["prometheus_url"] is None:
+        raise CheckError("Configure Prometheus with connect prometheus.")
+    if "runtime_prometheus_url" in config:
+        values["PROMETHEUS_BASE_URL"] = config["runtime_prometheus_url"]
+    if config.get("model") == "anthropic":
+        token = os.environ.get("ANTHROPIC_API_KEY", "")
+        if not token.strip():
+            raise CheckError("Set ANTHROPIC_API_KEY in the process environment before starting.")
+        values.update(AGENT_RCA_MODEL_ENABLED="true", ANTHROPIC_API_KEY=token)
+    otel = integration("otel", required=False)
+    if otel:
+        values.update(otel.compose_env(project))
+    return values
+
+
+def save_project(project, config):
+    # Both sides of the Prometheus connection are changed in one atomic replacement.
+    with tempfile.TemporaryDirectory(dir=project) as temporary:
+        pending = Path(temporary) / "project.json"
+        private_write(pending, json.dumps(config, indent=2) + "\n")
+        pending.replace(project / "project.json")
+
+
+@contextmanager
+def connection_lock(project):
+    lock = project / ".connection-lock"
+    try:
+        lock.mkdir(mode=0o700)
+    except FileExistsError:
+        raise CheckError("A connection update is already in progress.") from None
+    try:
+        yield
+    finally:
+        lock.rmdir()
+
+
+def update_connection(args, project, config):
+    target = args.target
+    connect = args.command == "connect"
+    if target in INTEGRATIONS:
+        options = {field: getattr(args, field) for field in INTEGRATIONS[target]} if connect else None
+        detail = change_integration(project, target, options)
+    elif target == "model":
+        config["model"] = model_option(args.provider) if connect else "off"
+        detail = ("Set ANTHROPIC_API_KEY in the process environment before starting."
+                  if config["model"] == "anthropic" else "RCA model generation is disabled.")
+        save_project(project, config)
+    else:
+        config["prometheus_url"] = endpoint(args.url) if connect else None
+        if connect:
+            config["runtime_prometheus_url"] = runtime_prometheus_url(
+                config["prometheus_url"], args.runtime_prometheus_url)
+        else:
+            config.pop("runtime_prometheus_url", None)
+        save_project(project, config)
+        detail = "Run doctor to check the updated configuration."
+    return {"status": "configured" if connect else "disconnected",
+            "target": target, "detail": detail}, 0
+
+
+def connection_status(project, config):
+    model = config.get("model", "off")
+    result = {
+        "prometheus": "configured" if config["prometheus_url"] else "disconnected",
+        "model": "disabled" if model == "off" else (
+            "configured" if os.environ.get("ANTHROPIC_API_KEY", "").strip()
+            else "missing ANTHROPIC_API_KEY"),
+    }
+    for target in INTEGRATIONS:
+        setup = integration(target, required=False)
+        result[target] = setup.status(project) if setup else "unavailable"
+    return result
+
+
+def config_view(project, config, adapter):
+    # Only expose known public fields. Endpoint paths may contain credentials.
+    def public_endpoint(value):
+        if value:
+            parsed = urlsplit(value)
+            return f"{parsed.scheme}://{parsed.netloc}" + ("/[redacted]" if parsed.path.rstrip("/") else "")
+        return None
+
+    values = compose_env(project, adapter)
+    return {
+        "cluster": adapter.cluster_id,
+        "namespace": adapter.namespace,
+        "environment": config["environment"],
+        "prometheus_url": public_endpoint(config["prometheus_url"]),
+        "runtime_prometheus_url": public_endpoint(
+            config.get("runtime_prometheus_url", values["PROMETHEUS_BASE_URL"])
+            if config["prometheus_url"] else None),
+        "viewer_url": public_endpoint(config.get("viewer_url")),
+        "model": config.get("model", "off"),
+        "webhook_port": int(values["WEBHOOK_PORT"]),
+        "viewer_port": int(values["VIEWER_PORT"]),
+        "credentials": {key: "[redacted]" for key in CREDENTIALS},
+    }
+
+
 def execute(args):
-    project = args.project_dir.resolve()
     if args.command == "init":
-        return init(args, project)
+        load_init_options(args)
+        if args.interactive and not interactive_init(args):
+            return {"status": "cancelled", "detail": "초기화를 취소했습니다."}, 0
+        return init(args, args.project_dir.resolve())
+    project = args.project_dir.resolve()
+    if args.command in {"connect", "disconnect"}:
+        with connection_lock(project):
+            config, _ = load_project(project)
+            return update_connection(args, project, config)
     config, adapter = load_project(project)
+    if args.command == "status":
+        return connection_status(project, config), 0
+    if args.command == "config":
+        return config_view(project, config, adapter), 0
     if args.command == "discover":
         return discover(config, adapter)
     report, compose = doctor(project, config, adapter)
@@ -427,32 +709,52 @@ def execute(args):
 def parser():
     cli = argparse.ArgumentParser(prog="agent-rca")
     commands = cli.add_subparsers(dest="command", required=True)
-    for verb in ("init", "discover", "doctor", "start"):
+    for verb in ("init", "discover", "doctor", "start", "status", "config", "connect", "disconnect"):
         command = commands.add_parser(verb)
-        command.add_argument("--project-dir", type=Path, default=Path(".agent-rca"))
+        command.add_argument("--project-dir", type=Path,
+                             default=argparse.SUPPRESS if verb == "init" else Path(".agent-rca"))
         command.add_argument("--json", action="store_true")
         if verb == "init":
-            command.add_argument("--cluster", default="single-host")
-            command.add_argument("--cluster-label")
-            command.add_argument("--namespace", default="app")
-            command.add_argument("--environment", default="standalone")
-            command.add_argument("--service", default="app-server")
-            command.add_argument("--operation", default="handle-request")
-            command.add_argument("--alertname", default="AppServerRequestSlow")
-            command.add_argument("--prometheus-url", default="http://localhost:9090")
-            command.add_argument("--runtime-prometheus-url")
-            command.add_argument("--viewer-url")
-            command.add_argument("--webhook-port", type=int, default=8080)
-            command.add_argument("--viewer-port", type=int, default=3100)
+            mode = command.add_mutually_exclusive_group()
+            mode.add_argument("--interactive", action="store_true")
+            mode.add_argument("--non-interactive", action="store_true")
+            command.add_argument("--config", type=Path, help="YAML file for non-interactive setup")
+            command.add_argument("--model", choices=MODELS, default=argparse.SUPPRESS)
+            for key, default in INIT_OPTIONS.items():
+                command.add_argument("--" + key.replace("_", "-"), default=argparse.SUPPRESS,
+                                     type=int if type(default) is int else str)
         if verb == "start":
             command.add_argument("--dry-run", action="store_true")
+        if verb in {"connect", "disconnect"}:
+            targets = command.add_subparsers(dest="target", required=True)
+            for target in (*INTEGRATIONS, "prometheus", "model"):
+                target_parser = targets.add_parser(target)
+                target_parser.add_argument("--project-dir", type=Path, default=argparse.SUPPRESS)
+                target_parser.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+                if verb == "disconnect":
+                    continue
+                for field in INTEGRATIONS.get(target, ()):
+                    target_parser.add_argument("--" + field, required=True)
+                if target == "model":
+                    target_parser.add_argument("provider", help="anthropic or off")
+                elif target == "prometheus":
+                    target_parser.add_argument("--url", "--prometheus-url", required=True)
+                    target_parser.add_argument("--runtime-prometheus-url")
     return cli
 
 
 def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
     args = parser().parse_args(argv)
     try:
+        if args.command == "init":
+            if args.config and not args.non_interactive:
+                raise CheckError("Use --config with --non-interactive.")
+            if argv == ["init"] and sys.stdin.isatty() and sys.stdout.isatty():
+                args.interactive = True
         result, code = execute(args)
+    except (EOFError, KeyboardInterrupt):
+        result, code = {"status": "cancelled", "detail": "작업을 취소했습니다."}, 130
     except CheckError as error:
         result, code = {"status": "error", "detail": str(error)}, 1
     except ImportError:
@@ -461,7 +763,7 @@ def main(argv=None):
         # Parser errors can contain full config values. Do not replay them.
         result, code = {"status": "error", "detail": "Check project files, adapter schema and read permissions."}, 1
     if args.json or "status" not in result:
-        print(json.dumps(result, indent=2))
+        print(json.dumps(result, indent=2, ensure_ascii=args.json))
     else:
         print(result["status"])
         if "detail" in result:
