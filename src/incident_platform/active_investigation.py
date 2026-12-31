@@ -17,7 +17,7 @@ _FAMILIES = frozenset({
 _PUBLIC_SIGNALS = frozenset({
     "utilization", "wait_ms", "queue_depth", "timeout_rate", "error_rate",
     "latency_ms", "change", "lock_wait_ms", "request_rate", "unavailable",
-    "cpu_throttle", "duration_ms",
+    "cpu_throttle", "duration_ms", "lock_conflict",
 })
 _TIME_BUDGET_SECONDS = 20.0
 
