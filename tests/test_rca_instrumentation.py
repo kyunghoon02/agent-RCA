@@ -4,12 +4,19 @@ import argparse
 from contextlib import redirect_stderr, redirect_stdout
 import io
 import json
+import os
 from pathlib import Path
+import shutil
+import stat
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
+import zipfile
 
 from tools import rca_instrumentation as instrument
+from tools import rca_instrumentation_bundle as bundle
 from tools import rca_otel_setup as otel
 
 
@@ -35,6 +42,75 @@ class InstrumentationTest(unittest.TestCase):
         with redirect_stdout(stdout):
             code = instrument.handle(args)
         return code, json.loads(stdout.getvalue())
+
+    def offline_options(self, runtime, entry, contents, extra=()):
+        archive = self.root / "bundle.zip"
+        with zipfile.ZipFile(archive, "w") as zipped:
+            zipped.writestr("bundle.json", json.dumps({
+                "version": 1, "runtime": runtime, "entry": entry,
+            }))
+            zipped.writestr(entry, contents)
+            for name, content in extra:
+                zipped.writestr(name, content)
+        return ("--app-dir", str(self.app), "--runtime", runtime, "--otel",
+                "--offline-bundle", str(archive), "--bundle-sha256", instrument.digest(archive))
+
+    def test_offline_lifecycle_for_python_and_node(self):
+        python_stub = (
+            "import subprocess, sys\n"
+            "def run():\n"
+            "    print('python instrumented', flush=True)\n"
+            "    raise SystemExit(subprocess.call(sys.argv[1:]))\n"
+        )
+        node = shutil.which("node")
+        cases = [("python", bundle.PYTHON_ENTRY, python_stub,
+                  [sys.executable, "-c", "print('app')"])]
+        if node:
+            cases.append(("node", bundle.NODE_PACKAGE + "build/src/register.js",
+                          "console.log('node instrumented');", [node, "-e", "console.log('app')"]))
+        env = {**os.environ, "OTEL_SERVICE_NAME": "test",
+               "OTEL_EXPORTER_OTLP_ENDPOINT": "http://127.0.0.1:4318"}
+        for runtime, entry, contents, app_command in cases:
+            with self.subTest(runtime=runtime):
+                extra = [(entry.replace("__init__.py", "sitecustomize.py"), "")]
+                options = self.offline_options(runtime, entry, contents,
+                                               extra if runtime == "python" else ())
+                code, plan = self.run_cli("plan", *options)
+                self.assertEqual(code, 0)
+                self.assertEqual(plan["offline_bundle"]["entry"], "offline/" + entry)
+                self.assertFalse(self.managed.exists())
+                self.assertEqual(self.run_cli("apply", *options)[0], 1)
+                self.assertEqual(self.run_cli("apply", *options, "--approve")[0], 0)
+                command = [sys.executable, str(self.managed / "launch.py"), "--", *app_command]
+                run = subprocess.run(command, env=env, capture_output=True, text=True, timeout=15)
+                self.assertEqual(run.returncode, 0, run.stderr)
+                self.assertEqual(run.stdout.splitlines(), [runtime + " instrumented", "app"])
+                self.assertEqual(self.run_cli("status")[1]["status"], "applied")
+                destination = self.managed / "offline" / entry
+                original = destination.read_bytes()
+                destination.write_bytes(b"changed")
+                self.assertEqual(self.run_cli("status")[1]["status"], "modified")
+                self.assertEqual(self.run_cli("remove", "--approve")[0], 1)
+                self.assertEqual(subprocess.run(command, env=env, capture_output=True,
+                                                timeout=15).returncode, 2)
+                self.assertEqual(destination.read_bytes(), b"changed")
+                destination.write_bytes(original)
+                self.assertEqual(self.run_cli("remove", "--approve")[1]["status"], "removed")
+                self.assertFalse(self.managed.exists())
+
+    def test_offline_bundle_rejects_wrong_hash_and_unsafe_entries(self):
+        options = self.offline_options("python", bundle.PYTHON_ENTRY, "")
+        self.assertEqual(self.run_cli("apply", *options[:-1], "0" * 64, "--approve")[0], 1)
+        link = zipfile.ZipInfo("dependency.py")
+        link.create_system = 3
+        link.external_attr = (stat.S_IFLNK | 0o777) << 16
+        for entry in ("../escape", "/absolute", "C:/absolute", "NUL.txt", link):
+            with self.subTest(entry=entry):
+                options = self.offline_options("python", bundle.PYTHON_ENTRY, "",
+                                               [(entry, "/outside")])
+                self.assertEqual(self.run_cli("plan", *options)[0], 1)
+                self.assertEqual(self.run_cli("apply", *options, "--approve")[0], 1)
+                self.assertFalse(self.managed.exists())
 
     def test_read_only_discovery_requires_explicit_selection(self):
         for name in ("pom.xml", "requirements.txt", "package.json", "service.csproj", "go.mod", "Cargo.toml"):

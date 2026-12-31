@@ -8,12 +8,15 @@ from pathlib import Path
 import shutil
 import stat
 import tempfile
+import zipfile
 
 from tools import rca_otel_setup as otel_setup
+from tools import rca_instrumentation_bundle as bundle
 
 
 MANAGED = "instrumentation"
 MANIFEST = "manifest.json"
+BUNDLE = bundle.BUNDLE
 MARKERS = {
     "java": ("pom.xml", "build.gradle", "build.gradle.kts", "*.jar"),
     "python": ("pyproject.toml", "requirements.txt", "setup.py", "Pipfile"),
@@ -55,15 +58,17 @@ INSTALL_GUIDE = {
     ),
 }
 LAUNCHER = '''"""Run only when ready to start an instrumented application."""
+import hashlib
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import re
 import stat
 import subprocess
 import sys
 
 RUNTIME = {runtime!r}
+OFFLINE_ENTRY = {offline_entry!r}
 {validation}
 
 
@@ -147,6 +152,24 @@ def main():
         if not agent.is_absolute() or not agent.is_file():
             return fail()
         command.insert(1, "-javaagent:" + str(agent))
+    elif OFFLINE_ENTRY:
+        directory = Path(__file__).absolute().parent
+        try:
+            checked_path(directory)
+            state, files = inventory(directory)
+            if state != "applied" or BUNDLE + "/" + OFFLINE_ENTRY not in files:
+                return fail()
+        except (OSError, ValueError, InstrumentationError):
+            return fail()
+        if RUNTIME == "python":
+            target = str(directory / BUNDLE)
+            env["PYTHONPATH"] = os.pathsep.join(filter(None, (target, env.get("PYTHONPATH"))))
+            env["PYTHONDONTWRITEBYTECODE"] = "1"
+            bootstrap = ("import sys; from opentelemetry.instrumentation.auto_instrumentation "
+                         "import run; sys.argv = sys.argv[1:]; run()")
+            command = [command[0], "-P", "-c", bootstrap, "opentelemetry-instrument", *command]
+        else:
+            command[1:1] = ["--require", str(directory / BUNDLE / OFFLINE_ENTRY)]
     elif RUNTIME == "python":
         wrapper = Path(env.get("RCA_PYTHON_INSTRUMENT", ""))
         if not wrapper.is_absolute() or not wrapper.is_file():
@@ -222,6 +245,10 @@ def register(subparsers):
             parser.add_argument("--postgres", action="store_true")
             parser.add_argument("--java-agent", type=Path,
                                 help="검토한 로컬 Java agent JAR을 관리 경로로 복사")
+            parser.add_argument("--offline-bundle", type=Path,
+                                help="검토한 로컬 계측 ZIP. 루트 bundle.json에 version: 1, "
+                                     "runtime: python 또는 node, entry: ZIP 내부 진입점 경로를 지정")
+            parser.add_argument("--bundle-sha256", help="검토한 계측 ZIP의 SHA-256")
         if action in {"apply", "remove"}:
             parser.add_argument("--approve", action="store_true")
 
@@ -262,7 +289,7 @@ def discover(app):
     return detected
 
 
-def launcher_source(runtime):
+def launcher_source(runtime, offline_entry=None):
     # Bundle the setup validator so the generated launcher stays standalone.
     constants = ("DIRECTORY", "STATE", "OVERRIDE", "GUIDE", "IGNORE", "IGNORE_RULE",
                  "IMAGES", "ENDPOINT")
@@ -273,7 +300,37 @@ def launcher_source(runtime):
         inspect.getsource(otel_setup._name),
         inspect.getsource(otel_setup._read),
     ))
-    return LAUNCHER.format(runtime=runtime, validation="\n".join(validation))
+    if offline_entry:
+        validation.extend(f"{name} = {globals()[name]!r}" for name in ("MANIFEST", "ALLOWED", "BUNDLE"))
+        validation.extend(inspect.getsource(item) for item in (
+            InstrumentationError, file_info, checked_path, regular_file, digest,
+            bundle.safe_name, managed_name, inventory,
+        ))
+    return LAUNCHER.format(runtime=runtime, offline_entry=offline_entry,
+                           validation="\n".join(validation))
+
+
+def offline_bundle(args, runtime, project):
+    source = args.offline_bundle
+    checksum = args.bundle_sha256
+    if source is None and checksum is None:
+        return None, None, []
+    if (source is None or not checksum or not args.otel or runtime not in ("python", "node")
+            or len(checksum) != 64 or any(c not in "0123456789abcdefABCDEF" for c in checksum)):
+        raise InstrumentationError("Python 또는 Node --otel에 --offline-bundle과 --bundle-sha256을 함께 지정하세요.")
+    source = checked_path(source)
+    if source.is_relative_to(project / MANAGED) or not regular_file(source):
+        raise InstrumentationError("별도의 로컬 계측 ZIP을 지정하세요.")
+    with source.open("rb") as stream:
+        payload = stream.read(bundle.MAX_ARCHIVE + 1)
+    if len(payload) > bundle.MAX_ARCHIVE or hashlib.sha256(payload).hexdigest() != checksum.lower():
+        raise InstrumentationError("계측 ZIP 크기 또는 SHA-256을 확인하세요.")
+    try:
+        with bundle.open_archive(payload) as archive:
+            entry, files = bundle.files_in_archive(archive, runtime)
+    except (ValueError, zipfile.BadZipFile, RuntimeError, RecursionError) as error:
+        raise InstrumentationError("계측 ZIP의 bundle.json과 파일 구성을 확인하세요.") from error
+    return payload, entry, sorted(files)
 
 
 def make_plan(args, project):
@@ -285,6 +342,7 @@ def make_plan(args, project):
     if args.otel and not runtime:
         raise InstrumentationError("계측할 런타임을 --runtime으로 지정하세요.")
     source = None
+    payload, offline_entry, offline_files = offline_bundle(args, runtime, project)
     if args.java_agent:
         if not args.otel or runtime != "java":
             raise InstrumentationError("--java-agent는 Java와 --otel을 함께 지정해야 합니다.")
@@ -297,7 +355,7 @@ def make_plan(args, project):
     if args.otel and runtime in MANUAL:
         instructions.append(MANUAL[runtime])
     elif args.otel:
-        files["launch.py"] = launcher_source(runtime)
+        files["launch.py"] = launcher_source(runtime, offline_entry)
         files["otel.env.example"] = (
             "# 기존 OTLP 설정을 실행 프로세스의 환경에 설정하세요.\n"
             "# OTEL_SERVICE_NAME=my-service\n"
@@ -315,7 +373,13 @@ def make_plan(args, project):
             f"프로젝트 OTLP 설정을 사용하려면 python launch.py --use-project-otel -- {command} <기존 인수>를 실행하세요. "
             "기존 OTLP 헤더 환경 변수는 실행 전에 비우세요."
         )
-        instructions.extend(INSTALL_GUIDE.get(runtime, ()))
+        if offline_entry:
+            instructions.append(
+                "apply --approve로 SHA-256을 확인한 ZIP을 관리 경로에 설치하세요. "
+                "설치 시 코드를 실행하지 않으며 실행기는 번들 진입점을 자동으로 사용합니다."
+            )
+        else:
+            instructions.extend(INSTALL_GUIDE.get(runtime, ()))
         if source:
             files["opentelemetry-javaagent.jar"] = source
     if args.postgres:
@@ -334,15 +398,29 @@ def make_plan(args, project):
         )
     result = {
         "detected": detected, "runtime": runtime, "otel": args.otel,
-        "postgres": args.postgres, "files": sorted({MANIFEST, *files}) if files else [],
+        "postgres": args.postgres, "files": sorted(
+            {MANIFEST, *files, *(f"{BUNDLE}/{name}" for name in offline_files)}
+        ) if files else [],
         "instructions": instructions,
     }
-    return result, files
+    if offline_entry:
+        result["offline_bundle"] = {
+            "path": str(args.offline_bundle.absolute()), "sha256": args.bundle_sha256.lower(),
+            "entry": f"{BUNDLE}/{offline_entry}", "file_count": len(offline_files),
+        }
+    return result, files, payload
 
 
 def digest(path):
     with path.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def managed_name(name):
+    return name in ALLOWED or (name.startswith(BUNDLE + "/") and safe_name(name))
+
+
+safe_name = bundle.safe_name
 
 
 def inventory(directory):
@@ -351,25 +429,41 @@ def inventory(directory):
     if not directory.is_dir():
         return "modified", {}
     manifest = directory / MANIFEST
-    if not regular_file(manifest) or manifest.stat().st_size > 8192:
+    if not regular_file(manifest) or manifest.stat().st_size > 4 * 1024 * 1024:
         return "modified", {}
     try:
         data = json.loads(manifest.read_text(encoding="utf-8"))
         files = data["files"]
-        if data["version"] != 1 or not isinstance(files, dict) or not files or files.keys() - ALLOWED:
+        version = data["version"]
+        if (version not in (1, 2) or not isinstance(files, dict) or not files
+                or len(files) > 10006
+                or any(not managed_name(name) or (version == 1 and name not in ALLOWED)
+                       for name in files)):
             return "modified", {}
-    except (AttributeError, KeyError, TypeError, ValueError):
+    except (AttributeError, KeyError, TypeError, ValueError, RecursionError):
         return "modified", {}
-    if {item.name for item in directory.iterdir()} != {MANIFEST, *files}:
-        return "modified", {}
+    children = {}
+    for name in (MANIFEST, *files):
+        relative = Path(name)
+        for child in (relative, *relative.parents):
+            if child.parts:
+                children.setdefault(child.parent, set()).add(child.name)
+    for parent, names in sorted(children.items(), key=lambda item: len(item[0].parts)):
+        path = directory / parent
+        if not file_info(path) or not path.is_dir():
+            return "modified", {}
+        if {item.name for item in path.iterdir()} != names:
+            return "modified", {}
     for name, expected in files.items():
         path = directory / name
-        if not regular_file(path) or digest(path) != expected:
+        if (not regular_file(path)
+                or (name.startswith(BUNDLE + "/") and path.stat().st_size > 32 * 1024 * 1024)
+                or digest(path) != expected):
             return "modified", {}
     return "applied", files
 
 
-def install(project, files):
+def install(project, files, payload, runtime):
     directory = project / MANAGED
     if not project.is_dir() or not regular_file(project / "project.json"):
         raise InstrumentationError("기존 Agent-RCA 프로젝트 디렉터리를 지정하세요.")
@@ -386,8 +480,22 @@ def install(project, files):
             else:
                 destination.write_text(contents, encoding="utf-8")
             hashes[name] = digest(destination)
+        if payload is not None:
+            try:
+                with bundle.open_archive(payload) as archive:
+                    _, entries = bundle.files_in_archive(archive, runtime)
+                    for name, entry in entries.items():
+                        relative = f"{BUNDLE}/{name}"
+                        destination = staging / relative
+                        destination.parent.mkdir(parents=True, exist_ok=True)
+                        with archive.open(entry) as stream, destination.open("xb") as target:
+                            shutil.copyfileobj(stream, target)
+                        hashes[relative] = digest(destination)
+            except (zipfile.BadZipFile, RuntimeError, NotImplementedError, EOFError) as error:
+                raise InstrumentationError("계측 ZIP의 파일을 읽을 수 없습니다.") from error
         (staging / MANIFEST).write_text(
-            json.dumps({"version": 1, "files": hashes}, indent=2) + "\n", encoding="utf-8"
+            json.dumps({"version": 2 if payload is not None else 1, "files": hashes}, indent=2)
+            + "\n", encoding="utf-8"
         )
         if file_info(directory):
             raise InstrumentationError("관리 경로가 이미 있습니다.")
@@ -401,25 +509,31 @@ def execute(args):
     project = checked_path(args.project_dir)
     directory = project / MANAGED
     if action in {"plan", "apply"}:
-        result, files = make_plan(args, project)
+        result, files, payload = make_plan(args, project)
         if action == "plan":
             return {"status": "planned", **result}
         if not (args.otel or args.postgres):
             raise InstrumentationError("적용할 기능을 --otel 또는 --postgres로 지정하세요.")
         if not files:
             return {"status": "manual", **result}
-        install(project, files)
+        install(project, files, payload, result["runtime"])
         return {"status": "applied", **result}
     state, files = inventory(directory)
     if action == "status" or state == "absent":
         return {"status": state, "files": sorted(files)}
     if state == "modified":
         raise InstrumentationError("관리 파일이 변경되었거나 확인할 수 없어 삭제를 중단했습니다.")
+    parents = set()
     for name in files:
         path = directory / name
+        checked_path(path)
         if not regular_file(path) or digest(path) != files[name]:
             raise InstrumentationError("관리 파일이 변경되어 삭제를 중단했습니다.")
         path.unlink()
+        parents.update(parent for parent in path.parents if parent.is_relative_to(directory)
+                       and parent != directory)
+    for parent in sorted(parents, key=lambda path: len(path.parts), reverse=True):
+        parent.rmdir()
     (directory / MANIFEST).unlink()
     directory.rmdir()
     return {"status": "removed", "files": sorted(files)}
