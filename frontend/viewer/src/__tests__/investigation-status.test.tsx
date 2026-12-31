@@ -10,12 +10,26 @@ const failure: InvestigationStatus = {
 };
 
 it("shows a missing result with an actionable investigation status", () => {
+  const missing: InvestigationStatus = {
+    execution: "unknown", assessment: "insufficient_evidence", queries: null,
+    reasons: ["result_missing", "insufficient_evidence"],
+  };
+  render(<InvestigationPanel result={null} status={missing} evidenceIds={[]}
+    onFocusEvidence={vi.fn()} stale={false} />);
+
+  expect(screen.getByText("조사 결과 없음")).toBeVisible();
+  expect(screen.getByText(/결과 저장 상태를 확인하세요/)).toBeVisible();
+  expect(screen.getByText("조회 건수 기록 없음")).toBeVisible();
+  expect(screen.queryByText("조사 실패")).toBeNull();
+});
+
+it("shows an explicit execution error separately from a missing result", () => {
   render(<InvestigationPanel result={null} status={failure} evidenceIds={[]}
     onFocusEvidence={vi.fn()} stale={false} />);
 
   expect(screen.getByText("조사 실패")).toBeVisible();
-  expect(screen.getByText(/결과 저장 상태를 확인하세요/)).toBeVisible();
-  expect(screen.getByText("조회 건수 기록 없음")).toBeVisible();
+  expect(screen.getByText("조사 실행 오류")).toBeVisible();
+  expect(screen.queryByText("조사 결과 없음")).toBeNull();
 });
 
 it("shows coexisting limits and normal evidence in the corresponding service rows", () => {

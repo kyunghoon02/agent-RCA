@@ -2,6 +2,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { formatTimestamp } from "@/lib/format";
+import { RequestComparison } from "./request-comparison";
 import type {
   CodeOverlap,
   CrossServiceInvestigation,
@@ -50,7 +51,8 @@ const assessmentLabels: Record<InvestigationStatus["assessment"], string> = {
 };
 
 const reasonDetails: Record<InvestigationStatus["reasons"][number], [string, string]> = {
-  investigation_error: ["조사 결과 없음", "조사 실행 여부와 결과 저장 상태를 확인하세요."],
+  result_missing: ["조사 결과 없음", "조사 대기열과 워커의 실행 기록, 결과 저장 상태를 확인하세요."],
+  investigation_error: ["조사 실행 오류", "워커 로그에서 실행 오류를 확인하세요."],
   query_failure: ["조회 실패", "데이터 소스 연결과 조회 권한을 확인하세요."],
   telemetry_missing: ["계측 누락", "장애 시간대의 지표 수집과 서비스 라벨을 확인하세요."],
   time_budget: ["시간 한도 소진", "같은 시간 범위에서 미확인 신호를 개별 조회하세요."],
@@ -238,7 +240,7 @@ function ServiceReassessment({ result }: { result: CrossServiceInvestigation }) 
         </div>
       )}
       <ul className="space-y-2">
-        {services.map(({ service, rank, original_rank, onset, role, findings, observations, code_correlations, status }) => {
+        {services.map(({ service, rank, original_rank, onset, role, findings, observations, code_correlations, status, ranking, differential }) => {
           const tied = rank !== null && (rankCounts.get(rank) ?? 0) > 1;
           const lookup: EvidenceLookup = {
             observations: new Map(observations.map((item) => [item.evidence_id, item])),
@@ -261,6 +263,7 @@ function ServiceReassessment({ result }: { result: CrossServiceInvestigation }) 
                 </p>
               )}
               {status && <StatusSummary status={status} />}
+              {(ranking || differential) && <RequestComparison ranking={ranking} differential={differential} />}
               <CodeOverlaps overlaps={code_correlations} lookup={lookup} />
               {(findings.length > 0 || observations.length > 0) && (
                 <details>

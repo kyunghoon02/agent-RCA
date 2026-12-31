@@ -35,10 +35,43 @@ export interface InvestigationStatus {
   assessment: "anomaly_observed" | "normal_observed" | "insufficient_evidence";
   queries: { success: number; failure: number; missing: number } | null;
   reasons: (
-    "investigation_error" | "query_failure" | "telemetry_missing" |
+    "result_missing" | "investigation_error" | "query_failure" | "telemetry_missing" |
     "time_budget" | "cost_budget" | "probe_budget" | "insufficient_evidence"
   )[];
 }
+
+export interface ServiceRanking {
+  score: number;
+  status: "supported" | "counterevidence" | "held";
+  adjustments: { reason: string; points: number }[];
+}
+
+export interface RequestMetricComparison {
+  control_samples: number;
+  affected_samples: number;
+  control_value: number | null;
+  affected_value: number | null;
+  eligible: boolean;
+}
+
+export interface RequestRouteComparison {
+  control_requests: number;
+  affected_requests: number;
+  control_present: number;
+  affected_present: number;
+  error_rate?: RequestMetricComparison;
+  duration_ms?: RequestMetricComparison;
+  self_ms?: RequestMetricComparison;
+}
+
+export interface RequestCohortComparison {
+  status: "insufficient" | "positive" | "negative" | "neutral" | "mixed";
+  eligible_routes: number;
+  route_count: number;
+  routes: RequestRouteComparison[];
+}
+
+export type RequestDifferential = Partial<Record<"error" | "latency", RequestCohortComparison>>;
 
 export interface CrossServiceInvestigation {
   services: {
@@ -48,6 +81,8 @@ export interface CrossServiceInvestigation {
     onset: string | null;
     role: string;
     status?: InvestigationStatus;
+    ranking?: ServiceRanking;
+    differential?: RequestDifferential;
     findings: InvestigationFinding[];
     observations: InvestigationObservation[];
     code_correlations: CodeOverlap[];

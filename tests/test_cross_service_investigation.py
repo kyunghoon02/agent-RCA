@@ -57,6 +57,8 @@ class CrossServiceInvestigationTests(unittest.TestCase):
             result = run_cross_service(self.assessment, self.targets, "checkout", run)
         self.assertEqual(result["stop_reason"], "investigation_error")
         self.assertEqual(result["findings"], [])
+        primary = next(row for row in result["cross_service"]["services"] if row["service"] == "checkout")
+        self.assertEqual(primary["probe_summary"]["stop"], "investigation_error")
         self.assertEqual(
             [(row["service"], row["role"]) for row in result["cross_service"]["services"]],
             [

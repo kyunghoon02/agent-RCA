@@ -82,12 +82,19 @@ def select_targets(assessment, localization, scope, allowed, primary, entrypoint
     return targets
 
 
+def _empty_result(stop_reason):
+    return {
+        "findings": [], "observations": [], "probe_keys": [], "steps": [],
+        "proposals": [], "rounds": 0, "stop_reason": stop_reason,
+    }
+
+
 def _run_service(run, service, budget):
     try:
         return run(service, budget)
     except Exception:
         _LOGGER.warning("Investigation failed for service %s", service, exc_info=True)
-        return None
+        return _empty_result("investigation_error")
 
 
 def _relations(propagation, targets, onsets, tolerance):
@@ -177,10 +184,7 @@ def run_cross_service(assessment, targets, primary, run, *, include_correlations
 
     primary_result = results[primary]
     if primary_result is None:
-        primary_result = {
-            "findings": [], "observations": [], "probe_keys": [], "steps": [],
-            "proposals": [], "rounds": 0, "stop_reason": "investigation_error",
-        }
+        primary_result = _empty_result("result_missing")
     if include_correlations and "code_correlations" not in primary_result:
         primary_result["code_correlations"] = []
     return {**primary_result, "cross_service": {"services": ranked, "relations": relations}}
