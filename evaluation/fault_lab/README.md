@@ -47,6 +47,30 @@ $env:RUN_FAULT_LAB_DOCKER = '1'
 python -m unittest discover -s tests -p test_fault_lab.py
 ```
 
+## Run a synthetic stress test
+
+The matrix combines nine fault families with four call graphs and three
+telemetry conditions. It produces 108 fault cases and 60 controls. These
+are generated traces. Report their scores separately from Docker runs.
+
+```powershell
+$matrix = Join-Path $env:TEMP 'rca-matrix-example'
+python evaluation/fault_lab/generate_matrix.py --seed 20261231 --public-dir "$matrix/public" --private-dir "$matrix/private"
+$env:PYTHONPATH = 'src'
+python tools/analyze_fault_lab.py "$matrix/public/observations.jsonl" --latency-threshold-ms 250 | Set-Content -Encoding ascii "$matrix/answers.jsonl"
+python tools/score_fault_lab.py --truth "$matrix/private/truth.jsonl" --answers "$matrix/answers.jsonl"
+```
+
+For a blind run, choose a fresh seed. Give the analyst only the public
+observations and the latency threshold. Keep the seed, generator, truth and
+family manifest with the evaluator until predictions are frozen.
+
+Inspect control results by family. A route that normally takes over 250 ms
+can cross the global cutoff. An expected rejection looks like a failure
+when the input contains only a binary outcome. The control score counts
+any proposed service, including an unconfirmed lead. It measures how often
+the ranker suggests investigating a control, not the production alert rate.
+
 ## Compare predictions
 
 Run from the repository root with the project dependencies installed. Set
