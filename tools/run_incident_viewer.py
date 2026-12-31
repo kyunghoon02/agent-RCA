@@ -8,6 +8,11 @@ import threading
 from dataclasses import dataclass
 from typing import Any, Callable
 
+from incident_platform.embeddings import (
+    DEFAULT_OLLAMA_MODEL,
+    DEFAULT_OLLAMA_URL,
+    OllamaEmbeddingProvider,
+)
 from incident_platform.postgresql import PostgreSQLIncidentRepository
 from incident_platform.viewer import IncidentViewerQueryService
 from incident_platform.viewer_extensions import ViewerExtensions
@@ -41,6 +46,7 @@ class ViewerRuntimeConfig:
     postgres_database: str
     postgres_username: str
     postgres_password: str
+    memory_embedder: OllamaEmbeddingProvider | None = None
 
     def __post_init__(self) -> None:
         ViewerHTTPConfig(
@@ -52,6 +58,9 @@ class ViewerRuntimeConfig:
 
     @classmethod
     def from_environment(cls) -> "ViewerRuntimeConfig":
+        memory_search = os.environ.get("VIEWER_MEMORY_SEARCH_MODE", "lexical")
+        if memory_search not in {"lexical", "ollama-pgvector"}:
+            raise ValueError("VIEWER_MEMORY_SEARCH_MODE must be lexical or ollama-pgvector")
         return cls(
             bearer_token=_required_secret_environment("VIEWER_BEARER_TOKEN"),
             max_response_bytes=int(
@@ -62,6 +71,14 @@ class ViewerRuntimeConfig:
             postgres_database=_required_environment("POSTGRES_DATABASE"),
             postgres_username=_required_environment("POSTGRES_USERNAME"),
             postgres_password=_required_secret_environment("POSTGRES_PASSWORD"),
+            memory_embedder=(
+                OllamaEmbeddingProvider(
+                    model=os.environ.get("KNOWLEDGE_EMBEDDING_MODEL", DEFAULT_OLLAMA_MODEL),
+                    base_url=os.environ.get("OLLAMA_BASE_URL", DEFAULT_OLLAMA_URL),
+                    timeout_seconds=2.0,
+                )
+                if memory_search == "ollama-pgvector" else None
+            ),
         )
 
 
@@ -96,7 +113,7 @@ def build_application(config: ViewerRuntimeConfig) -> IncidentViewerWSGI:
             bearer_token=config.bearer_token,
             max_response_bytes=config.max_response_bytes,
         ),
-        extensions=ViewerExtensions(connect),
+        extensions=ViewerExtensions(connect, config.memory_embedder),
     )
     return IncidentViewerWSGI(api)
 
