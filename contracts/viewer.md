@@ -156,6 +156,7 @@ span 원문, 경로 이름은 공개하지 않는다.
 - `GET /api/v1/incidents/{incident_id}`: bounded artifact detail
 - `GET /api/v1/incidents/{incident_id}/work`: 안전한 work-state projection
 - `GET /api/v1/incidents/{incident_id}/investigation`: 추가 조사 결과와 관측값
+- `GET /api/v1/incidents/{incident_id}/investigation/evidence/{raw_ref}`: 같은 장애의 조사 요약에서 받은 관측별 참조로 저장된 표본을 읽는다. 응답은 `evidence_id`, `raw_ref`, `attributes`, `samples`를 포함한다. 참조가 없거나 조사 범위를 벗어나면 404를 반환한다. 요약에는 선택적 `attributes`와 `raw_ref`만 추가되며 표본은 상세 응답에만 포함된다.
 
 Viewer route에는 최소 16자 bearer token이 필요하다. 알 수 없는 query, 중복된 단일 query,
 mutation method, query/response size 상한 초과를 거부하고 응답에는 `no-store`를 지정한다.

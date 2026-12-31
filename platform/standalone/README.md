@@ -781,6 +781,37 @@ DB 호출 횟수에 따라 오류나 지연이 집중되는지 비교한다. 각
 키의 변경 기록과 이후 실행 버전을 대조한다. 원본 SQL이나 설정값을 넣지 말고
 리비전 ID만 제공한다. GitHub와 GitLab 저장소는 로컬에 있는 커밋을 사용한다.
 
+### 수집 가능한 증거 확인
+
+장애 시간과 서비스 이름을 지정하면 현재 설정에서 조사 구간과 기준 구간을 모두
+읽을 수 있는 Prometheus 신호를 확인할 수 있다. 아래 시간은 실제 장애 시간으로 바꾼다.
+
+```sh
+agent-rca evidence-catalog --service app-server --start 2026-01-01T00:00:00Z --end 2026-01-01T00:01:00Z --metadata-candidates --metric-prefix http_ --json
+```
+
+`--metadata-candidates`와 `--metric-prefix`를 함께 지정하면 범위에 맞는 일반 지표
+이름도 조회한다. 이 목록에 나타나도 자동으로 수집을 허용하지 않는다. Loki와 Tempo는
+설정에 등록한 별칭만 표시한다. 명령은 설정 파일을 변경하지 않는다.
+
+조사 설정에 `"discovery": {"enabled": true, "signal_prefixes": ["custom_"]}`를
+지정하면 워커가 조사할 때마다 해당 접두사에 맞는 새 기록 지표도 찾는다.
+예를 들어 `rca_investigation_custom_jobs`는 `signal="custom_jobs"`와 범위 및
+대상 레이블을 갖춰야 한다. 접두사로 허용하는 이름에는 개인정보를 넣지 않는다.
+새 지표가 조사 후보에 들어가도 그 자체로 원인을 확정하지 않는다.
+
+### 장애 증거 표본 조회
+
+기본값은 `RCA_EVIDENCE_DETAILS=0`이다. 독립 실행 환경의 `.env`에서 값을 `1`로
+바꾸고 조사 워커를 다시 생성하면 이후 조사부터 관측값별로 허용한 속성과
+장애 구간 표본을 최대 3개까지 조사 이력에 함께 저장한다. 기존 이력은 바뀌지 않는다.
+로그 전문, 임의 메시지와 스택은 저장하지 않는다. 표본에는 추적 ID가 포함될 수 있다.
+
+MCP에서 `get_incident_investigation`에 `incident_id`를 전달하고, 관측값에
+`raw_ref`가 있으면 같은 도구에 두 값을 함께 전달한다. 이 참조로 볼 수 있는 범위는
+해당 조사에 저장한 표본까지다. 원격 MCP는 해당 도구를 허용한 정책에
+`"allow_investigation_detail": true`도 지정해야 상세 정보를 제공한다.
+
 ### 미등록 원인 조사
 
 [캐시 장애 예시](../../config/examples/open-investigation.json)처럼 `open_signals`에
