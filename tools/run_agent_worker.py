@@ -51,6 +51,7 @@ from incident_platform.postgresql import (
 )
 from incident_platform.feedback import PostgreSQLFeedbackRepository
 from incident_platform.incident_groups import PostgreSQLIncidentGroups
+from incident_platform.investigation_policy import needs_investigation
 from incident_platform.investigation_runtime import (
     investigation_from_environment,
     investigation_memory_mode,
@@ -523,7 +524,7 @@ class AgentWorker:
         )
         follow_up = (
             self._investigation
-            if not self._config.investigation_async and run.report.get("sli_assessment")
+            if not self._config.investigation_async and needs_investigation(run.report)
             else None
         )
         try:

@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping
 
 from .evidence import parse_time
+from .investigation_policy import needs_investigation
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -198,7 +199,7 @@ def investigation_from_environment(
     )
 
     def follow_up(incident: Mapping[str, Any], report: Mapping[str, Any]) -> None:
-        if not report.get("sli_assessment"):
+        if not needs_investigation(report):
             return
         config = json.loads(Path(config_path).read_text(encoding="utf-8"))
         _investigate(
@@ -225,9 +226,9 @@ def _investigate(
     signal_hint_factory: Callable | None = None,
     request_collector: Callable | None = None,
 ) -> None:
-    assessment = report.get("sli_assessment")
-    if not assessment or incident["status"] != "REPORTED":
+    if not needs_investigation(report) or incident["status"] != "REPORTED":
         return
+    assessment = report["sli_assessment"]
     alert = incident.get("alert")
     labels = alert.get("labels") if isinstance(alert, Mapping) else None
     calibration_labels = labels if isinstance(labels, dict) else None
@@ -485,4 +486,7 @@ def _investigate(
             and impact.get("kind") == symptom else []
         )
         result = {**result, "attribution": {**attribution, "affected_services": affected}}
-    history.save(**identity, result={**result, "selection": selection})
+    result = {**result, "selection": selection}
+    if "report_id" in report:
+        result["source_report_id"] = report["report_id"]
+    history.save(**identity, result=result)
