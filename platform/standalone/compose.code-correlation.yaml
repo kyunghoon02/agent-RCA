@@ -1,0 +1,19 @@
+# Set KRCA_CHECKOUT_GIT_DIR to the host repository root.
+# Set ACTIVE_INVESTIGATION_CONFIG to a config with code_correlation.enabled set to true.
+# docker compose -f compose.yaml -f compose.code-correlation.yaml up -d --build
+x-checkout-repository: &checkout-repository
+  environment:
+    KRCA_CHECKOUT_GIT_DIR: /run/agent-rca/git/checkout
+  volumes:
+    - type: bind
+      source: ${KRCA_CHECKOUT_GIT_DIR:?set KRCA_CHECKOUT_GIT_DIR to the host repository root}
+      target: /run/agent-rca/git/checkout
+      read_only: true
+      bind:
+        create_host_path: false
+
+services:
+  agent-worker:
+    <<: *checkout-repository
+  investigation-worker:
+    <<: *checkout-repository
