@@ -132,12 +132,13 @@ class DeepRuntimeTests(unittest.TestCase):
             case = ReviewedInvestigation(
                 "prior", scope.environment, scope.cluster, scope.namespace, scope.service,
                 "real", scope.until - timedelta(days=2), prior,
-                confirmed_cause="different", cause_reviewed_at=scope.until - timedelta(days=1),
+                confirmed_cause="title:different cause", cause_reviewed_at=scope.until - timedelta(days=1),
             )
             return [
                 *[replace(case, incident_id=str(index)) for index in range(29)],
                 replace(case, incident_id="synthetic", cohort="experiment"),
                 replace(case, incident_id="late", cause_reviewed_at=scope.until),
+                replace(case, incident_id="prose", confirmed_cause="a different cause was observed"),
             ], {}
 
         with (
@@ -154,10 +155,17 @@ class DeepRuntimeTests(unittest.TestCase):
             load.side_effect = None
             load.return_value = [*cases, replace(cases[0], incident_id="extra")], metadata
             self.assertEqual(self.run_runtime(probes)["findings"], [{**finding, "level": "suspected"}])
-            self.incident["alert"]["labels"]["synthetic"] = "true"
-            self.assertEqual(self.run_runtime(probes)["findings"], [finding])
+            labels = self.incident["alert"]["labels"]
+            for marker, value in (
+                ("synthetic", "true"),
+                ("verification_id", "verification-test"),
+                ("controlled_fault_id", "fault-test"),
+                ("experiment_id", "experiment-test"),
+                ("replay_cohort", "experiment"),
+            ):
+                with self.subTest(marker=marker), patch.dict(labels, {marker: value}):
+                    self.assertEqual(self.run_runtime(probes)["findings"], [finding])
             self.assertEqual(load.call_count, 2)
-            self.incident["alert"]["labels"].pop("synthetic")
             load.side_effect = OSError("history unavailable")
             with self.assertLogs("incident_platform.investigation_runtime", level="WARNING"):
                 self.assertEqual(self.run_runtime(probes)["findings"], [finding])
