@@ -16,6 +16,7 @@ SERVICES = {
     "k8s": ("gateway", "orders", "profile"),
 }
 PORTS = {"metrics": 18190, "logs": 18110, "traces": 18120}
+MSA_COMPOSE_SERVICES = (*SERVICES["msa"], "db", "cache", "prometheus", "loki", "tempo")
 TOOLS = ("metrics", "logs", "traces", "locks", "pods")
 TIMEOUT = 5
 MAX_RESPONSE_BYTES = 4 * 1024 * 1024
@@ -45,6 +46,30 @@ def _number(value):
     if not math.isfinite(number):
         raise ValueError("nonfinite telemetry")
     return number
+
+
+def _container_states():
+    states = dict.fromkeys(MSA_COMPOSE_SERVICES, "unknown")
+    try:
+        response = subprocess.run([
+            "docker", "container", "ls", "--all",
+            "--filter", "label=com.docker.compose.project=rca-live",
+            "--filter", "label=com.docker.compose.oneoff=False",
+            "--format", '{{.Label "com.docker.compose.service"}}\t{{.State}}',
+        ], capture_output=True, check=True, text=True, timeout=TIMEOUT)
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        return states
+
+    seen = set()
+    for line in response.stdout.splitlines():
+        service, _, state = line.partition("\t")
+        if service in states:
+            if service not in seen:
+                states[service] = {"running": "running", "exited": "stopped"}.get(state, "unknown")
+            else:
+                states[service] = "unknown"
+            seen.add(service)
+    return states
 
 
 def _metrics(services, start, end):
@@ -315,7 +340,10 @@ def query(tool: str, environment: str, start: float, end: float) -> dict:
         if tool == "pods":
             return _pods()
         handler = {"metrics": _metrics, "logs": _logs, "traces": _traces}[tool]
-        return handler(SERVICES[environment], start, end)
+        result = handler(SERVICES[environment], start, end)
+        if tool == "metrics" and environment == "msa":
+            result["container_states"] = _container_states()
+        return result
     except Exception:
         # Backend exceptions can contain credentials, commands, and raw telemetry.
         return {"error": f"{tool} backend unavailable or returned invalid data"}

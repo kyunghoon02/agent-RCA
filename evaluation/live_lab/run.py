@@ -32,7 +32,9 @@ EXPANDED_SCENARIOS = {
     "low-load": (),
     "cache-outage": ("cache-outage",),
 }
-ALL_SCENARIOS = SCENARIOS | EXPANDED_SCENARIOS
+EXPLICIT_SCENARIOS = {"profile-outage": ("profile-outage",)}
+ALL_SCENARIOS = SCENARIOS | EXPANDED_SCENARIOS | EXPLICIT_SCENARIOS
+MSA_OUTAGES = {"cache-outage": "cache", "profile-outage": "profile"}
 
 
 @dataclass(frozen=True)
@@ -159,29 +161,33 @@ def compose_command():
     ]
 
 
-@contextmanager
 def compose_cache_outage():
-    containers = command(compose_command() + ["--profile", "msa", "ps", "-q", "cache"]).splitlines()
+    return _compose_outage("cache")
+
+
+@contextmanager
+def _compose_outage(service):
+    containers = command(compose_command() + ["--profile", "msa", "ps", "-q", service]).splitlines()
     if len(containers) != 1:
-        raise RuntimeError("Expected one running cache in the rca-live Compose project")
+        raise RuntimeError(f"Expected one running {service} in the rca-live Compose project")
     container_id = containers[0]
     container, = json.loads(command(["docker", "container", "inspect", container_id]))
     labels = container["Config"]["Labels"] or {}
     if (
         container["Id"] != container_id
         or labels.get("com.docker.compose.project") != "rca-live"
-        or labels.get("com.docker.compose.service") != "cache"
+        or labels.get("com.docker.compose.service") != service
         or not container["State"]["Running"]
     ):
-        raise RuntimeError("Cache container failed the rca-live Compose ownership or running-state check")
+        raise RuntimeError(f"{service} container failed the rca-live Compose ownership or running-state check")
     try:
         command(["docker", "container", "stop", container_id])
         inspect_running = ["docker", "container", "inspect", "--format", "{{.State.Running}}", container_id]
         if command(inspect_running) != "false":
-            raise RuntimeError("Expected the lab cache to stop")
+            raise RuntimeError(f"Expected the lab {service} to stop")
         yield
         if command(inspect_running) != "false":
-            raise RuntimeError("Lab cache restarted during the outage")
+            raise RuntimeError(f"Lab {service} restarted during the outage")
     finally:
         command(["docker", "container", "start", container_id])
 
@@ -304,20 +310,25 @@ def truth(case_id, environment, scenario):
         mechanism.append("Redis container stopped")
         cause.append("Checkout could not reach its Redis cache dependency")
         restored.append("Restarted the original Redis container")
+    if "profile-outage" in faults:
+        services.append("profile")
+        mechanism.append("Profile container stopped")
+        cause.append("Checkout could not connect to its profile dependency")
+        restored.append("Restarted the original profile container")
     return {
         "case_id": case_id, "services": services, "function": "checkout" if faults else "",
         "mechanism": "; ".join(mechanism), "cause": "; ".join(cause), "recovery": "; ".join(restored),
     }
 
 
-def has_profile_timeout(logs, environment):
+def has_profile_failure(logs, environment, error_kind):
     service = "monolith" if environment == "mono" else "orders"
     errors = logs.get("services", {}).get(service, {}).get("errors", [])
     return any(
         error.get("operation") == "/checkout"
         and error.get("status") == 503
         and any(
-            failure.get("dependency") == "profile" and failure.get("error") == "timeout"
+            failure.get("dependency") == "profile" and failure.get("error") == error_kind
             for failure in [error, *error.get("failures", [])]
         )
         for error in errors
@@ -329,6 +340,7 @@ def run_case(options, scenario, query, trial=Trial()):
     environment = options.environment
     output = options.output
     faults = ALL_SCENARIOS[scenario]
+    outage_service = MSA_OUTAGES.get(scenario)
     delay_ms = trial.delay_ms
     if "profile-delay" in faults and environment != "k8s" and delay_ms is None:
         delay_ms = DELAY_MS
@@ -348,12 +360,12 @@ def run_case(options, scenario, query, trial=Trial()):
                 )
                 injections.enter_context(delay)
                 check["injection"].append("profile-delay")
-            if "cache-outage" in faults:
+            if outage_service:
                 if environment != "msa":
-                    raise ValueError("Cache outage requires the msa environment")
-                # Confirm checkout was healthy before stopping its cache dependency.
+                    raise ValueError(f"{scenario} requires the msa environment")
                 recovery()
-                injections.enter_context(compose_cache_outage())
+                outage = compose_cache_outage() if outage_service == "cache" else _compose_outage(outage_service)
+                injections.enter_context(outage)
             blocker = None
             if "pg-lock" in faults:
                 blocker = injections.enter_context(pg_lock())
@@ -368,10 +380,10 @@ def run_case(options, scenario, query, trial=Trial()):
             check["observed_latency_ms"] = alert["latency_ms"]
             if not faults and (alert["error_rate"] or alert["latency_ms"] >= 500):
                 raise RuntimeError("Expected successful control checkouts with p95 under 500 ms")
-            if "cache-outage" in faults:
+            if outage_service:
                 if alert["error_rate"] != 1:
-                    raise RuntimeError("Expected all measured checkouts to fail during the cache outage")
-                check["injection"].append("cache-outage")
+                    raise RuntimeError(f"Expected all measured checkouts to fail during {scenario}")
+                check["injection"].append(scenario)
             if "profile-delay" in faults and alert["error_rate"] <= 0:
                 raise RuntimeError("Expected checkout errors during the injected profile delay")
             stage = "collection"
@@ -401,8 +413,15 @@ def run_case(options, scenario, query, trial=Trial()):
                 raise RuntimeError("Locks probe missed the waiter for the injected row lock")
             if "profile-delay" in faults:
                 stage = "validation"
-                if not has_profile_timeout(observations["logs"], environment):
+                if not has_profile_failure(observations["logs"], environment, "timeout"):
                     raise RuntimeError("Logs probe missed a checkout failure caused by a profile timeout")
+                stage = "collection"
+            if "profile-outage" in faults:
+                stage = "validation"
+                if observations["metrics"].get("container_states", {}).get("profile") != "stopped":
+                    raise RuntimeError("Metrics probe missed the stopped profile container")
+                if not has_profile_failure(observations["logs"], environment, "ConnectError"):
+                    raise RuntimeError("Logs probe missed a checkout failure connecting to profile")
                 stage = "collection"
             if options.live_active:
                 from .study import run_live_active
@@ -473,12 +492,15 @@ def main(argv=None):
     available = dict(SCENARIOS)
     if options.expanded:
         available.update(EXPANDED_SCENARIOS)
+        if options.scenario:
+            available.update(EXPLICIT_SCENARIOS)
     if options.environment != "msa":
-        available.pop("cache-outage", None)
+        for outage in MSA_OUTAGES:
+            available.pop(outage, None)
     scenarios = list(dict.fromkeys(options.scenario or available))
     for scenario in scenarios:
         if scenario not in available:
-            parser.error(f"{scenario} requires --expanded" + (" and --environment msa" if scenario == "cache-outage" else ""))
+            parser.error(f"{scenario} requires --expanded" + (" and --environment msa" if scenario in MSA_OUTAGES else ""))
     if options.environment == "k8s" and any("profile-delay" in ALL_SCENARIOS[name] for name in scenarios):
         if not options.chaos_file or not options.chaos_file.is_file():
             parser.error("k8s profile delay requires an existing --chaos-file")

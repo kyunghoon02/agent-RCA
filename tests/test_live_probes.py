@@ -37,6 +37,7 @@ class LiveProbeTests(unittest.TestCase):
         assert "histogram_quantile(0.95" in calls[-1][2]["query"]
 
     def test_metrics_distinguishes_zero_from_missing_series(self):
+        self.patch(probes, "_container_states", lambda: {})
         self.patch(probes, "_get", lambda *args: {"data": {"result": [
             {"metric": {"service": "gateway"}, "value": [120, "0"]},
         ]}})
@@ -48,6 +49,25 @@ class LiveProbeTests(unittest.TestCase):
             "request_rate": None, "error_rate": None, "latency_ms": None,
             "missing": ["request_rate", "error_rate", "latency_ms"],
         })
+
+    def test_msa_metrics_include_only_normalized_fixed_container_states(self):
+        self.patch(probes, "_get", lambda *args: {"data": {"result": []}})
+        with patch.object(probes.subprocess, "run", return_value=Mock(stdout=(
+            "gateway\trunning\nprofile\texited\norders\tpaused\ncache\trunning\n"
+            "cache\texited\nsecret-service\trunning\n"
+        ))) as docker:
+            states = probes.query("metrics", "msa", 100, 120)["container_states"]
+        self.assertIn("label=com.docker.compose.project=rca-live", docker.call_args.args[0])
+        self.assertEqual(states, {
+            "gateway": "running", "profile": "stopped", "orders": "unknown",
+            "db": "unknown", "cache": "unknown", "prometheus": "unknown",
+            "loki": "unknown", "tempo": "unknown",
+        })
+        with patch.object(probes.subprocess, "run", side_effect=OSError("private error")):
+            self.assertEqual(
+                probes.query("metrics", "msa", 100, 120)["container_states"],
+                dict.fromkeys(states, "unknown"),
+            )
 
 
     def test_logs_excludes_raw_payload_and_unrelated_services(self):

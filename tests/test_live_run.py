@@ -202,6 +202,26 @@ class LiveRunTests(unittest.TestCase):
                 self.fail("Unowned container entered the body")
         self.assertEqual(command.call_count, 2)
 
+    def test_profile_outage_checks_stopped_state_and_restores_original_container(self):
+        container_id = "b" * 64
+        inspection = json.dumps([{
+            "Id": container_id,
+            "Config": {"Labels": {
+                "com.docker.compose.project": "rca-live", "com.docker.compose.service": "profile",
+            }},
+            "State": {"Running": True},
+        }])
+        with patch.object(run, "command", side_effect=[
+            container_id, inspection, "", "false", "true", "",
+        ]) as command:
+            with self.assertRaisesRegex(RuntimeError, "restarted during the outage"):
+                with run._compose_outage("profile"):
+                    pass
+        calls = [call.args[0] for call in command.call_args_list]
+        self.assertEqual(calls[0][-5:], ["--profile", "msa", "ps", "-q", "profile"])
+        self.assertEqual(calls[2], ["docker", "container", "stop", container_id])
+        self.assertEqual(calls[-1], ["docker", "container", "start", container_id])
+
     def test_unhealthy_control_is_excluded_before_collection(self):
         self.mock_lab()
         with patch.object(sys, "stderr"):
@@ -224,6 +244,32 @@ class LiveRunTests(unittest.TestCase):
         self.assertEqual(check["injection"], ["cache-outage"])
         self.assertEqual(check["status"], "passed")
 
+    def test_profile_outage_requires_status_and_profile_connection_failure(self):
+        self.mock_lab()
+        for state, error, passed in (
+            ("running", "ConnectError", False),
+            ("stopped", "timeout", False),
+            ("stopped", "ConnectError", True),
+        ):
+            def query(tool, *args):
+                result = self.query(tool, *args)
+                if tool == "metrics":
+                    result["container_states"] = {"profile": state}
+                if tool == "logs":
+                    result["services"]["orders"]["errors"][0]["failures"][1]["error"] = error
+                return result
+
+            with self.subTest(state=state, error=error), patch.object(
+                run, "_compose_outage", side_effect=self.fake_scope("profile"),
+            ) as outage, patch.object(sys, "stderr"):
+                self.assertEqual(run.run_case(self.options, "profile-outage", query), passed)
+                outage.assert_called_once_with("profile")
+                self.assertEqual(self.events[-3:], ["profile:stop", "traffic:stop", "recovery"])
+        case, = self.records("cases.jsonl")
+        answer, = self.records("private/truth.jsonl")
+        self.assertEqual(answer["services"], ["profile"])
+        self.assertNotIn("profile-outage", json.dumps(case))
+
     def test_cli_expanded_adds_cache_only_for_msa(self):
         with patch.object(run, "run_case", return_value=True) as run_case, patch.dict(
             sys.modules, {"evaluation.live_lab.probes": SimpleNamespace(query=self.query)},
@@ -238,6 +284,18 @@ class LiveRunTests(unittest.TestCase):
                     names = [call.args[1] for call in run_case.call_args_list]
                     self.assertEqual(names.count("cache-outage"), 2 if environment == "msa" else 0)
                     self.assertEqual(names.count("normal"), 2)
+                    self.assertNotIn("profile-outage", names)
+
+    def test_profile_outage_cli_requires_explicit_msa_expanded_selection(self):
+        args = ["--output", str(self.output), "--scenario", "profile-outage"]
+        with patch.object(run, "run_case", return_value=True) as run_case, patch.object(sys, "stderr"):
+            for environment, flags in (("msa", []), ("mono", ["--expanded"]), ("k8s", ["--expanded"])):
+                with self.subTest(environment=environment), self.assertRaises(SystemExit):
+                    run.main([*args, "--environment", environment, *flags])
+            run_case.assert_not_called()
+            self.assertEqual(run.main([*args, "--environment", "msa", "--expanded"]), 0)
+            run_case.assert_called_once()
+            self.assertEqual(run_case.call_args.args[1], "profile-outage")
 
     def test_recovery_requires_three_consecutive_successes_under_threshold(self):
         samples = [
