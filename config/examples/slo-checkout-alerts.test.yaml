@@ -1,0 +1,31 @@
+rule_files:
+- slo-checkout-alerts.yaml
+evaluation_interval: 1m
+tests:
+- interval: 15s
+  input_series:
+  - series: 'feature_requests_total{namespace="shop",service="storefront",feature="checkout"}'
+    values: '0+100x240'
+  - series: 'feature_bad_requests_total{namespace="shop",service="storefront",feature="checkout",latency_threshold_ms="500"}'
+    values: '0+2x240'
+  alert_rule_test:
+  - eval_time: 20m
+    alertname: CheckoutSLOBurnPageFast
+    exp_alerts: []
+  - eval_time: 1h
+    alertname: CheckoutSLOBurnPageFast
+    exp_alerts:
+    - exp_labels: {window: "5m", priority: page}
+  - eval_time: 1h
+    alertname: CheckoutSLOBurnPageSlow
+    exp_alerts: []
+- interval: 15s
+  input_series:
+  - series: 'feature_requests_total{namespace="shop",service="storefront",feature="checkout"}'
+    values: '0+1x240'
+  - series: 'feature_bad_requests_total{namespace="shop",service="storefront",feature="checkout",latency_threshold_ms="500"}'
+    values: '0+1x240'
+  alert_rule_test:
+  - eval_time: 1h
+    alertname: CheckoutSLOBurnPageFast
+    exp_alerts: []

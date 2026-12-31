@@ -1,0 +1,55 @@
+groups:
+- name: checkout-slo-example
+  interval: 1m
+  rules:
+  - record: checkout_slo:burn_rate
+    labels: {window: "5m"}
+    expr: >-
+      ((sum(increase(feature_bad_requests_total{feature="checkout",latency_threshold_ms="500",namespace="shop",service="storefront"}[300s])) and (min(count_over_time(feature_bad_requests_total{feature="checkout",latency_threshold_ms="500",namespace="shop",service="storefront"}[300s])) >= 16)) / (sum(increase(feature_requests_total{feature="checkout",namespace="shop",service="storefront"}[300s])) and (min(count_over_time(feature_requests_total{feature="checkout",namespace="shop",service="storefront"}[300s])) >= 16)) / 0.001)
+      and ((sum(increase(feature_requests_total{feature="checkout",namespace="shop",service="storefront"}[300s])) and (min(count_over_time(feature_requests_total{feature="checkout",namespace="shop",service="storefront"}[300s])) >= 16)) >= 100)
+      and ((sum(increase(feature_bad_requests_total{feature="checkout",latency_threshold_ms="500",namespace="shop",service="storefront"}[300s])) and (min(count_over_time(feature_bad_requests_total{feature="checkout",latency_threshold_ms="500",namespace="shop",service="storefront"}[300s])) >= 16)) <= (sum(increase(feature_requests_total{feature="checkout",namespace="shop",service="storefront"}[300s])) and (min(count_over_time(feature_requests_total{feature="checkout",namespace="shop",service="storefront"}[300s])) >= 16)))
+  - record: checkout_slo:burn_rate
+    labels: {window: "30m"}
+    expr: >-
+      ((sum(increase(feature_bad_requests_total{feature="checkout",latency_threshold_ms="500",namespace="shop",service="storefront"}[1800s])) and (min(count_over_time(feature_bad_requests_total{feature="checkout",latency_threshold_ms="500",namespace="shop",service="storefront"}[1800s])) >= 96)) / (sum(increase(feature_requests_total{feature="checkout",namespace="shop",service="storefront"}[1800s])) and (min(count_over_time(feature_requests_total{feature="checkout",namespace="shop",service="storefront"}[1800s])) >= 96)) / 0.001)
+      and ((sum(increase(feature_requests_total{feature="checkout",namespace="shop",service="storefront"}[1800s])) and (min(count_over_time(feature_requests_total{feature="checkout",namespace="shop",service="storefront"}[1800s])) >= 96)) >= 100)
+      and ((sum(increase(feature_bad_requests_total{feature="checkout",latency_threshold_ms="500",namespace="shop",service="storefront"}[1800s])) and (min(count_over_time(feature_bad_requests_total{feature="checkout",latency_threshold_ms="500",namespace="shop",service="storefront"}[1800s])) >= 96)) <= (sum(increase(feature_requests_total{feature="checkout",namespace="shop",service="storefront"}[1800s])) and (min(count_over_time(feature_requests_total{feature="checkout",namespace="shop",service="storefront"}[1800s])) >= 96)))
+  - record: checkout_slo:burn_rate
+    labels: {window: "1h"}
+    expr: >-
+      ((sum(increase(feature_bad_requests_total{feature="checkout",latency_threshold_ms="500",namespace="shop",service="storefront"}[3600s])) and (min(count_over_time(feature_bad_requests_total{feature="checkout",latency_threshold_ms="500",namespace="shop",service="storefront"}[3600s])) >= 192)) / (sum(increase(feature_requests_total{feature="checkout",namespace="shop",service="storefront"}[3600s])) and (min(count_over_time(feature_requests_total{feature="checkout",namespace="shop",service="storefront"}[3600s])) >= 192)) / 0.001)
+      and ((sum(increase(feature_requests_total{feature="checkout",namespace="shop",service="storefront"}[3600s])) and (min(count_over_time(feature_requests_total{feature="checkout",namespace="shop",service="storefront"}[3600s])) >= 192)) >= 100)
+      and ((sum(increase(feature_bad_requests_total{feature="checkout",latency_threshold_ms="500",namespace="shop",service="storefront"}[3600s])) and (min(count_over_time(feature_bad_requests_total{feature="checkout",latency_threshold_ms="500",namespace="shop",service="storefront"}[3600s])) >= 192)) <= (sum(increase(feature_requests_total{feature="checkout",namespace="shop",service="storefront"}[3600s])) and (min(count_over_time(feature_requests_total{feature="checkout",namespace="shop",service="storefront"}[3600s])) >= 192)))
+  - record: checkout_slo:burn_rate
+    labels: {window: "2h"}
+    expr: >-
+      ((sum(increase(feature_bad_requests_total{feature="checkout",latency_threshold_ms="500",namespace="shop",service="storefront"}[7200s])) and (min(count_over_time(feature_bad_requests_total{feature="checkout",latency_threshold_ms="500",namespace="shop",service="storefront"}[7200s])) >= 384)) / (sum(increase(feature_requests_total{feature="checkout",namespace="shop",service="storefront"}[7200s])) and (min(count_over_time(feature_requests_total{feature="checkout",namespace="shop",service="storefront"}[7200s])) >= 384)) / 0.001)
+      and ((sum(increase(feature_requests_total{feature="checkout",namespace="shop",service="storefront"}[7200s])) and (min(count_over_time(feature_requests_total{feature="checkout",namespace="shop",service="storefront"}[7200s])) >= 384)) >= 100)
+      and ((sum(increase(feature_bad_requests_total{feature="checkout",latency_threshold_ms="500",namespace="shop",service="storefront"}[7200s])) and (min(count_over_time(feature_bad_requests_total{feature="checkout",latency_threshold_ms="500",namespace="shop",service="storefront"}[7200s])) >= 384)) <= (sum(increase(feature_requests_total{feature="checkout",namespace="shop",service="storefront"}[7200s])) and (min(count_over_time(feature_requests_total{feature="checkout",namespace="shop",service="storefront"}[7200s])) >= 384)))
+  - record: checkout_slo:burn_rate
+    labels: {window: "6h"}
+    expr: >-
+      ((sum(increase(feature_bad_requests_total{feature="checkout",latency_threshold_ms="500",namespace="shop",service="storefront"}[21600s])) and (min(count_over_time(feature_bad_requests_total{feature="checkout",latency_threshold_ms="500",namespace="shop",service="storefront"}[21600s])) >= 1152)) / (sum(increase(feature_requests_total{feature="checkout",namespace="shop",service="storefront"}[21600s])) and (min(count_over_time(feature_requests_total{feature="checkout",namespace="shop",service="storefront"}[21600s])) >= 1152)) / 0.001)
+      and ((sum(increase(feature_requests_total{feature="checkout",namespace="shop",service="storefront"}[21600s])) and (min(count_over_time(feature_requests_total{feature="checkout",namespace="shop",service="storefront"}[21600s])) >= 1152)) >= 100)
+      and ((sum(increase(feature_bad_requests_total{feature="checkout",latency_threshold_ms="500",namespace="shop",service="storefront"}[21600s])) and (min(count_over_time(feature_bad_requests_total{feature="checkout",latency_threshold_ms="500",namespace="shop",service="storefront"}[21600s])) >= 1152)) <= (sum(increase(feature_requests_total{feature="checkout",namespace="shop",service="storefront"}[21600s])) and (min(count_over_time(feature_requests_total{feature="checkout",namespace="shop",service="storefront"}[21600s])) >= 1152)))
+  - record: checkout_slo:burn_rate
+    labels: {window: "3d"}
+    expr: >-
+      ((sum(increase(feature_bad_requests_total{feature="checkout",latency_threshold_ms="500",namespace="shop",service="storefront"}[259200s])) and (min(count_over_time(feature_bad_requests_total{feature="checkout",latency_threshold_ms="500",namespace="shop",service="storefront"}[259200s])) >= 13824)) / (sum(increase(feature_requests_total{feature="checkout",namespace="shop",service="storefront"}[259200s])) and (min(count_over_time(feature_requests_total{feature="checkout",namespace="shop",service="storefront"}[259200s])) >= 13824)) / 0.001)
+      and ((sum(increase(feature_requests_total{feature="checkout",namespace="shop",service="storefront"}[259200s])) and (min(count_over_time(feature_requests_total{feature="checkout",namespace="shop",service="storefront"}[259200s])) >= 13824)) >= 100)
+      and ((sum(increase(feature_bad_requests_total{feature="checkout",latency_threshold_ms="500",namespace="shop",service="storefront"}[259200s])) and (min(count_over_time(feature_bad_requests_total{feature="checkout",latency_threshold_ms="500",namespace="shop",service="storefront"}[259200s])) >= 13824)) <= (sum(increase(feature_requests_total{feature="checkout",namespace="shop",service="storefront"}[259200s])) and (min(count_over_time(feature_requests_total{feature="checkout",namespace="shop",service="storefront"}[259200s])) >= 13824)))
+  - alert: CheckoutSLOBurnPageFast
+    expr: >-
+      checkout_slo:burn_rate{window="5m"} >= 14.4
+      and ignoring(window) checkout_slo:burn_rate{window="1h"} >= 14.4
+    labels: {priority: "page"}
+  - alert: CheckoutSLOBurnPageSlow
+    expr: >-
+      checkout_slo:burn_rate{window="30m"} >= 6.0
+      and ignoring(window) checkout_slo:burn_rate{window="6h"} >= 6.0
+    labels: {priority: "page"}
+  - alert: CheckoutSLOBurnTicket
+    expr: >-
+      checkout_slo:burn_rate{window="2h"} >= 1.0
+      and ignoring(window) checkout_slo:burn_rate{window="3d"} >= 1.0
+    labels: {priority: "ticket"}
