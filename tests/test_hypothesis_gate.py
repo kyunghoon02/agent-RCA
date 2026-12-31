@@ -32,7 +32,7 @@ def results(*observations):
 
 def exhaustion():
     return [
-        row("util", "utilization", 0.95, baseline=0.8),
+        row("util", "utilization", 1, baseline=0.8),
         row("wait", "wait_ms", 15, baseline=10, source="traces"),
         row("queue", "queue_depth", 3, baseline=2, second=60),
     ]
@@ -53,6 +53,43 @@ class HypothesisGateTests(unittest.TestCase):
     def test_single_source_is_not_independent(self):
         observations = [dict(observation, source="metrics") for observation in exhaustion()]
         self.assertEqual(results(*observations)["db.pool", "exhaustion"]["level"], "suspected")
+
+    def test_near_capacity_is_highly_likely_at_most(self):
+        utilization, wait, queue = exhaustion()
+        near_capacity = dict(utilization, evidence_id="near", value=0.95)
+        result = results(near_capacity, wait, queue)["db.pool", "exhaustion"]
+        self.assertEqual(result["level"], "likely")
+        result = results(near_capacity, utilization, wait, queue)["db.pool", "exhaustion"]
+        self.assertEqual(result["level"], "confirmed")
+        self.assertEqual(result["support_ids"], ["queue", "util", "wait"])
+
+    def test_near_capacity_cannot_supply_independence_for_confirmation(self):
+        utilization, wait, queue = exhaustion()
+        near_capacity = dict(utilization, evidence_id="near", value=0.95, source="probe")
+        result = results(near_capacity, utilization, dict(wait, source="metrics"), queue)["db.pool", "exhaustion"]
+        self.assertEqual(result["level"], "likely")
+
+    def test_subthreshold_wait_and_queue_are_not_support(self):
+        for utilization in (0.95, 1):
+            with self.subTest(utilization=utilization):
+                result = results(
+                    row("util", "utilization", utilization, baseline=0.99),
+                    row("wait", "wait_ms", 0.00001, source="app"),
+                    row("queue", "queue_depth", 0.00001),
+                )["db.pool", "exhaustion"]
+                self.assertEqual(result["level"], "suspected")
+                self.assertEqual(result["support_ids"], ["util"])
+
+    def test_normal_secondary_reading_counters_incomplete_episode(self):
+        utilization, wait, queue = exhaustion()
+        for elevated, normal in (
+            (wait, dict(queue, value=0)),
+            (queue, dict(wait, value=wait["baseline"])),
+        ):
+            with self.subTest(signal=normal["signal"]):
+                result = results(utilization, dict(elevated, source="probe"), normal)["db.pool", "exhaustion"]
+                self.assertEqual(result["level"], "suspected")
+                self.assertEqual(result["counter_ids"], [normal["evidence_id"]])
 
     def test_no_join_across_service_subject_or_time(self):
         utilization, wait, queue = exhaustion()
@@ -89,6 +126,7 @@ class HypothesisGateTests(unittest.TestCase):
         for fields in (
             {"value": float("nan")}, {"baseline": float("inf")}, {"value": True},
             {"value": -1}, {"value": 1.01}, {"at": "2026-12-31T00:00:00"},
+            {"baseline": 1.01}, {"signal": "change", "baseline": 0.5},
             {"signal": "unknown"}, {"source": None},
         ):
             with self.subTest(fields=fields):
