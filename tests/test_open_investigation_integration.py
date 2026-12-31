@@ -144,7 +144,8 @@ class OpenInvestigationIntegrationTests(unittest.TestCase):
         )
         self.assertEqual(result["selection"], selection)
         self.assertEqual(viewer["selection"], selection)
-        self.assertEqual(set(viewer), {"selection", "findings", "observations"})
+        self.assertEqual(set(viewer), {"selection", "findings", "observations", "stop_reason"})
+        self.assertEqual(viewer["stop_reason"], "probes_exhausted")
         self.assertEqual(viewer["observations"], result["observations"])
         registered = [row for row in result["findings"] if row["family"] != "open"]
         self.assertCountEqual([row["family"] for row in registered], REGISTERED_FAMILIES)

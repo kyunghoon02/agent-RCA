@@ -7,9 +7,11 @@ from math import isfinite
 from sys import float_info
 from typing import Any
 
+from .deep_probes import _SIGNALS as _DEEP_SIGNALS
 from .errors import ContractViolation
 from .evidence import parse_time
 from .hypothesis_gate import _RULES, _SIGNALS
+from .investigation_probes import _IDENTIFIER as _PROBE_SUBJECT
 from .investigation_status import aggregate_status, investigation_status, probe_summary
 
 
@@ -32,6 +34,13 @@ _COLLECTION_STATUSES = (
 )
 _MAX_COMPARISON_ROUTES = 16
 _MAX_COMPARISON_SERVICES = 16
+_MAX_MEMORY_KEYS = 32
+_MEMORY_STATUSES = ("matched", "no_match", "review", "unavailable", "shadow")
+_MEMORY_SIGNALS = _SIGNALS | {signal for signals in _DEEP_SIGNALS.values() for signal in signals}
+_STOP_REASONS = (
+    "time_budget", "cost_budget", "probe_budget", "result_missing",
+    "investigation_error", "probes_exhausted",
+)
 _IDENTIFIER = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.:/@+<>-]{0,254}")
 _SEGMENT_CATEGORIES = {
     "version": (), "region": (), "datastore_instance": (), "external_dependency": (),
@@ -50,6 +59,24 @@ def _text(value: Any) -> str:
 
 def _text_list(value: Any) -> list[str]:
     return [item for item in value if isinstance(item, str)] if isinstance(value, list) else []
+
+
+def _memory_guidance(value: Any) -> dict | None:
+    if not isinstance(value, Mapping) or value.get("status") not in _MEMORY_STATUSES:
+        return None
+    projected = {"status": value["status"]}
+    for field in ("suggested_keys", "used_keys", "countercheck_keys", "missing_keys"):
+        keys = value.get(field)
+        valid = {}
+        if isinstance(keys, list):
+            for key in keys[:_MAX_MEMORY_KEYS]:
+                if not isinstance(key, str) or len(key) > 128 + 1 + 64:
+                    continue
+                subject, _, signal = key.partition(":")
+                if _PROBE_SUBJECT.fullmatch(subject) and signal in _MEMORY_SIGNALS:
+                    valid[key] = None
+        projected[field] = list(valid)
+    return projected
 
 
 def _measurement(value: Any) -> str | float | int | bool | None:
@@ -513,6 +540,11 @@ def _cross_service(result: Mapping) -> dict | None:
             "code_correlations": _code_overlaps(row, service, ids),
             "status": investigation_status(summary, evidence),
         }
+        if summary.get("stop") in _STOP_REASONS:
+            services[service]["stop_reason"] = summary["stop"]
+        guidance = _memory_guidance(row.get("memory_guidance"))
+        if guidance is not None:
+            services[service]["memory_guidance"] = guidance
         crosscheck = _model_crosscheck(row, evidence["observations"], ids)
         if crosscheck is not None:
             services[service]["model_crosscheck"] = crosscheck
@@ -545,6 +577,11 @@ def investigation_payload(incident_id: str, result: dict | None) -> dict:
     status = None
     if result is not None:
         investigation = _evidence(result)
+        guidance = _memory_guidance(result.get("memory_guidance"))
+        if guidance is not None:
+            investigation["memory_guidance"] = guidance
+        if result.get("stop_reason") in _STOP_REASONS:
+            investigation["stop_reason"] = result["stop_reason"]
         selection = result.get("selection")
         if isinstance(selection, Mapping):
             service = _text(selection.get("service"))

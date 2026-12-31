@@ -189,7 +189,7 @@ func TestRemoteSDK(t *testing.T) {
 	}
 	slices.Sort(names)
 	wantNames := []string{
-		"diff_discovery_graph", "get_discovery_graph", "get_incident", "get_incident_work",
+		"diff_discovery_graph", "get_discovery_graph", "get_incident", "get_incident_investigation", "get_incident_work",
 		"get_recovery_verification", "list_incidents", "search_incident_memory",
 	}
 	if !slices.Equal(names, wantNames) {

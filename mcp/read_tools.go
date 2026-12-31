@@ -104,6 +104,11 @@ func addReadOnlyTools(server *mcp.Server, client *viewerClient, idSchema *jsonsc
 		idSchema), func(ctx context.Context, _ *mcp.CallToolRequest, input incidentInput) (*mcp.CallToolResult, any, error) {
 		return textResult(client.getIncident(ctx, input.IncidentID, "/recovery"))
 	})
+	mcp.AddTool(server, readOnlyTool("get_incident_investigation",
+		"Get stored investigation evidence, why it stopped, and available follow-up checks for an incident. Memory guidance suggests probes and is not evidence.",
+		idSchema), func(ctx context.Context, _ *mcp.CallToolRequest, input incidentInput) (*mcp.CallToolResult, any, error) {
+		return textResult(client.getIncident(ctx, input.IncidentID, "/investigation"))
+	})
 	return nil
 }
 

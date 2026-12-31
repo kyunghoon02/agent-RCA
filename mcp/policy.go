@@ -48,6 +48,7 @@ var scopedTools = []string{
 	"list_incidents", "get_incident", "get_incident_work",
 	"get_recovery_verification", "search_incident_memory",
 	"get_discovery_graph", "diff_discovery_graph",
+	"get_incident_investigation",
 }
 
 func (config *remoteConfig) loadPolicy(path, legacyOrigin, legacyToken string) error {

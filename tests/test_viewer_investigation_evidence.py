@@ -15,6 +15,43 @@ def observation(evidence_id, service="api", subject="worker"):
 
 
 class ViewerInvestigationEvidenceTests(unittest.TestCase):
+    def test_memory_guidance_bounds_keys_and_omits_invalid_status(self):
+        self.assertNotIn("memory_guidance", project({}))
+        self.assertNotIn("memory_guidance", project({"memory_guidance": {"status": ["matched"]}}))
+        checks = [f"worker-{index}:wait_ms" for index in range(40)]
+        payload = project({
+            "stop_reason": "probe_budget",
+            "memory_guidance": {
+                "status": "shadow",
+                "suggested_keys": [
+                    "worker:wait_ms", "worker:wait_ms", "worker:private_alias",
+                    "checkout:deep_path_error_count",
+                ],
+                "used_keys": {"worker:wait_ms": True},
+                "countercheck_keys": checks,
+                "missing_keys": ["x" * 129 + ":wait_ms", "user:private:wait_ms", None],
+            },
+        })
+        self.assertEqual(payload["stop_reason"], "probe_budget")
+        self.assertEqual(payload["memory_guidance"], {
+            "status": "shadow",
+            "suggested_keys": ["worker:wait_ms", "checkout:deep_path_error_count"],
+            "used_keys": [],
+            "countercheck_keys": checks[:32],
+            "missing_keys": [],
+        })
+        cross_service = project({"cross_service": {"services": [
+            {"service": "api", "memory_guidance": {
+                "status": "review", "missing_keys": ["worker:wait_ms"], "raw": "private",
+            }},
+            {"service": "worker"},
+        ]}})["cross_service"]["services"]
+        self.assertEqual(cross_service[0]["memory_guidance"], {
+            "status": "review", "suggested_keys": [], "used_keys": [],
+            "countercheck_keys": [], "missing_keys": ["worker:wait_ms"],
+        })
+        self.assertNotIn("memory_guidance", cross_service[1])
+
     def test_projects_collection_segments_and_only_scoped_propagation(self):
         requests = [
             {"route": "/secret", "outcome": outcome, "segments": {"version": label}}

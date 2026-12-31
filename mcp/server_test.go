@@ -115,7 +115,7 @@ func TestStdioServerCallsViewerAPI(t *testing.T) {
 		}
 	}
 	slices.Sort(names)
-	if want := []string{"diff_discovery_graph", "get_discovery_graph", "get_incident", "get_incident_work", "get_recovery_verification", "list_incidents", "search_incident_memory"}; !slices.Equal(names, want) {
+	if want := []string{"diff_discovery_graph", "get_discovery_graph", "get_incident", "get_incident_investigation", "get_incident_work", "get_recovery_verification", "list_incidents", "search_incident_memory"}; !slices.Equal(names, want) {
 		t.Fatalf("tools = %v, want %v", names, want)
 	}
 
@@ -132,6 +132,7 @@ func TestStdioServerCallsViewerAPI(t *testing.T) {
 		}, "/api/v1/incidents?cursor=abc_-1&limit=5&namespace=app&search=a%26limit%3D1&severity=critical&status=REPORTED&status=PARTIAL"},
 		{"get_incident", map[string]any{"incident_id": testIncidentID}, "/api/v1/incidents/" + testIncidentID},
 		{"get_incident_work", map[string]any{"incident_id": testIncidentID}, "/api/v1/incidents/" + testIncidentID + "/work"},
+		{"get_incident_investigation", map[string]any{"incident_id": testIncidentID}, "/api/v1/incidents/" + testIncidentID + "/investigation"},
 		{"get_recovery_verification", map[string]any{"incident_id": testIncidentID}, "/api/v1/incidents/" + testIncidentID + "/recovery"},
 		{"search_incident_memory", map[string]any{
 			"cluster_id": "east", "namespace": "app", "service": "api", "query": "a&limit=1",

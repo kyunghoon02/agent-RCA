@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"os"
 	"path/filepath"
 	"strings"
@@ -109,6 +110,8 @@ func TestScopedPolicyWithSDK(t *testing.T) {
 				fmt.Fprintf(w, `{"incident":%s}`, summary)
 			case incidentsPath + "/" + team.id + "/work", incidentsPath + "/" + team.id + "/recovery":
 				fmt.Fprintf(w, `{"incident_id":%q,"marker":%q}`, team.id, team.service)
+			case incidentsPath + "/" + team.id + "/investigation":
+				fmt.Fprintf(w, `{"incident_id":%q,"investigation":{"stop_reason":"probe_budget","findings":[],"observations":[],"memory_guidance":{"status":"matched","suggested_keys":["worker:wait_ms"],"used_keys":[],"countercheck_keys":[],"missing_keys":[]}}}`, team.id)
 			case "/api/v1/memory/search":
 				if q.Get("cluster_id") != team.cluster || q.Get("namespace") != namespace || q.Get("service") != team.service {
 					t.Error("unsafe memory query")
@@ -124,6 +127,7 @@ func TestScopedPolicyWithSDK(t *testing.T) {
 		if team == tenants[1] {
 			tools = tools[:len(tools)-1]
 		}
+		tools = append(slices.Clone(tools), "get_incident_investigation")
 		grants = append(grants, policyGrant{team.token, upstream.URL, team.upstreamToken,
 			team.environment, team.cluster, namespace, []string{team.service}, tools})
 	}
@@ -171,10 +175,13 @@ func TestScopedPolicyWithSDK(t *testing.T) {
 			strings.Contains(got, "foreign") || strings.Contains(got, other.id) {
 			t.Fatalf("unexpected scoped list result: %q", got)
 		}
-		for _, tool := range []string{"get_incident", "get_incident_work", "get_recovery_verification"} {
+		for _, tool := range []string{"get_incident", "get_incident_work", "get_recovery_verification", "get_incident_investigation"} {
 			got, failed := call(t, session, tool, map[string]any{"incident_id": team.id})
 			if failed || !strings.Contains(got, team.id) || strings.Contains(got, other.id) {
 				t.Fatalf("%s did not return owned incident", tool)
+			}
+			if tool == "get_incident_investigation" && !strings.Contains(got, `"suggested_keys":["worker:wait_ms"]`) {
+				t.Fatalf("investigation did not preserve the Viewer guidance: %q", got)
 			}
 			got, failed = call(t, session, tool, map[string]any{"incident_id": other.id})
 			if !failed || got != errScope.Error() {

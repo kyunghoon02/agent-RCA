@@ -41,7 +41,7 @@ each inbound MCP token must be 64 lowercase hexadecimal characters):
 Every grant requires a dedicated, trusted Viewer origin and credential.
 Provision its storage or server-side data projection so **every response**
 is limited to the grant's environment, cluster, namespace and services.
-This includes incident evidence, contexts, reports, work, recovery history
+This includes incident evidence, contexts, reports, work, investigation, recovery history
 and approved memory documents, which can contain references, free text or
 counts from other services. Two DNS names or credentials routed to an
 unrestricted Viewer do not satisfy this requirement. The existing Viewer
@@ -49,7 +49,9 @@ does not implement tenant filtering for these documents. HTTPS is required
 for non-loopback Viewer origins.
 
 Policy mode fixes the list namespace, verifies all incident summaries and
-checks incident ownership before returning detail or fetching work/recovery.
+checks incident ownership before returning detail or fetching work, investigation,
+or recovery. Grant `get_incident_investigation` to enable the stored
+investigation view for a principal.
 Graph-entity ownership requires explicit environment, cluster, namespace
 and service fields in the source scope. For Kubernetes Service sources,
 the dedicated Viewer establishes the environment and cluster. MCP verifies

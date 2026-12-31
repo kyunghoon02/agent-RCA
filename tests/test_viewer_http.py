@@ -177,6 +177,14 @@ class IncidentViewerHTTPAPITests(unittest.TestCase):
                 "planner": {"private": True},
                 "rounds": [{"private": True}],
                 "proposals": [{"private": True}],
+                "memory_guidance": {
+                    "status": "matched",
+                    "suggested_keys": ["worker:wait_ms", "Bearer private-token:wait_ms"],
+                    "used_keys": ["worker:wait_ms"],
+                    "countercheck_keys": ["worker:queue_depth"],
+                    "missing_keys": ["worker:utilization"],
+                    "raw_memory": "private",
+                },
                 "selection": dict(selection, private=True),
                 "findings": [
                     dict(finding, title="Private for non-open findings", private=True),
@@ -193,6 +201,13 @@ class IncidentViewerHTTPAPITests(unittest.TestCase):
             "incident_id": "inc-viewerhttp01",
             "investigation": {
                 "selection": selection,
+                "memory_guidance": {
+                    "status": "matched",
+                    "suggested_keys": ["worker:wait_ms"],
+                    "used_keys": ["worker:wait_ms"],
+                    "countercheck_keys": ["worker:queue_depth"],
+                    "missing_keys": ["worker:utilization"],
+                },
                 "findings": [finding, open_finding, open_finding],
                 "observations": [observation],
             },
