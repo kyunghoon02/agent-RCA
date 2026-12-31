@@ -450,8 +450,20 @@ class BilingualReportTests(KRCAContextFixture):
         self.assertEqual(hypothesis["missing_evidence_ko"], ["부족한 근거 1"])
         self.assertEqual(report["remediation"]["suggestions_ko"], [])
         self.assertEqual(
+            report["remediation"]["verification_conditions"],
+            [
+                "Compare request duration and downstream span times over the same window. "
+                "Normal downstream times weaken the downstream slowdown hypothesis.",
+                "The workload becomes Ready and the alert resolves.",
+            ],
+        )
+        self.assertEqual(
             report["remediation"]["verification_conditions_ko"],
-            ["워크로드가 Ready가 되고 알림이 해소됩니다."],
+            [
+                "같은 시간 구간의 요청 처리 시간과 하위 호출의 스팬 소요 시간을 비교하세요. "
+                "하위 호출 소요 시간이 평소 수준이면 하위 서비스 지연 가능성이 낮습니다.",
+                "워크로드가 Ready가 되고 알림이 해소됩니다.",
+            ],
         )
         validate_contract("rca-report.schema.json", report)
 
@@ -462,7 +474,10 @@ class BilingualReportTests(KRCAContextFixture):
         korean = render_markdown(report, language="ko")
         self.assertIn(f"### 1. {hypothesis['summary_ko']}", korean)
         self.assertIn("- 부족한 근거: 부족한 근거 1", korean)
-        self.assertIn("- 워크로드가 Ready가 되고 알림이 해소됩니다.", korean)
+        for condition in report["remediation"]["verification_conditions_ko"]:
+            self.assertIn(f"- {condition}", korean)
+        for condition in report["remediation"]["verification_conditions"]:
+            self.assertIn(f"- {condition}", run.markdown)
         self.assertIn("- Agent는 고정되고 범위가 제한된 Context만 사용했습니다.", korean)
         self.assertNotIn(hypothesis["summary"], korean)
         self.assertNotIn("원문 그대로 표시합니다", korean)

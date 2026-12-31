@@ -82,6 +82,30 @@ class CommonGuidanceTests(unittest.TestCase):
         self.assertIn("error signature", markdown)
         self.assertNotIn("error signature", run.report["root_cause"]["summary"])
 
+    def test_guidance_preserves_recovery_conditions_at_capacity(self):
+        english = [str(index) * 1000 for index in range(9)]
+        korean = [f"{index} " + "가" * 998 for index in range(9)]
+        remediation = {
+            "verification_conditions": english.copy(),
+            "verification_conditions_ko": korean.copy(),
+        }
+        report = {"schema_version": "1.3.0", "remediation": remediation}
+        options = {
+            "incident": {"alert": {"name": "OOMKilled DNS Latency"}},
+            "evidence": (),
+            "has_past_incidents": False,
+            "past_incident_relevance_review": True,
+        }
+        self.assertTrue(append_follow_up_checks(report, **options))
+        conditions = remediation["verification_conditions"]
+        translations = remediation["verification_conditions_ko"]
+        self.assertEqual(conditions[1:], english)
+        self.assertEqual(translations[1:], korean)
+        self.assertIn("error signature", conditions[0])
+        self.assertIn("오류 패턴", translations[0])
+        self.assertTrue(all(0 < len(item) <= 1000 for item in conditions + translations))
+        self.assertFalse(append_follow_up_checks(report, **options))
+
     def test_model_free_sli_worker_persists_bilingual_checks(self):
         pipeline = sli_fixture.SLIRCAPipelineTests()
         pipeline.setUp()

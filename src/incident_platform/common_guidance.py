@@ -6,6 +6,9 @@ import re
 from typing import Any, Mapping, Sequence
 
 _MAX_CHECKS = 3
+# Keep the agent draft's verification-condition bounds when adding guidance.
+_MAX_CONDITIONS = 10
+_MAX_CONDITION_LENGTH = 1000
 _PAST_CASE_REVIEW = (
     "Before using a possible past case, compare its symptom, affected component, and status code or error signature with current telemetry.",
     "유사할 수 있는 과거 사례를 참고하기 전에 증상, 영향받은 구성 요소, 상태 코드 또는 오류 패턴이 현재 관측값과 일치하는지 확인하세요.",
@@ -84,20 +87,30 @@ def append_follow_up_checks(
     limit = 1 if has_past_incidents else _MAX_CHECKS
     remediation = report["remediation"]
     conditions = remediation["verification_conditions"]
+    available = _MAX_CONDITIONS - len(conditions)
+    if available <= 0:
+        return False
+
+    korean_conditions = remediation.get("verification_conditions_ko", conditions)
+    if report["schema_version"] == "1.3.0" and len(korean_conditions) != len(conditions):
+        return False
+
     selected = _matching_checks(signals)[:limit]
     if past_incident_relevance_review:
-        selected = (*selected[: _MAX_CHECKS - 1], _PAST_CASE_REVIEW)
+        selected = (*selected[: min(_MAX_CHECKS, available) - 1], _PAST_CASE_REVIEW)
     checks = [
         (english, korean)
         for english, korean in selected
         if english not in conditions
-    ]
+        and 0 < len(english) <= _MAX_CONDITION_LENGTH
+        and 0 < len(korean) <= _MAX_CONDITION_LENGTH
+    ][:available]
     if not checks:
         return False
     if report["schema_version"] == "1.3.0":
-        korean_conditions = remediation.setdefault(
-            "verification_conditions_ko", list(conditions)
-        )
-        korean_conditions[:0] = [korean for _, korean in checks]
+        remediation["verification_conditions_ko"] = [
+            *(korean for _, korean in checks),
+            *korean_conditions,
+        ]
     conditions[:0] = [english for english, _ in checks]
     return True
