@@ -1,0 +1,7 @@
+fastapi==0.115.12
+httpx==0.28.1
+opentelemetry-exporter-otlp-proto-http==1.34.1
+prometheus-client==0.22.1
+psycopg[binary]==3.2.9
+redis==6.2.0
+uvicorn==0.34.3
