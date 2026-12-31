@@ -239,6 +239,33 @@ Neo4j를 쓰던 이전 구성에서 올릴 때는 `docker compose up --detach --
 [로컬 장애 평가](../../evaluation/active_investigation/README.md)에서 직접 계측한 경우와
 증거가 빠진 경우를 비교할 수 있다.
 
+### 추가 조사를 별도 워커에서 실행하기
+
+알림이 몰릴 때는 보고서를 생성하는 워커와 후속 조사를 실행하는 워커를 분리할 수 있다.
+위의 설정 파일과 Prometheus 주소를 준비한 뒤 같은 `.env`에 다음 값을 설정한다.
+
+```dotenv
+ACTIVE_INVESTIGATION_ASYNC=true
+COMPOSE_PROFILES=async-investigation
+INVESTIGATION_WORKER_POLL_SECONDS=2
+```
+
+두 설정을 함께 적용해야 한다. 프로필을 켜지 않으면 새 보고서의 조사 요청은 저장되지만
+소비자가 실행되지 않는다. 다음은 조사 워커 두 개를 띄우고 큐 상태를 확인하는 예다.
+
+```sh
+docker compose up -d --build --scale investigation-worker=2
+docker compose exec investigation-worker python /app/tools/run_investigation_worker.py --stats
+```
+
+비동기 모드에서는 새 SLI 보고서와 조사 요청을 같은 트랜잭션에서 저장한다.
+기존 보고서는 소급 조사하지 않는다. 워커는 등록 대기 중인 요청을 한 번에 최대 10개씩
+큐에 전달한다. 큐는 심각도를 기준으로 처리하며 5분 이상 대기한 작업을 우선한다.
+기본 동시 처리 한도는 전체 4건, 같은 범위의 알림 진입 서비스마다 1건이다.
+실패한 작업은 15초, 30초 후에 재시도하며 첫 시도를 포함해 최대 3회 실행한다.
+작업 점유 기한은 180초다. 기한이 지나면 다른 워커가 다시 실행할 수 있어 외부 조회가
+중복될 수 있다. `--stats`는 큐에 전달된 작업을 집계한다.
+
 ### 서비스 순위와 조사 순서
 
 기존 근거 선별과 SLI 순위 계산은 그대로 실행된다. 추가 조사 설정 JSON 최상위에
