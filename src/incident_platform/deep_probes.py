@@ -7,7 +7,8 @@ import math
 import os
 import re
 import time
-from base64 import b64encode
+from base64 import b64decode, b64encode
+from binascii import Error as Base64Error
 from collections import defaultdict
 from collections.abc import Callable, Iterator
 from datetime import datetime, timedelta, timezone
@@ -23,6 +24,7 @@ _NS = 1_000_000_000
 _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 _LOG_LIMIT = 256
 _TRACE_LIMIT = 8
+_SAMPLE_LIMIT = 3
 _REQUEST_TIMEOUT = 2.0
 _PROVIDER_TIMEOUT = 12.0
 _RESOURCES = {
@@ -37,6 +39,23 @@ _SIGNALS = {
     "frame": ("deep_new_frame_count",),
     "span": ("deep_span_p95_ms_increase",),
 }
+_SIGNAL_KINDS = {signal: kind for kind, signals in _SIGNALS.items() for signal in signals}
+_ERROR_CLASSES = frozenset({
+    "connection_refused", "connection_reset", "deadline_exceeded", "dns_failure",
+    "permission_denied", "resource_exhausted", "timeout", "unavailable",
+})
+_EXCEPTION_CLASSES = {
+    "ConnectionRefusedError": "connection_refused",
+    "ConnectionResetError": "connection_reset",
+    "PermissionError": "permission_denied",
+    "TimeoutError": "timeout",
+}
+_SPAN_KINDS = ("unspecified", "internal", "server", "client", "producer", "consumer")
+
+_Scalar = str | int | float | bool
+_Fields = dict[str, _Scalar]
+_Samples = dict[str, list[_Fields]]
+_DetailSink = Callable[[dict, _Fields, list[_Fields]], None]
 
 
 def _ns(value: datetime) -> int:
@@ -80,10 +99,47 @@ def _p95(values: list[float]) -> float:
     return sorted(values)[math.ceil(len(values) * .95) - 1]
 
 
+def _telemetry_id(value: object, width: int) -> str | None:
+    if not isinstance(value, str):
+        return None
+    if re.fullmatch(rf"[0-9a-fA-F]{{{width * 2}}}", value):
+        normalized = value.lower()
+        return normalized if int(normalized, 16) else None
+    if len(value) != 4 * ((width + 2) // 3):
+        return None
+    try:
+        decoded = b64decode(value, validate=True)
+    except (Base64Error, ValueError):
+        return None
+    if len(decoded) == width and any(decoded) and b64encode(decoded).decode("ascii") == value:
+        return decoded.hex()
+    return None
+
+
+def _log_sample(kind: str, alias: str, line: dict, timestamp: int) -> _Fields:
+    sample: _Fields = {"kind": kind, "alias": alias, "timestamp_ns": timestamp}
+    for field in ("exception_type", "error_code", "reason"):
+        value = line.get(field)
+        if isinstance(value, str):
+            classification = _EXCEPTION_CLASSES.get(value, value) if field == "exception_type" else value
+            if classification in _ERROR_CLASSES:
+                sample[field] = classification
+    status = line.get("status_code")
+    if type(status) is int and 100 <= status <= 599:
+        sample["status_code"] = status
+    duration = line.get("duration_ms")
+    if type(duration) in (int, float) and 0 <= duration < 2**63:
+        sample["duration_ms"] = duration
+    for field, width in (("trace_id", 16), ("span_id", 8)):
+        if (identifier := _telemetry_id(line.get(field), width)) is not None:
+            sample[field] = identifier
+    return sample
+
+
 class _Batch:
     def __init__(
         self, scope: dict[str, str], tenant: str, entries: dict[str, dict[str, str]],
-        urls: dict[str, str], start: datetime, end: datetime,
+        urls: dict[str, str], start: datetime, end: datetime, detail_sink: _DetailSink | None,
     ) -> None:
         self.scope = scope
         self.resources = {attribute: scope[key] for key, attribute in _RESOURCES.items()}
@@ -96,6 +152,8 @@ class _Batch:
         self.transport = BoundedJSONTransport(max_response_bytes=512 * 1024)
         self.lock = Lock()
         self.cache: dict[str, dict[str, dict]] = {}
+        self.detail_sink = detail_sink
+        self.details: dict[tuple[str, str], tuple[_Fields, list[_Fields]]] = {}
 
     def get(self, provider: str, path: str, deadline: float, **parameters: object) -> dict:
         remaining = deadline - time.monotonic()
@@ -109,7 +167,9 @@ class _Batch:
             raise ValueError("incomplete deep probe response")
         return payload
 
-    def logs(self, first: int, last: int, deadline: float) -> dict[str, list[float]]:
+    def logs(
+        self, first: int, last: int, deadline: float, samples: _Samples | None = None,
+    ) -> dict[str, list[float]]:
         payload = self.get(
             "loki", "/loki/api/v1/query_range", deadline,
             query="{" + _matchers(self.scope) + "}", start=first, end=last,
@@ -129,7 +189,7 @@ class _Batch:
                 row = _list(raw_row)
                 total += 1
                 if (
-                    len(row) not in (2, 3) or not first <= _wire_ns(row[0]) < last
+                    len(row) not in (2, 3) or not first <= (timestamp := _wire_ns(row[0])) < last
                     or not isinstance(row[1], str) or total >= _LOG_LIMIT
                 ):
                     raise ValueError("invalid or truncated Loki response")
@@ -138,10 +198,12 @@ class _Batch:
                 except (ValueError, RecursionError):
                     continue
                 if isinstance(line, dict):
-                    self.count_log(counts, line)
+                    self.count_log(counts, line, timestamp, samples)
         return counts
 
-    def count_log(self, counts: dict[str, list[float]], line: dict) -> None:
+    def count_log(
+        self, counts: dict[str, list[float]], line: dict, timestamp: int, samples: _Samples | None,
+    ) -> None:
         for kind in ("path", "exception", "frame"):
             value = line.get(kind)
             alias = self.entries[kind].get(value) if isinstance(value, str) else None
@@ -155,7 +217,10 @@ class _Batch:
                 signal = signals[int(outcome == "error")]
             else:
                 signal = signals[0]
-            counts[f"{alias}:{signal}"].append(1)
+            key = f"{alias}:{signal}"
+            counts[key].append(1)
+            if samples is not None and len(samples[key]) < _SAMPLE_LIMIT:
+                samples[key].append(_log_sample(kind, alias, line, timestamp))
 
     def scoped_spans(self, payload: dict, trace_id: str) -> Iterator[dict]:
         encoded_id = b64encode(bytes.fromhex(trace_id)).decode("ascii")
@@ -179,7 +244,9 @@ class _Batch:
                         raise ValueError("unexpected Tempo span trace identity")
                     yield span
 
-    def spans(self, first: int, last: int, deadline: float) -> dict[str, list[float]]:
+    def spans(
+        self, first: int, last: int, deadline: float, samples: _Samples | None = None,
+    ) -> dict[str, list[float]]:
         constraints = " && ".join(
             f"resource.{attribute} = {json.dumps(value)}"
             for attribute, value in self.resources.items()
@@ -213,13 +280,31 @@ class _Batch:
                     continue
                 alias = self.entries["span"].get(name)
                 if alias is not None:
-                    durations[f"{alias}:{_SIGNALS['span'][0]}"].append((finished - began) / 1_000_000)
+                    key = f"{alias}:{_SIGNALS['span'][0]}"
+                    duration = (finished - began) / 1_000_000
+                    durations[key].append(duration)
+                    if samples is not None and len(samples[key]) < _SAMPLE_LIMIT:
+                        sample: _Fields = {
+                            "kind": "span", "alias": alias, "operation": alias,
+                            "timestamp_ns": began, "duration_ms": duration, "trace_id": trace_id,
+                        }
+                        if (span_id := _telemetry_id(span.get("spanId"), 8)) is not None:
+                            sample["span_id"] = span_id
+                        kind = span.get("kind")
+                        for index, span_kind in enumerate(_SPAN_KINDS):
+                            if (type(kind) is int and kind == index) or kind == f"SPAN_KIND_{span_kind.upper()}":
+                                sample["span_kind"] = span_kind
+                                break
+                        samples[key].append(sample)
         return durations
 
     def collect(self, provider: str) -> dict[str, dict]:
         deadline = time.monotonic() + _PROVIDER_TIMEOUT
         reader = self.logs if provider == "loki" else self.spans
-        current, baseline = (reader(first, last, deadline) for first, last in self.windows)
+        samples = defaultdict(list) if self.detail_sink is not None else None
+        incident_window, baseline_window = self.windows
+        current = reader(*incident_window, deadline, samples)
+        baseline = reader(*baseline_window, deadline)
         observations = {}
         for key in current.keys() | baseline.keys():
             incident, previous = current.get(key, []), baseline.get(key, [])
@@ -245,6 +330,14 @@ class _Batch:
                 "value": value,
                 "baseline": reference,
             }
+            if samples is not None:
+                retained = samples.get(key, [])
+                self.details[provider, key] = ({
+                    "kind": _SIGNAL_KINDS[signal], "alias": subject,
+                    "aggregation": "p95" if provider == "tempo" else "count",
+                    "sample_count": len(incident), "baseline_count": len(previous),
+                    "truncated": len(retained) < len(incident),
+                }, retained)
         return observations
 
     def run(self, provider: str, key: str) -> list[dict]:
@@ -255,11 +348,18 @@ class _Batch:
                 except (ProviderError, ValueError, OverflowError):
                     self.cache[provider] = {}
             observation = self.cache[provider].get(key)
-            return [dict(observation)] if observation is not None else []
+            detail = self.details.get((provider, key))
+        if observation is None:
+            return []
+        if self.detail_sink is not None and detail is not None:
+            attributes, samples = detail
+            self.detail_sink(dict(observation), dict(attributes), [dict(sample) for sample in samples])
+        return [dict(observation)]
 
 
 def build_deep_probes(
     config: dict, *, service: str, start: datetime, end: datetime,
+    detail_sink: _DetailSink | None = None,
 ) -> dict[str, Callable[[], list[dict]]]:
     """Build lazy probes for an operator-allowlisted service.
 
@@ -267,7 +367,9 @@ def build_deep_probes(
     Use a route template for path and a normalized symbol for frame. Tempo uses
     scoped OTLP resources and exact span names. Counts describe matching log
     entries and p95 describes fetched spans. Compare the preceding equal-duration
-    window. Only configured aliases and aggregates enter the per-build cache.
+    window. An optional sink receives a copy of each returned observation,
+    aggregate metadata and up to three projected incident samples. No details
+    are projected when the sink is omitted.
 
     Endpoint base URLs come from RCA_DEEP_LOKI_URL and RCA_DEEP_TEMPO_URL.
     A missing endpoint disables that provider. Both requests use the configured
@@ -306,7 +408,7 @@ def build_deep_probes(
         provider: url for provider, fields in kinds.items()
         if any(entries[field] for field in fields) and (url := _url(provider)) is not None
     }
-    batch = _Batch(scope, tenant, entries, urls, start, end)
+    batch = _Batch(scope, tenant, entries, urls, start, end, detail_sink)
     probes = {}
     for provider in urls:
         for kind in kinds[provider]:
