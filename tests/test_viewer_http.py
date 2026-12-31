@@ -127,11 +127,11 @@ class IncidentViewerHTTPAPITests(unittest.TestCase):
         path = "/api/v1/incidents/inc-viewerhttp01"
         initial = decode(self.request(path))
         report_id = "rpt-latest01"
+        degraded = {"impact": {"status": "DEGRADED"}}
         initial["reports"] = [
-            {"report": {"report_id": "rpt-other001", "root_cause": None}},
-            {"report": {"report_id": report_id, "sli_assessment": {}, "root_cause": None},
+            {"report": {"report_id": report_id, "sli_assessment": degraded, "root_cause": None},
              "markdown": "Initial report"},
-            {"report": {"report_id": "rpt-older001", "sli_assessment": {}, "root_cause": None}},
+            {"report": {"report_id": "rpt-older001", "sli_assessment": degraded, "root_cause": None}},
         ]
         self.service.get_incident_detail = lambda _: initial
         observation = {
@@ -202,13 +202,20 @@ class IncidentViewerHTTPAPITests(unittest.TestCase):
         self.assertNotEqual(decode(self.request(path))["analysis_update"]["status"], "confirmed")
         result["observations"].pop()
 
-        initial["reports"][0]["report"]["sli_assessment"] = {
-            "impact": {"status": "NOT_DEGRADED"},
-        }
-        self.assertEqual(decode(self.request(path))["analysis_update"]["report_id"], report_id)
-        result["source_report_id"] = "rpt-other001"
-        self.assertEqual(decode(self.request(path)), initial)
-        result["source_report_id"] = report_id
+        for assessment_fields in (
+            {"sli_assessment": {"impact": {"status": "NOT_DEGRADED"}}},
+            {},
+            {"sli_assessment": {}},
+        ):
+            with self.subTest(assessment_fields=assessment_fields):
+                initial["reports"].insert(0, {
+                    "report": {"report_id": "rpt-other001", **assessment_fields},
+                })
+                self.assertEqual(decode(self.request(path)), initial)
+                result["source_report_id"] = "rpt-other001"
+                self.assertEqual(decode(self.request(path)), initial)
+                result["source_report_id"] = report_id
+                initial["reports"].pop(0)
 
         finding["counter_ids"] = ["counter"]
         update = decode(self.request(path))["analysis_update"]
@@ -231,9 +238,9 @@ class IncidentViewerHTTPAPITests(unittest.TestCase):
         self.assertEqual(decode(self.request(path)), initial)
         result["source_report_id"] = report_id
 
-        initial["reports"][2]["report"]["root_cause"] = {"cause_id": "confirmed"}
+        initial["reports"][1]["report"]["root_cause"] = {"cause_id": "confirmed"}
         self.assertEqual(decode(self.request(path)), initial)
-        initial["reports"][2]["report"]["root_cause"] = None
+        initial["reports"][1]["report"]["root_cause"] = None
         result["raise"] = True
         self.assertEqual(decode(self.request(path)), initial)
 

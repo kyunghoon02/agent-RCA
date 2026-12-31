@@ -20,13 +20,9 @@ def latest_sli_report_id(detail):
         row.get("root_cause") is not None or row.get("status") == "conclusive" for row in reports
     ):
         return None
-    return next(
-        (
-            row["report_id"] for row in reports
-            if needs_investigation(row) or row.get("sli_assessment") == {}
-        ),
-        None,
-    )
+    if not reports or not needs_investigation(reports[0]):
+        return None
+    return reports[0]["report_id"]
 
 
 def _confirmed(candidate, evidence_scopes):
