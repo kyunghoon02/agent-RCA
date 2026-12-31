@@ -101,14 +101,17 @@ jobs:
       - name: Test alert rules with the pinned PromQL evaluator and isolated samples
         run: make validate-alert-rules
 
-      - name: Check standalone discovery alert rules with the pinned PromQL evaluator
+      - name: Validate example alert rules with the pinned PromQL evaluator
         run: |
           image="$(.venv/bin/python -c 'import yaml; print(yaml.safe_load(open("platform/versions.yaml"))["observability"]["kube_prometheus_stack"]["promtool_image"])')"
-          docker run --rm --network=none --read-only --cap-drop=ALL \
-            --security-opt=no-new-privileges --user "$(id -u):$(id -g)" \
-            --volume "${GITHUB_WORKSPACE}/config/examples:/rules:ro" \
-            --entrypoint /bin/promtool "${image}" \
-            check rules /rules/discovery-alerts.yaml
+          promtool() {
+            docker run --rm --network=none --read-only --tmpfs /tmp --cap-drop=ALL \
+              --security-opt=no-new-privileges --user "$(id -u):$(id -g)" \
+              --volume "${GITHUB_WORKSPACE}/config/examples:/rules:ro" \
+              --entrypoint /bin/promtool "${image}" "$@"
+          }
+          promtool check rules /rules/discovery-alerts.yaml /rules/slo-checkout-alerts.yaml /rules/standalone-seasonal-alerts.yaml
+          promtool test rules /rules/discovery-alerts.test.yaml /rules/slo-checkout-alerts.test.yaml
 
   pgvector:
     name: PostgreSQL pgvector integration tests

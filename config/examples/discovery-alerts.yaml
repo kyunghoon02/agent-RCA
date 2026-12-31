@@ -29,3 +29,24 @@ groups:
         for: 5m
         annotations:
           summary: Discovery is rejecting requests without processing any
+      - alert: DiscoverySpoolQuarantined
+        expr: |
+          discovery_spool_quarantined_batches{job="discovery"} > 0
+          or increase(discovery_spool_quarantined_total{job="discovery"}[10m]) > 0
+        annotations:
+          summary: Discovery spool has quarantined batches
+      - alert: DiscoverySpoolEvicted
+        expr: increase(discovery_spool_evicted_total{job="discovery"}[10m]) > 0
+        annotations:
+          summary: Discovery spool evicted quarantined batches
+      - alert: DiscoverySpoolIOErrors
+        expr: increase(discovery_spool_io_errors_total{job="discovery"}[10m]) > 0
+        annotations:
+          summary: Discovery spool encountered an I/O error
+      - alert: DiscoverySpoolRetrying
+        expr: |
+          discovery_spool_pending_batches{job="discovery"} > 0
+          and increase(discovery_retries_total{job="discovery"}[5m]) > 0
+        for: 10m
+        annotations:
+          summary: Discovery spool has pending batches and sustained delivery retries
