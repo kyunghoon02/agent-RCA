@@ -115,7 +115,12 @@ def optional_segments(requests, threshold):
         if error.name != "incident_platform.request_segments":
             raise
         return {}
-    return {"segments": compare_segments(requests, latency_threshold_ms=threshold)}
+    segment_requests = [
+        {**request, "segments": {"cache_hit": request["cache_hit"]}}
+        if type(request.get("cache_hit")) is bool else request
+        for request in requests
+    ]
+    return {"segments": compare_segments(segment_requests, latency_threshold_ms=threshold)}
 
 
 def analyze(requests, threshold, service=None):

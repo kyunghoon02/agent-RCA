@@ -121,7 +121,11 @@ class FaultLabAgentMcpTests(unittest.TestCase):
         with patch.dict(sys.modules, {module.__name__: module}):
             result = analyze(requests, 150)
         self.assertEqual(result["segments"], {"segments": []})
-        module.compare_segments.assert_called_once_with(requests, latency_threshold_ms=150)
+        module.compare_segments.assert_called_once_with(
+            [{**row, "segments": {"cache_hit": row["cache_hit"]}} for row in requests],
+            latency_threshold_ms=150,
+        )
+        self.assertTrue(all("segments" not in row for row in requests))
 
     def test_real_analysis_and_inspection(self):
         result = self.query("--with-agent-rca", "--tool", "analyze_case", "--all")
