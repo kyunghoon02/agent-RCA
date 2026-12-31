@@ -34,6 +34,8 @@ Agent RCA는 Prometheus 알림을 받으면 장애가 발생한 시점의 호출
 
 ## 빠른 시작
 
+[실행 환경](platform/standalone/README.md#cli로-연결-준비하기)을 준비한 뒤 터미널에서 `./agent-rca init`을 실행합니다. Windows에서는 `.\agent-rca.cmd init`을 사용합니다. 분석할 서비스를 선택하고 Git이나 OpenTelemetry 연결은 나중으로 미룰 수 있습니다. `./agent-rca status`로 설정을 확인한 뒤 `./agent-rca doctor`로 연결을 점검하세요.
+
 | 하고 싶은 일 | 시작할 곳 |
 | --- | --- |
 | Docker나 VM에서 실행 중인 서비스 연결 | [Docker Compose로 시작하기](platform/standalone/README.md) |
@@ -42,7 +44,7 @@ Agent RCA는 Prometheus 알림을 받으면 장애가 발생한 시점의 호출
 | AI 클라이언트에서 장애 기록과 복구 결과 조회 | [로컬 MCP](platform/standalone/README.md#로컬-mcp-연결) · [팀별 접근 권한](mcp/SCOPED_HTTP.md) |
 | Kubernetes 실험 환경 재현 | [인프라 구성](infra/terraform/README.md) · [클러스터 배포](automation/ansible/README.md) |
 
-기존 Prometheus와 Alertmanager가 있다면 Kubernetes 없이도 연결할 수 있습니다. 모델을 호출하려면 워커에 `ANTHROPIC_API_KEY`를 설정하세요. Viewer는 내부망에서만 사용하세요.
+기존 Prometheus와 Alertmanager가 있다면 Kubernetes 없이도 연결할 수 있습니다. 보고서 작성에 Anthropic을 선택하면 CLI를 실행할 환경에 `ANTHROPIC_API_KEY`를 설정하세요. 기본 키워드 검색에는 모델이 필요 없습니다. [의미 검색](platform/standalone/README.md#임베딩-선택)은 로컬 Ollama 또는 OpenAI로 설정할 수 있습니다. Viewer는 내부망에서만 사용하세요.
 
 <details>
 <summary>Linux·WSL에서 개발 환경 준비와 테스트 실행하기</summary>

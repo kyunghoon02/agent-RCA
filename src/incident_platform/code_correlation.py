@@ -6,6 +6,7 @@ import ast
 import os
 import re
 import subprocess
+import sys
 import time
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
@@ -30,6 +31,7 @@ _MAX_GIT_CALLS = 128
 _MAX_FILES = 16
 _MAX_OBSERVATIONS = 256
 _REVISION_KINDS = ("feature_flag", "config")
+_CHECKOUT_MOUNT = "/run/agent-rca/git/checkout"
 
 
 def _identifier(value):
@@ -46,6 +48,11 @@ def _path(value):
 class _GitBudget:
     def __init__(self, repo):
         self.repo = repo
+        self.command = ["git", "-C", str(repo)]
+        # The read-only Compose mount may be owned by a different host UID.
+        # Keep system/global config disabled and trust only this deployment path.
+        if sys.platform == "linux" and str(repo) == _CHECKOUT_MOUNT:
+            self.command.extend(("-c", f"safe.directory={_CHECKOUT_MOUNT}"))
         self.deadline = time.monotonic() + _MAX_GIT_SECONDS
         self.calls = 0
         # Keep Git in the configured repository and prevent promisor fetches.
@@ -68,7 +75,7 @@ class _GitBudget:
         self.calls += 1
         try:
             result = subprocess.run(
-                ["git", "-C", str(self.repo), *args], capture_output=True, env=self.env,
+                [*self.command, *args], capture_output=True, env=self.env,
                 timeout=min(5, remaining), check=True,
             )
         except (OSError, subprocess.SubprocessError):

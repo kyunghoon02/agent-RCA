@@ -34,7 +34,7 @@ In a second demo, the error rate for `POST /cart/checkout` rose from 0.2% to 11%
 
 ## Quick Start
 
-Choose a starting point based on what you want to investigate.
+With the [standalone prerequisites](platform/standalone/README.md#cli로-연결-준비하기) installed, run `./agent-rca init` in a terminal (`.\agent-rca.cmd init` on Windows). Choose a service and skip any optional connections you want to set up later. Run `./agent-rca status` to review the settings and `./agent-rca doctor` to check connectivity before starting.
 
 | Goal | What you need | Guide |
 | --- | --- | --- |
@@ -48,8 +48,10 @@ Choose a starting point based on what you want to investigate.
 
 Several setup guides are in Korean. The standalone stack runs without
 Kubernetes and relies on your existing monitoring infrastructure. For live
-model analysis, set `ANTHROPIC_API_KEY` in the worker environment. Keep the
-Viewer on a private network.
+model analysis, choose Anthropic and set `ANTHROPIC_API_KEY` in the environment
+that runs the CLI. Knowledge search defaults to keywords and needs no model.
+For [semantic search](platform/standalone/README.md#임베딩-선택), choose local Ollama
+or opt in to sending indexed content and queries to OpenAI. Keep the Viewer on a private network.
 
 <details>
 <summary>Run the checks locally · Python 3.12, Git and Make</summary>

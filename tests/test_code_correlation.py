@@ -311,6 +311,35 @@ class CodeCorrelationTest(unittest.TestCase):
             self.assertIsNone(git("rev-parse", "--show-toplevel"))
             run.assert_called_once()
 
+    def test_git_budget_trusts_only_fixed_linux_checkout(self):
+        checkout = "/run/agent-rca/git/checkout"
+        for platform, repo, config in (
+            ("linux", checkout, ["-c", f"safe.directory={checkout}"]),
+            ("linux", f"{checkout}-other", []),
+            ("linux", f"{checkout}/nested", []),
+            ("linux", str(self.repo), []),
+            ("darwin", checkout, []),
+            ("win32", checkout, []),
+        ):
+            with self.subTest(platform=platform, repo=repo), patch(
+                "incident_platform.code_correlation.sys.platform", platform,
+            ), patch("incident_platform.code_correlation.subprocess.run") as run, patch.dict(
+                os.environ, GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="safe.directory",
+                GIT_CONFIG_VALUE_0="*", GIT_DIR="/other/.git",
+            ):
+                _GitBudget(repo)("rev-parse", "--show-toplevel")
+                self.assertEqual(
+                    run.call_args.args[0],
+                    ["git", "-C", repo, *config, "rev-parse", "--show-toplevel"],
+                )
+                env = run.call_args.kwargs["env"]
+                self.assertEqual(env["GIT_CONFIG_NOSYSTEM"], "1")
+                self.assertEqual(env["GIT_CONFIG_GLOBAL"], os.devnull)
+                self.assertNotIn("GIT_CONFIG_COUNT", env)
+                self.assertNotIn("GIT_CONFIG_KEY_0", env)
+                self.assertNotIn("GIT_CONFIG_VALUE_0", env)
+                self.assertNotIn("GIT_DIR", env)
+
     @unittest.skipUnless(os.environ.get("POSTGRES_TEST_DSN"), "requires disposable PostgreSQL")
     def test_postgresql_lookback_uses_visible_predecessor_and_observation_version(self):
         import psycopg
