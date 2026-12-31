@@ -159,6 +159,7 @@ def investigate(
     prior_proposals: Sequence[dict] = (),
     signal_hints: Mapping[str, str] | None = None,
     priority_config: dict | None = None,
+    priority_cost_shares: int = 1,
 ) -> dict:
     """Collect scoped evidence and optionally rank probes by estimated information gain.
 
@@ -168,11 +169,14 @@ def investigate(
     max_exploration_probes defaults to 1 and caps unmodeled probes explicitly
     selected for exploration from a mixed affordable catalog. Set it to 0 to
     disable this preference. Failed and empty attempts still consume cost.
+    Concurrent services each receive one equal share of the incident cost cap.
     """
     if start.utcoffset() is None or end.utcoffset() is None or start > end:
         raise ValueError("investigation requires an ordered timezone-aware window")
     if max_probes < 0:
         raise ValueError("max_probes must be nonnegative")
+    if type(priority_cost_shares) is not int or priority_cost_shares < 1:
+        raise ValueError("priority_cost_shares must be a positive integer")
     if assessor is None:
         from .hypothesis_gate import assess
 
@@ -188,6 +192,8 @@ def investigate(
         if priority_config is not None and priority_config.get("enabled") is True
         else None
     )
+    if priority is not None and priority.limit is not None:
+        priority.limit /= priority_cost_shares
     deadline = time.monotonic() + _TIME_BUDGET_SECONDS
     by_id = {}
     findings = []

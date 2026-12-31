@@ -105,7 +105,7 @@ def _relations(propagation, targets, onsets, tolerance):
     return list(relations.values())
 
 
-def run_cross_service(assessment, targets, primary, run):
+def run_cross_service(assessment, targets, primary, run, *, include_correlations=False):
     share, remainder = divmod(_PROBE_BUDGET, len(targets))
     with ThreadPoolExecutor(max_workers=len(targets)) as executor:
         futures = {
@@ -153,11 +153,14 @@ def run_cross_service(assessment, targets, primary, run):
         else:
             role, tier = "unresolved", 1
         priority = (tier, onset_groups.get(onset, group + 1), -strength, original_rank or 4)
-        rows.append((priority, {
+        row = {
             "service": service, "original_rank": original_rank,
             "onset": onset.isoformat() if onset else None, "role": role,
             "findings": findings, "observations": result.get("observations", []),
-        }))
+        }
+        if include_correlations:
+            row["code_correlations"] = result.get("code_correlations", [])
+        rows.append((priority, row))
 
     ranked = []
     previous = None
@@ -173,4 +176,6 @@ def run_cross_service(assessment, targets, primary, run):
             "findings": [], "observations": [], "probe_keys": [], "steps": [],
             "proposals": [], "rounds": 0, "stop_reason": "investigation_error",
         }
+    if include_correlations and "code_correlations" not in primary_result:
+        primary_result["code_correlations"] = []
     return {**primary_result, "cross_service": {"services": ranked, "relations": relations}}
