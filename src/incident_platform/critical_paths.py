@@ -6,6 +6,7 @@ import json
 import re
 from collections import Counter
 from datetime import datetime
+from hashlib import sha256
 from typing import TYPE_CHECKING
 
 from .postgresql import ConnectionFactory, _connection
@@ -17,6 +18,12 @@ MAX_PATHS = 32
 MAX_SEGMENTS = 32
 MAX_QUERY_PATHS = 1000
 DEFAULT_QUERY_PATHS = 100
+PRUNED_BODY_SHA256 = "_pruned_body_sha256"
+
+
+def normalized_body_sha256(body: dict) -> str:
+    canonical = json.dumps(body, sort_keys=True, separators=(",", ":"))
+    return sha256(canonical.encode("utf-8")).hexdigest()
 
 _SERVICE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,99}")
 _LABEL = re.compile(r"[a-z][a-z0-9_-]*(?:\.[a-z][a-z0-9_-]*)+")
@@ -105,23 +112,33 @@ def query_critical_paths(
         _service(service)
     with _connection(connect) as connection, connection.cursor() as cursor:
         cursor.execute(
-            """SELECT sampled.path
-               FROM discovery_batches AS batch
-               CROSS JOIN LATERAL jsonb_array_elements(batch.body->'critical_paths')
-                   WITH ORDINALITY AS sampled(path, position)
-               WHERE (environment, cluster_id, namespace) = (%s,%s,%s)
-                 AND kind = 'observed' AND observed_at BETWEEN %s AND %s
-                 AND (%s::text IS NULL OR sampled.path->>'root_service' = %s
+            """WITH batches AS NOT MATERIALIZED (
+                   SELECT observed_at, batch_id, body FROM discovery_batches
+                   WHERE (environment, cluster_id, namespace) = (%s,%s,%s)
+                     AND kind = 'observed' AND observed_at BETWEEN %s AND %s
+               )
+               SELECT retained.path, pruned.batch_count
+               FROM (SELECT count(*) AS batch_count FROM batches WHERE body ? %s) AS pruned
+               LEFT JOIN LATERAL (
+                   SELECT sampled.path, observed_at, batch_id, sampled.position
+                   FROM batches
+                   CROSS JOIN LATERAL jsonb_array_elements(body->'critical_paths')
+                       WITH ORDINALITY AS sampled(path, position)
+                   WHERE (%s::text IS NULL OR sampled.path->>'root_service' = %s
                       OR EXISTS (
                           SELECT 1 FROM jsonb_array_elements(sampled.path->'segments') AS segment
                           WHERE segment->>'service' = %s
                       ))
-               ORDER BY observed_at DESC, batch_id DESC, sampled.position
-               LIMIT %s""",
-            (*scope.values, start, end, service, service, service, limit + 1),
+                   ORDER BY observed_at DESC, batch_id DESC, sampled.position
+                   LIMIT %s
+               ) AS retained ON true
+               ORDER BY retained.observed_at DESC, retained.batch_id DESC, retained.position""",
+            (*scope.values, start, end, PRUNED_BODY_SHA256, service, service, service, limit + 1),
         )
         rows = cursor.fetchall()
-    paths = [path for (path,) in rows[:limit]]
+    pruned_batch_count = rows[0][1]
+    samples = [path for path, _ in rows if path is not None]
+    paths = samples[:limit]
     contributions = Counter()
     for path in paths:
         for segment in path["segments"]:
@@ -137,7 +154,8 @@ def query_critical_paths(
         "incomplete_count": sum(path["incomplete"] for path in paths),
         "incomplete": any(path["incomplete"] for path in paths),
         "unattributed_us": sum(path["duration_us"] for path in paths) - contributions.total(),
-        "truncated": len(rows) > limit,
+        "truncated": len(samples) > limit,
+        "pruned_batch_count": pruned_batch_count,
         "contributions_truncated": len(ranked) > limit,
         "contributions": [
             {"service": name, "operation": operation, "duration_us": duration}
@@ -145,6 +163,7 @@ def query_critical_paths(
         ],
         "sample_limitations": (
             "Recorded samples only. Sampling and incomplete paths can bias the results. "
+            "The pruned batch count covers the whole window regardless of service filter. "
             "The report uses the latest matching samples up to the limit and cannot establish "
             "traffic-wide latency, error rates, or causality."
         ),
