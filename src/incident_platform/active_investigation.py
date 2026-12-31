@@ -7,6 +7,7 @@ import math
 import os
 import re
 import time
+from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Future, wait
 from copy import deepcopy
@@ -186,6 +187,25 @@ def _refresh_keys(callback, observations, eligible, ready):
     ))
 
 
+def _has_sufficient_evidence(findings, observations, remaining, signal_hints, *, service, start, end):
+    contenders = [
+        finding for finding in findings
+        if finding.get("level") not in {"unknown", "rejected"}
+    ]
+    if len(contenders) != 1:
+        return False
+    finding = contenders[0]
+    if (
+        finding.get("level") != "confirmed" or finding.get("role") != "direct"
+        or finding.get("counter_ids") != [] or finding.get("missing_signals") != []
+        or choose_discriminating_probe(remaining, findings, signal_hints)
+    ):
+        return False
+    return bool(attribute_findings(
+        findings, observations, service=service, start=start, end=end,
+    )["cause_candidates"])
+
+
 def investigate(
     *,
     service: str,
@@ -210,6 +230,9 @@ def investigate(
     After gated evidence appears, fallback can prefer a catalog check for a
     competing explanation or conflicting evidence. Accepted model plans and
     reserved open checks retain precedence.
+
+    A single uncontested, confirmed direct finding can end collection early
+    once remaining probes have no competing signature or verification work.
 
     An accepted registered model hypothesis is collected blind to the engine
     assessment. Conflicting candidates receive scoped follow-up checks within
@@ -279,13 +302,15 @@ def investigate(
     steps = []
     rounds = 0
     had_error = False
+    had_missing = False
+    planner_failed = False
     independent_of = None
     crosscheck = None
     stop_reason = "probes_exhausted"
     proposals = []
     pending_checks = []
     open_method = "fallback"
-    prior = iter(prior_proposals)
+    prior = deque(prior_proposals)
     assessment_scope = dict(service=service, start=start, end=end, allowed_keys=tuple(catalog))
     refresh = (
         {"status": "not_called", "suggested_keys": [], "used_keys": []}
@@ -326,7 +351,8 @@ def investigate(
                 break
         selected = None
         if not pending_checks and independent_of is None:
-            for raw in prior:
+            while prior:
+                raw = prior.popleft()
                 proposal = _open_proposal(
                     raw, remaining, proposals, max_probes - rounds, assessment_scope,
                 )
@@ -375,6 +401,7 @@ def investigate(
                 else:
                     selected = _planned_probe(plan, eligible)
             except Exception:
+                planner_failed = True
                 selected = None
             if selected is None and not pending_checks:
                 planner = None
@@ -489,6 +516,8 @@ def investigate(
             if rows:
                 probe_keys.append(key)
                 outcome = "success"
+            else:
+                had_missing = True
         except Exception:
             had_error = True
             outcome = "failure"
@@ -525,6 +554,24 @@ def investigate(
             crosscheck.observe(findings)
         if time.monotonic() >= deadline:
             stop_reason = "time_budget"
+            break
+        if (
+            remaining and rounds < max_probes
+            and (priority is None or any(priority.affordable((key,)) for key in remaining))
+            and not (had_error or had_missing or planner_failed or prior or proposals)
+            and independent_of is None
+            and (crosscheck is None or crosscheck.result(findings)["decision"] != "hold")
+            and (guidance is None or not guidance["used_keys"] or guidance["countercheck_keys"])
+            and (refresh is None or (
+                refresh["status"] in {"matched", "no_match"}
+                and not remaining.keys() & set(refresh["suggested_keys"])
+            ))
+            and _has_sufficient_evidence(
+                findings, by_id.values(), remaining, signal_hints or {},
+                service=service, start=start, end=end,
+            )
+        ):
+            stop_reason = "time_budget" if time.monotonic() >= deadline else "sufficient_evidence"
             break
     else:
         if remaining:
