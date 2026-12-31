@@ -114,3 +114,32 @@ a tied group that would extend past three services. The normal controls
 have their own false-positive rate. Missing answers fail the comparison
 by default. A method that never confirms a cause has no measurable false
 confirmation rate.
+
+## Compare one model with and without Agent-RCA
+
+Use fresh sessions with the same model, task, threshold and public observations.
+Keep the generator, labels, prior answers and private manifest out of both
+sessions. Give the first session only the output of `get_case`. Give the
+second session the same output and access to the two analysis tools below.
+The client starts a benchmark-only MCP server over stdio. It reads saved
+observations without querying a live cluster or historical incidents.
+
+```powershell
+$env:PYTHONPATH = 'src'
+$client = @('tools/query_fault_lab.py', '--cases', "$lab/cases.jsonl", '--latency-threshold-ms', '150')
+python @client --tool get_case --all
+python @client --with-agent-rca --tool analyze_case --all
+python @client --with-agent-rca --tool inspect_service --case-id case-000001 --service app
+```
+
+Choose a service present in the selected case. The client writes results
+to stdout and an audit of tool calls to stderr. Use distinct method names,
+freeze both answer files, then score them together.
+
+```powershell
+python tools/score_fault_lab.py --cases "$lab/cases.jsonl" --truth "$lab/truth.jsonl" --mcp-answers solo.jsonl --mcp-answers assisted.jsonl --latency-threshold-ms 150
+```
+
+Repeat the comparison in fresh sessions. Count disagreements on the same
+cases and report normal controls separately. Repeated runs on the same
+cases measure variation across sessions and do not increase the sample size.
