@@ -38,6 +38,16 @@ def _duration(value):
     return type(value) in (int, float) and 0 <= value <= float_info.max
 
 
+def _traffic_bucket(value):
+    """Classify RPS into [0, 1), [1, 10), [10, 100), and [100, infinity)."""
+    if not _duration(value):
+        return None
+    for limit, bucket in ((1, "0-1"), (10, "1-10"), (100, "10-100")):
+        if value < limit:
+            return bucket
+    return "100+"
+
+
 def _quantiles(values):
     if not values:
         return {}
@@ -95,7 +105,9 @@ def build_baselines(observations, *, scope, start, end, exclusions=()):
 
     Each observation supplies its own scope, timestamp, normalized route and
     outcome. Optional HTTP status, duration, dependency spans and cache state
-    are counted when present. The caller supplies known contaminated intervals.
+    are counted when present. A valid optional requests_per_second value
+    also contributes to a traffic bucket. The caller supplies known
+    contaminated intervals.
     """
     scope, start, end = _scope(scope), _time(start), _time(end)
     if not timedelta(0) < end - start <= _MAX_HISTORY:
@@ -104,6 +116,7 @@ def build_baselines(observations, *, scope, start, end, exclusions=()):
     if any(first >= last for first, last in exclusions):
         raise ValueError("excluded windows must be positive")
     buckets = defaultdict(lambda: defaultdict(list))
+    traffic = defaultdict(lambda: defaultdict(lambda: defaultdict(list)))
     for index, row in enumerate(observations, 1):
         if index > _MAX_OBSERVATIONS:
             raise ValueError("too many observations")
@@ -117,8 +130,12 @@ def build_baselines(observations, *, scope, start, end, exclusions=()):
         route = row.get("route")
         if not isinstance(route, str) or not route.strip() or row.get("outcome") not in ("ok", "error"):
             raise ValueError("observation requires a normalized route and known outcome")
-        buckets[_hour(timestamp)][route].append(row)
-    return {
+        hour = _hour(timestamp)
+        buckets[hour][route].append(row)
+        bucket = _traffic_bucket(row.get("requests_per_second"))
+        if bucket is not None:
+            traffic[hour][route][bucket].append(row)
+    artifact = {
         "version": 1,
         "scope": scope,
         "window_start": start.isoformat(),
@@ -129,28 +146,58 @@ def build_baselines(observations, *, scope, start, end, exclusions=()):
             for hour, routes in buckets.items()
         },
     }
+    if traffic:
+        artifact["traffic_by_utc_hour_of_week"] = {
+            hour: {
+                route: {bucket: _summarize(rows) for bucket, rows in groups.items()}
+                for route, groups in routes.items()
+            }
+            for hour, routes in traffic.items()
+        }
+    return artifact
 
 
 def _load_routes(path, scope, start, max_age):
     with Path(path).open("rb") as handle:
         data = handle.read(MAX_ARTIFACT_BYTES + 1)
     if len(data) > MAX_ARTIFACT_BYTES:
-        return {}
+        return {}, {}
     artifact = json.loads(data)
     if not isinstance(artifact, dict) or type(artifact.get("version")) is not int or artifact["version"] != 1:
-        return {}
+        return {}, {}
     if artifact.get("scope") != scope:
-        return {}
+        return {}, {}
     first, last = _time(artifact.get("window_start")), _time(artifact.get("window_end"))
     if not timedelta(0) < last - first <= _MAX_HISTORY or not timedelta(0) <= start - last <= max_age:
-        return {}
+        return {}, {}
     buckets = artifact.get("utc_hour_of_week")
     routes = buckets.get(_hour(start)) if isinstance(buckets, dict) else None
-    return routes if isinstance(routes, dict) else {}
+    traffic = artifact.get("traffic_by_utc_hour_of_week")
+    traffic_routes = traffic.get(_hour(start)) if isinstance(traffic, dict) else None
+    return (
+        routes if isinstance(routes, dict) else {},
+        traffic_routes if isinstance(traffic_routes, dict) else {},
+    )
+
+
+def _threshold(summary, minimum):
+    if not isinstance(summary, dict):
+        return None
+    count, quantiles = summary.get("ok_duration_samples"), summary.get("latency_ms")
+    if type(count) is not int or count < minimum or not isinstance(quantiles, dict):
+        return None
+    p50, p95, p99 = (quantiles.get(key) for key in ("p50", "p95", "p99"))
+    if all(map(_duration, (p50, p95, p99))) and p50 <= p95 <= p99 and p95 > 0:
+        return p95
+    return None
 
 
 def resolve_baselines(settings, *, scope, start):
-    """Resolve matching UTC hour-of-week routes, or return empty for cold start."""
+    """Resolve routes by UTC hour and optional settings['route_rps'][route].
+
+    Missing, invalid, or sparse traffic buckets fall back to the pooled
+    hour-of-week summary. Both summaries require min_samples OK durations.
+    """
     if not isinstance(settings, Mapping) or settings.get("enabled") is not True:
         return {}
     minimum = settings.get("min_samples", 20)
@@ -160,18 +207,25 @@ def resolve_baselines(settings, *, scope, start):
             or not 1 <= max_age_hours <= 28 * 24 or not isinstance(path, str) or not path.strip()):
         return {}
     try:
-        routes = _load_routes(path, _scope(scope), _time(start), timedelta(hours=max_age_hours))
+        routes, traffic_routes = _load_routes(
+            path, _scope(scope), _time(start), timedelta(hours=max_age_hours),
+        )
     except (OSError, ValueError, RecursionError, OverflowError):
         return {}
     resolved = {}
-    for route, summary in routes.items():
-        if not route.strip() or not isinstance(summary, dict):
+    route_rps = settings.get("route_rps")
+    if not isinstance(route_rps, Mapping):
+        route_rps = {}
+    for route, pooled in routes.items():
+        if not route.strip():
             continue
-        count = summary.get("ok_duration_samples")
-        quantiles = summary.get("latency_ms")
-        if type(count) is not int or count < minimum or not isinstance(quantiles, dict):
-            continue
-        p50, p95, p99 = (quantiles.get(key) for key in ("p50", "p95", "p99"))
-        if all(map(_duration, (p50, p95, p99))) and p50 <= p95 <= p99 and p95 > 0:
-            resolved[route] = {**summary, "latency_threshold_ms": p95}
+        bucket = _traffic_bucket(route_rps.get(route))
+        groups = traffic_routes.get(route)
+        summary = groups.get(bucket) if bucket is not None and isinstance(groups, dict) else None
+        threshold = _threshold(summary, minimum)
+        if threshold is None:
+            summary = pooled
+            threshold = _threshold(summary, minimum)
+        if threshold is not None:
+            resolved[route] = {**summary, "latency_threshold_ms": threshold}
     return resolved
