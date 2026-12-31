@@ -100,15 +100,30 @@ Agent Run은 사후에 원본 field를 추정하지 않는다.
 state, attempt count, lease/claim/completion timestamp, worker ID, last error code와
 고정된 Context ID만 노출하며 fenced write 권한인 `claim_token`은 조회하거나 반환하지 않는다.
 
+## 추가 조사
+
+`GET /api/v1/incidents/{incident_id}/investigation`은 기존 장애의 추가 조사 결과를 읽는다.
+응답은 `schema_version`, `incident_id`, `investigation`을 포함한다. 장애가 없으면 404,
+장애는 있지만 저장된 조사가 없으면 200과 `investigation: null`을 반환한다.
+
+- `findings`는 대상별 가설과 신뢰 단계, 직접 현상(`direct`) 또는 상위 가설(`upstream`),
+  근거와 반증 ID, 추가로 필요한 지표를 담는다. `confirmed`는 해당 관측에만 적용된다.
+- `observations`는 근거 ID별 서비스, 대상, 신호, 출처, 시각, 관측값과 기준값을 담는다.
+  이 ID는 추가 조사 안에서 대조한다. 기존 보고서의 Evidence 목록을 변경하지 않는다.
+
+워커가 보고서를 저장한 뒤 추가 조사를 실행하므로 두 결과의 조회 가능 시점이 다를 수 있다.
+조사 순서와 모델 입력은 이 응답에 포함하지 않는다.
+
 ## HTTP API
 
-`IncidentViewerHTTPAPI`와 WSGI adapter는 다음 GET route만 제공한다.
+`IncidentViewerHTTPAPI`와 WSGI adapter의 주요 GET 경로는 다음과 같다.
 
 - `GET /healthz`: 인증이 필요 없는 process health
 - `GET /api/v1/incidents`: 반복 가능한 `status`, `severity`와 단일
   `namespace`, `search`, `limit`, `cursor` query
 - `GET /api/v1/incidents/{incident_id}`: bounded artifact detail
 - `GET /api/v1/incidents/{incident_id}/work`: 안전한 work-state projection
+- `GET /api/v1/incidents/{incident_id}/investigation`: 추가 조사 결과와 관측값
 
 Viewer route에는 최소 16자 bearer token이 필요하다. 알 수 없는 query, 중복된 단일 query,
 mutation method, query/response size 상한 초과를 거부하고 응답에는 `no-store`를 지정한다.
