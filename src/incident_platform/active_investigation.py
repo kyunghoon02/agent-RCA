@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+import math
 import os
+import re
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Future, wait
 from datetime import datetime
 from threading import Thread
@@ -100,6 +102,52 @@ def _fallback_key(remaining, findings, selected_subject=None):
     return next(iter(remaining))
 
 
+def _open_proposal(raw, remaining):
+    if not isinstance(raw, dict):
+        return None
+    title, subject, checks = (raw.get(field) for field in ("title", "subject", "checks"))
+    if (
+        not isinstance(title, str) or not title.strip() or len(title) > 80
+        or not all(char.isalnum() or char in " -_" for char in title)
+        or not isinstance(subject, str) or not isinstance(checks, list)
+    ):
+        return None
+    normalized = []
+    keys = set()
+    for check in checks:
+        if not isinstance(check, dict):
+            return None
+        key, expect, role = (check.get(field) for field in ("key", "expect", "role"))
+        if (
+            not isinstance(key, str) or key not in remaining or key in keys
+            or expect not in ("rise", "fall", "stable")
+            or role not in ("support", "refute")
+        ):
+            return None
+        keys.add(key)
+        normalized.append({"key": key, "expect": expect, "role": role})
+    support = [check for check in normalized if check["role"] == "support"]
+    refute = [check for check in normalized if check["role"] == "refute"]
+    primary = next((check for check in support if check["key"].partition(":")[0] == subject), None)
+    if primary is None or not refute:
+        return None
+    ordered = [primary, refute[0], *(check for check in support if check != primary), *refute[1:]]
+    return {"title": title.strip(), "subject": subject, "checks": ordered}
+
+
+def _direction_hints(observations):
+    directions = {}
+    for row in observations:
+        value, baseline = row["value"], row["baseline"]
+        if not all(type(item) is int or (type(item) is float and math.isfinite(item))
+                   for item in (value, baseline)):
+            continue
+        key = f"{row['subject']}:{row['signal']}"
+        direction = "rise" if value > baseline else "fall" if value < baseline else "stable"
+        directions.setdefault(key, set()).add(direction)
+    return {key: next(iter(values)) for key, values in directions.items() if len(values) == 1}
+
+
 def investigate(
     *,
     service: str,
@@ -110,6 +158,8 @@ def investigate(
     planner=None,
     max_probes: int = 8,
     assessor=None,
+    prior_proposals: Sequence[dict] = (),
+    signal_hints: Mapping[str, str] | None = None,
 ) -> dict:
     """Collect scoped evidence, reassess after each attempt, and report the stop."""
     if start.utcoffset() is None or end.utcoffset() is None or start > end:
@@ -135,13 +185,25 @@ def investigate(
     had_error = False
     independent_of = None
     stop_reason = "probes_exhausted"
+    proposals = []
+    pending_checks = []
+    open_method = "fallback"
+    prior = iter(prior_proposals)
 
     while remaining and rounds < max_probes:
         if time.monotonic() >= deadline:
             stop_reason = "time_budget"
             break
         selected = None
-        if planner is not None and independent_of is None:
+        if not pending_checks and independent_of is None:
+            for raw in prior:
+                proposal = _open_proposal(raw, remaining)
+                if proposal and len(proposal["checks"]) <= max_probes - rounds:
+                    proposals.append(proposal)
+                    pending_checks = [check["key"] for check in proposal["checks"]]
+                    open_method = "fallback"
+                    break
+        if not pending_checks and planner is not None and independent_of is None:
             state = {
                 "remaining_keys": list(remaining),
                 "findings": [
@@ -151,18 +213,38 @@ def investigate(
                 ],
                 "rounds": rounds,
                 "remaining_budget": max_probes - rounds,
+                "signal_hints": dict(signal_hints or {}),
+                "direction_hints": _direction_hints(by_id.values()),
             }
             try:
-                selected = _planned_probe(_bounded_call(planner, deadline, state), remaining)
+                plan = _bounded_call(planner, deadline, state)
+                if isinstance(plan, dict) and plan.get("family") == "open":
+                    proposal = _open_proposal(plan.get("proposal"), remaining)
+                    if proposal and proposal["subject"] == plan.get("subject"):
+                        check_keys = [check["key"] for check in proposal["checks"]]
+                        keys = plan.get("keys")
+                        if (
+                            len(check_keys) <= max_probes - rounds
+                            and isinstance(keys, list)
+                            and all(isinstance(key, str) for key in keys)
+                            and sorted(keys) == sorted(check_keys)
+                        ):
+                            proposals.append(proposal)
+                            pending_checks = check_keys
+                            open_method = "model"
+                else:
+                    selected = _planned_probe(plan, remaining)
             except Exception:
                 selected = None
-            if selected is None:
+            if selected is None and not pending_checks:
                 planner = None
         if time.monotonic() >= deadline:
             stop_reason = "time_budget"
             break
 
-        if selected:
+        if pending_checks:
+            family, key, method = "open", pending_checks.pop(0), open_method
+        elif selected:
             family, key = selected
             method = "model"
             independent_of = key.partition(":")[0]
@@ -208,6 +290,25 @@ def investigate(
         if remaining:
             stop_reason = "probe_budget"
 
+    if proposals:
+        try:
+            from .open_hypotheses import assess_open
+
+            open_findings = _bounded_call(
+                assess_open, deadline, proposals, [dict(row) for row in by_id.values()],
+                service=service, start=start, end=end, allowed_keys=tuple(catalog),
+            )
+            findings = [
+                *findings,
+                *({**finding, "level": "likely"} if finding.get("level") == "confirmed"
+                  else finding for finding in open_findings),
+            ]
+        except TimeoutError:
+            stop_reason = "time_budget"
+        except Exception:
+            # Optional open assessment must not discard the registered findings.
+            pass
+
     if had_error or stop_reason == "time_budget":
         findings = [
             {
@@ -222,6 +323,7 @@ def investigate(
         ]
     return {
         "findings": findings,
+        "proposals": proposals,
         "observations": list(by_id.values()),
         "probe_keys": probe_keys,
         "rounds": rounds,
@@ -245,19 +347,36 @@ def make_planner_from_environment() -> Callable[[dict], dict] | None:
         import anthropic
 
         keys = state["remaining_keys"]
-        subjects = dict.fromkeys(key.partition(":")[0] for key in keys)
+        directions = {
+            key: direction for key, direction in state.get("direction_hints", {}).items()
+            if direction in ("rise", "fall", "stable")
+        }
+        signal_hints = state.get("signal_hints", {})
+        catalog_keys = list(dict.fromkeys([*keys, *directions]))
+        selectable = set(keys)
+        subjects = dict.fromkeys(key.partition(":")[0] for key in catalog_keys)
         subject_ids = {subject: str(index) for index, subject in enumerate(subjects)}
         signal_ids = {
             signal: signal if signal in _PUBLIC_SIGNALS else str(index)
             for index, signal in enumerate(
-                dict.fromkeys(key.partition(":")[2] for key in keys)
+                dict.fromkeys(key.partition(":")[2] for key in catalog_keys)
             )
         }
         catalog = []
-        for index, key in enumerate(keys):
+        for index, key in enumerate(catalog_keys):
             subject, _, signal = key.partition(":")
-            catalog.append({"key": str(index), "subject": subject_ids[subject],
-                            "signal": signal_ids[signal]})
+            hint = signal_hints.get(key)
+            if signal not in _PUBLIC_SIGNALS and isinstance(hint, str):
+                if re.fullmatch(r"[a-z][a-z0-9]*(?:_[a-z0-9]+)*", hint) and len(hint) <= 48:
+                    signal = hint
+                else:
+                    signal = signal_ids[signal]
+            else:
+                signal = signal_ids[signal]
+            entry = {"key": str(index), "subject": subject_ids[subject], "signal": signal}
+            if key not in selectable:
+                entry.update(available=False, direction=directions[key])
+            catalog.append(entry)
         findings = [
             {"family": finding["family"], "subject": subject_ids[finding["subject"]],
              "level": finding["level"],
@@ -272,14 +391,22 @@ def make_planner_from_environment() -> Callable[[dict], dict] | None:
         with anthropic.Anthropic(max_retries=0, timeout=4.0) as client:
             response = client.messages.create(
                 model=model,
-                max_tokens=256,
+                max_tokens=512,
                 system=(
                     "Select the next read-only incident probes. Key and subject IDs "
                     "and numeric signal IDs are opaque. The first key must belong to "
                     "the selected subject. "
                     "Prefer missing evidence and independent counterevidence. Return only a "
                     "JSON object with family, subject, and keys (an array of catalog key strings). "
-                    f"Allowed families: {', '.join(sorted(_FAMILIES))}."
+                    f"Registered families: {', '.join(sorted(_FAMILIES))}. "
+                    "For an unregistered hypothesis, use family open and add proposal with a "
+                    "short generic title, the same opaque subject ID, and checks. Each check "
+                    "has a unique available catalog key, expect (rise, fall, stable), and role "
+                    "(support, refute). Use only available keys within the remaining budget "
+                    "and list exactly those keys in keys. Prefer two support checks and one "
+                    "refute check, with support for the selected subject. Entries marked "
+                    "available false are prior observations with direction hints only. "
+                    "Make predictions for unread probes. Do not assert or grade findings."
                 ),
                 messages=[{"role": "user", "content": json.dumps({
                     "catalog": catalog, "findings": findings,
@@ -287,12 +414,25 @@ def make_planner_from_environment() -> Callable[[dict], dict] | None:
                 })}],
             )
         decoded = json.loads("".join(block.text for block in response.content if block.type == "text"))
-        by_key_id = {entry["key"]: key for entry, key in zip(catalog, keys)}
+        by_key_id = {entry["key"]: key for entry, key in zip(catalog, catalog_keys)
+                     if key in selectable}
         by_subject_id = {label: subject for subject, label in subject_ids.items()}
-        return {
+        result = {
             "family": decoded["family"],
             "subject": by_subject_id[decoded["subject"]],
             "keys": [by_key_id[label] for label in decoded["keys"]],
         }
+        if result["family"] == "open":
+            raw = decoded["proposal"]
+            result["proposal"] = {
+                "title": raw["title"],
+                "subject": by_subject_id[raw["subject"]],
+                "checks": [
+                    {"key": by_key_id[check["key"]], "expect": check["expect"],
+                     "role": check["role"]}
+                    for check in raw["checks"]
+                ],
+            }
+        return result
 
     return plan
