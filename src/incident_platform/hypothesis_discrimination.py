@@ -2,6 +2,8 @@
 
 from dataclasses import dataclass
 
+from .hypothesis_gate import _DIRECT_CONTENTION, _RULES
+
 
 # These signals describe mechanisms more directly than generic latency or errors.
 # Subjects are opaque. The same mechanism can be investigated on any subject.
@@ -41,6 +43,13 @@ def is_independent_probe(key, reference):
     )
 
 
+def _tests_family(signal, family):
+    groups = _RULES.get(family, ())
+    if family == "contention":
+        groups += _DIRECT_CONTENTION
+    return any(signal in group for group in groups)
+
+
 def choose_discriminating_probe(
     eligible, findings, signal_hints, independent_of=None, *, guided=False,
 ):
@@ -71,7 +80,7 @@ def choose_discriminating_probe(
         if independent_of is not None and subject == independent_of:
             continue
         checks = [
-            ((3 if guided else 1, 0), "resolve_conflicting_evidence", family, finding)
+            ((3 if guided else 1, 0, 0), "resolve_conflicting_evidence", family, finding)
             for (owner, family), finding in supported.items()
             if owner == subject and finding.get("counter_ids")
             and signal in finding.get("missing_signals", ())
@@ -79,14 +88,23 @@ def choose_discriminating_probe(
         if signature is not None:
             family, specificity = signature
             target = subject, family
-            reference = next((
+            references = [
                 finding for (owner, other_family), finding in supported.items()
                 if (owner, other_family) != target
+                and (owner != subject or not _tests_family(signal, other_family))
                 and (specificity or (owner != subject and other_family != family))
-            ), None)
-            if (target not in supported and reference is not None
-                    and assessments.get(target, {}).get("level") != "rejected"):
-                checks.append(((2, specificity), "test_competing_signature", family, reference))
+            ]
+            if references and assessments.get(target, {}).get("level") != "rejected":
+                # An already supported mechanism needs a distinct check against
+                # a rival on that subject, not ordinary corroboration elsewhere.
+                if target not in supported or (
+                    specificity and any(reference["subject"] == subject for reference in references)
+                ):
+                    references.sort(key=lambda reference: reference["subject"] != subject)
+                    checks.append((
+                        (2, specificity, len(references)), "test_competing_signature",
+                        family, references[0],
+                    ))
         for score, reason, family, reference in checks:
             if best is None or score > best[0]:
                 best = score, DiscriminatingProbe(key, {
