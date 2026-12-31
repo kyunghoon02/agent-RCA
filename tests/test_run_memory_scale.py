@@ -141,6 +141,16 @@ class MemoryScaleTests(unittest.TestCase):
                 dict(case_id="alert", method=method, hits=[]) for method in scale.METHODS
             ])
 
+    def test_gate_uses_absolute_cosine_only_when_vectors_are_supplied(self):
+        query = row("q")
+        doc = row("d")
+        assess = Mock(return_value=SimpleNamespace(decision="review"))
+        scale.gate(query, ["d"], {"d": doc}, assess)
+        self.assertNotIn("semantic_cosine", assess.call_args.kwargs)
+        vectors = {query["text"]: [3.0, 4.0], doc["text"]: [2.0, 0.0]}
+        scale.gate(query, ["d"], {"d": doc}, assess, vectors=vectors)
+        self.assertAlmostEqual(assess.call_args.kwargs["semantic_cosine"], 0.6)
+
     def test_gate_examines_at_most_ten_and_preserves_ranking(self):
         ranking = [str(n) for n in range(11)]
         docs = {key: row(key) for key in ranking}

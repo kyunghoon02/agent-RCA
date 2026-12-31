@@ -13,6 +13,7 @@ class Relevance:
     decision: Literal["accept", "review", "reject"]
     reasons: tuple[str, ...]
     score: float
+    can_use_semantic: bool = False
 
 
 # A signal is a symptom or a recognizable failure pattern, not a generic
@@ -42,6 +43,10 @@ _HTTP = re.compile(
 _HTTP_RESPONSE = re.compile(
     r"(?<![\w./-])([45]xx)\b(?=\s+(?:responses?\b|errors?\b|응답|오류))"
 )
+_HTTP_RETURN = re.compile(
+    r"\b(?:return(?:s|ed|ing)?|respond(?:s|ed|ing)? with)\s+"
+    r"(?:(?:an?|the)\s+)?" + _CODE + r"\b(?!\s*(?:ms\b|seconds?\b|bytes?\b))"
+)
 _IDENTIFIER = re.compile(
     r"(?<![\w/.-])(?:/[a-z0-9_{}-]+(?:/[a-z0-9_{}-]+)*"
     r"|[a-z][a-z0-9]*(?:[._-][a-z0-9]+)+)(?![\w/.-])"
@@ -50,6 +55,19 @@ _EXPLICIT_SERVICE = re.compile(r"(?im)^\s*(?:[-*]\s*)?(?:service|서비스)\s*[:
 _SYMPTOMS = re.compile(r"(?im)^##\s+symptoms\s*$")
 _HEADING = re.compile(r"(?m)^#{1,6}\s")
 _NEGATED_PREFIX = re.compile(r"\b(?:no|without|never|not)\s+(?:any\s+)?$")
+_WORDS = re.compile(r"[a-z][a-z0-9]*|[가-힣]+")
+_STOP_WORDS = set("""
+about after again also among and appears are around before begins between both
+but can case changes cluster could did does during each end error event eventually
+every fail failure failed first for from had happened has have incident increase
+into issue last later log logs new next observed occurs off old once only onto
+other our out over request response returned returns same saw second seen
+service shows since some start still succeed symptom than that the their them
+then there these they this those through time times until under use used very
+was were what when where which while will with within without would
+발생 증상 오류 실패 요청 응답 확인 이후 이전 시작 증가 문제 서비스
+""".split())
+_SUFFIX = re.compile(r"(?:ing|ed|(?<=[sxz])es|(?<!s)s)$")
 _NEGATED_SUFFIX = re.compile(r"^(?:은|는|이|가|도)?\s*(?:없(?:음|다|었)|미발생)")
 
 
@@ -90,13 +108,33 @@ def _http_codes(value: str) -> set[str]:
     if code:
         return {code[1]}
     return {
-        match[1] for pattern in (_HTTP, _HTTP_RESPONSE)
+        match[1] for pattern in (_HTTP, _HTTP_RESPONSE, _HTTP_RETURN)
         for match in _positive_matches(pattern, value)
     }
 
 
+def _distinctive_words(value: str) -> set[str]:
+    words = set()
+    for match in _positive_matches(_WORDS, value):
+        word = match[0]
+        if word in _STOP_WORDS or word in {"no", "not", "never"}:
+            continue
+        if word.isascii():
+            if len(word) < 4:
+                continue
+            stem = _SUFFIX.sub("", word)
+            if len(stem) >= 4:
+                word = stem
+        elif len(word) < 2:
+            continue
+        if word not in _STOP_WORDS:
+            words.add(word)
+    return words
+
+
 def assess(
-    query: str, document: str, *, service: str = "", verified: bool = False
+    query: str, document: str, *, service: str = "", verified: bool = False,
+    semantic_cosine: float | None = None,
 ) -> Relevance:
     """Return an eligibility decision, machine-readable reasons, and a rank score."""
 
@@ -149,6 +187,26 @@ def assess(
     if shared_signals and (identifiers or same_service) and not (query_patterns or query_codes):
         reason = "shared_identifier" if identifiers else "explicit_service_match"
         return Relevance("accept", ("shared_symptom", reason), 0.65 + 0.05 * verified)
+    query_words, document_words = _distinctive_words(query), _distinctive_words(observed)
+    shared_words = query_words & document_words
+    shared_words -= {
+        word for word in shared_words
+        if any(pattern.fullmatch(word) for name, pattern in _SIGNALS.items() if name in _BROAD)
+    }
+    # Components of an identifier are a single piece of evidence.
+    shared_words -= _distinctive_words(" ".join(identifiers))
+    shared_count = len(shared_words) + len(identifiers)
+    coverage = shared_count / max(1, min(len(query_words), len(document_words)))
+    if identifiers and shared_words and any("_" in item for item in identifiers):
+        return Relevance("accept", ("corroborated_identifier",), 0.80)
+    if shared_count >= 3 and coverage >= 0.40:
+        return Relevance("accept", ("distinctive_lexical_overlap",), 0.70)
+    if shared_count:
+        # Require more semantic evidence when only one lexical clue survives.
+        threshold = 0.53 if shared_count >= 2 else 0.57
+        if semantic_cosine is not None and threshold <= semantic_cosine <= 1.0:
+            return Relevance("accept", ("corroborated_semantic_similarity",), 0.75)
+        return Relevance("review", ("lexical_corroboration",), 0.40, can_use_semantic=True)
     if shared_signals or identifiers:
         return Relevance("review", ("confirm_symptom_and_specific_signal",), 0.35)
     return Relevance("reject", ("no_shared_symptom",), 0.0)

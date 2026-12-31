@@ -3,6 +3,7 @@ from __future__ import annotations
 import unittest
 
 from incident_platform.relevance import assess
+from incident_platform.knowledge import SemanticSearchHit
 from tests.test_incident_memory import (
     HYBRID,
     LeakyRepository,
@@ -76,6 +77,48 @@ class RelevanceTests(unittest.TestCase):
         self.assertEqual(run.references, ())
         self.assertEqual(run.audit["excluded_counts"], {"past_incident_relevance_review": 1})
         self.assertEqual(semantic.calls, [])
+
+    def test_paraphrases_can_match_without_a_predefined_failure_pattern(self):
+        self.assertEqual(
+            assess(
+                "Inventory reconciliation stalled during partition compaction",
+                "Partition compaction held the inventory reconciler open",
+            ).decision,
+            "accept",
+        )
+        self.assertEqual(
+            assess("재고 파티션 압축 중단", "파티션 압축 중 재고 동기화 정체").decision,
+            "accept",
+        )
+
+    def test_cosine_requires_lexical_evidence_and_respects_status_conflicts(self):
+        query = "Compaction stalled on partition"
+        document = "Partition stopped progressing"
+        self.assertEqual(assess(query, document).decision, "review")
+        self.assertEqual(assess(query, document, semantic_cosine=0.30).decision, "review")
+        self.assertEqual(assess(query, document, semantic_cosine=0.62).decision, "accept")
+        self.assertEqual(assess(query, "Unrelated", semantic_cosine=0.98).decision, "reject")
+        self.assertEqual(
+            assess("Requests return 504", "API returned HTTP 503", semantic_cosine=0.98).decision,
+            "reject",
+        )
+
+    def test_automatic_retrieval_uses_cosine_and_ignores_opaque_rank_scores(self):
+        document = as_document(case(symptoms=["Partition stopped progressing"]))
+        reference_id = document.metadata["reference_document_id"]
+        content_hash = document.metadata["content_hash"]
+        for cosine in (None, 0.62):
+            with self.subTest(cosine=cosine):
+                semantic = StaticSemanticIndex(
+                    (SemanticSearchHit(reference_id, content_hash, score=0.99, cosine=cosine),)
+                )
+                run = retrieve(
+                    LeakyRepository(document, neighbours=(reference_id,)),
+                    terms=("Compaction stalled on partition",),
+                    retrieval_method=HYBRID,
+                    semantic_index=semantic,
+                )
+                self.assertEqual(len(run.references), int(cosine is not None))
 
 
 if __name__ == "__main__":

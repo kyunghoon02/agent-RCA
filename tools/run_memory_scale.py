@@ -5,6 +5,7 @@ from collections import Counter
 from contextlib import closing
 import hashlib
 import json
+from math import fsum, hypot
 import os
 from pathlib import Path
 import sqlite3
@@ -157,12 +158,21 @@ def rank(index, size, query, method, vectors):
     return fuse(index.keyword(size, query), vector)
 
 
-def gate(query, ranking, documents, assess):
+def gate(query, ranking, documents, assess, *, vectors=None):
     accepted = []
+    query_vector = vectors.get(query["text"]) if vectors is not None else None
+    query_norm = hypot(*query_vector) if query_vector else 0.0
     for doc_id in ranking[:CANDIDATE_LIMIT]:
         doc = documents[doc_id]
+        evidence = {}
+        if query_norm:
+            doc_vector = vectors.get(doc["text"])
+            doc_norm = hypot(*doc_vector) if doc_vector else 0.0
+            if doc_norm:
+                dot = fsum(a * b for a, b in zip(query_vector, doc_vector, strict=True))
+                evidence["semantic_cosine"] = max(-1.0, min(1.0, dot / (query_norm * doc_norm)))
         judgment = assess(query["text"], doc["text"], service=doc["service"],
-                          verified=doc["verified"])
+                          verified=doc["verified"], **evidence)
         if judgment.decision == "accept":
             accepted.append(doc_id)
             if len(accepted) == RESULT_LIMIT:
@@ -193,7 +203,8 @@ def benchmark(index, documents, queries, alerts, methods, vectors, assess, resul
                         rank(index, size, query, method, vectors)[:CANDIDATE_LIMIT]
                         if has_candidates else []
                     )
-                    gated = gate(query, candidates, by_id, assess)
+                    gated = gate(query, candidates, by_id, assess,
+                                 vectors=vectors if method != "keyword" else None)
                     samples[method].append((perf_counter() - started) * 1000)
                     write_row(results, dict(id=query["id"], size=size, method=method,
                                             candidates=candidates, raw=candidates[:RESULT_LIMIT],
