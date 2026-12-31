@@ -459,6 +459,55 @@ Viewer의 추가 조사 패널에서 알림 진입점과 실제 조사 대상을
 시작한다. 실패한 HTTP 요청도 비용에 포함하며, 남은 예산은 일반 조회에 배분한다.
 수집에 실패하거나 표본이 부족하면 기존 교차 조사 순위를 유지한다.
 
+#### 경로별 기준선과 요청 특성 비교
+
+평소에도 오래 걸리는 경로는 과거 성공 요청의 p95를 기준으로 비교할 수 있다.
+기존 `investigation.differential`에 아래 두 항목을 추가한다.
+
+```json
+{
+  "route_baselines": {
+    "enabled": true,
+    "artifact_path": "/data/checkout-baseline.json",
+    "min_samples": 20,
+    "max_age_hours": 168
+  },
+  "segments": { "enabled": true }
+}
+```
+
+이력 파일에는 요청마다 한 줄씩 아래와 같은 JSON을 넣는다. `route`에는 수집기에 등록한
+경로 별칭을 쓴다. 요청 인자와 고객 식별자는 넣지 않는다.
+
+```json
+{"scope":{"environment":"lab","cluster_id":"local","namespace":"shop","service":"checkout"},"timestamp":"2026-12-07T09:05:00Z","route":"order","outcome":"ok","duration_ms":185,"status_code":200,"cache_status":"hit","spans":[{"service":"db"}]}
+```
+
+저장소 루트에서 실행하고 출력 파일을 워커의 `artifact_path`에 읽기 전용으로 연결한다.
+이미 장애로 확인한 구간은 `--exclude`로 제외한다. 여러 구간을 지정할 수 있다.
+
+```powershell
+$env:PYTHONPATH = 'src'
+python tools/build_route_baselines.py --input history.jsonl --output checkout-baseline.json --environment lab --cluster-id local --namespace shop --service checkout --start 2026-12-01T00:00:00Z --end 2026-12-29T00:00:00Z --exclude 2026-12-07T12:00:00Z 2026-12-07T13:00:00Z
+```
+
+조사 시작 시각과 같은 UTC 요일·시간대의 표본을 사용한다. 범위가 다르거나 오래됐거나
+표본이 부족한 경로는 설정한 고정 임계값을 쓴다. 동적 기준선을 사용해도 고정 목표와의
+비교는 별도로 남긴다. 표본으로 뽑은 트레이스만으로 전체 요청의 목표 달성률을 계산할 수는 없다.
+
+`segments`를 켜면 같은 경로에서 버전, 리전, DB 인스턴스, 외부 의존성, 캐시 적중 여부,
+DB 호출 횟수에 따라 오류나 지연이 집중되는지 비교한다. 각 집단에 최소 5건이 필요하다.
+여러 특성을 동시에 검사할 때는 Fisher 정확 검정에 Holm 보정을 적용한다.
+범주 이름은 한 번의 수집 안에서만 유효한 그룹 번호로 바뀐다. 연관성이 강해도
+추가 조사 후보로만 사용한다.
+
+#### 모델과 관측 근거가 다를 때
+
+모델 플래너가 제안한 등록 가설이 엔진의 선두 가설과 다르면 기존 예산 안에서
+최대 4개의 추가 조회를 시도한다. 모델 쪽으로 판단을 바꾸려면 새 증거가 모델의
+가설을 지지하고 기존 선두 후보를 반박해야 한다. 충돌을 풀지 못하면
+`model_crosscheck.decision`에 `hold`를 남긴다. 두 판단이 일치해도 신뢰도를 올리지 않는다.
+
 ### 배포와 함수 변경 대조
 
 [코드 대조 예시](../../config/examples/code-correlation.json)의 `code_correlation`을
