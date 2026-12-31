@@ -8,17 +8,18 @@ from base64 import b64decode
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime
+from decimal import Decimal
+from math import ceil
 
 from .deep_probes import (
     _Batch, _dict, _list, _ns, _NS, _PROVIDER_TIMEOUT, _RESOURCES, _url, _wire_ns,
 )
 from .errors import ProviderError
 from .investigation_probes import _identifier
-from .providers.http import ProviderNotFound
+from .providers.http import BoundedJSONTransport, ProviderNotFound
 
 MAX_TRACES = 16
 MAX_HTTP_REQUESTS = MAX_TRACES + 2
-_DEFAULT_TRACES = 8
 _HTTP_CODES = ("http.response.status_code", "http.status_code")
 _STATUS_CODES = {"STATUS_CODE_UNSET": 0, "STATUS_CODE_OK": 1, "STATUS_CODE_ERROR": 2}
 _SERVER = (2, "SPAN_KIND_SERVER")
@@ -30,7 +31,7 @@ class _Span:
     parent: str
     start: int
     end: int
-    error: bool
+    error: bool | None
     route: str | None = None
     outcome: str | None = None
 
@@ -59,7 +60,7 @@ def _id(value: object, size: int) -> str:
     return decoded.hex()
 
 
-def _span_status(span: dict, attrs: dict) -> tuple[bool, str | None]:
+def _span_status(span: dict, attrs: dict) -> tuple[bool | None, str | None]:
     raw = _dict(span.get("status", {})).get("code", 0)
     status = _STATUS_CODES.get(raw) if isinstance(raw, str) else raw
     if type(status) is not int or status not in (0, 1, 2):
@@ -78,7 +79,7 @@ def _span_status(span: dict, attrs: dict) -> tuple[bool, str | None]:
     code = next(iter(codes), 0)
     error = status == 2 or code >= 400
     outcome = "error" if error else "ok" if status == 1 or 200 <= code < 400 else None
-    return error, outcome
+    return (error if status or code else None), outcome
 
 
 def _read_spans(payload, trace_id, scope, services, routes, entrypoint):
@@ -164,36 +165,53 @@ def _sample(payload, trace_id, scope, services, routes, entrypoint, first, last,
             "spans": result}
 
 
-def _collect(config, entrypoint, services, start, end):
+class _CountingTransport(BoundedJSONTransport):
+    attempts = 0
+
+    def get_json(self, *args, **kwargs):
+        self.attempts += 1
+        return super().get_json(*args, **kwargs)
+
+
+def _collect(config, entrypoint, services, start, end, result, transport):
     settings = _dict(_dict(config.get("investigation", {})).get("differential", {}))
     deep = _dict(config.get("deep_probes", {}))
     if settings.get("enabled") is not True or deep.get("enabled") is not True:
-        return []
-    limit = settings.get("max_traces", _DEFAULT_TRACES)
+        result["status"] = "unavailable"
+        return
+    threshold = settings.get("latency_threshold_ms")
+    if threshold is not None and (
+        type(threshold) not in (int, float) or not 0 <= threshold < 2**63 / 1e6
+    ):
+        return
+    limit = settings.get("max_traces", MAX_TRACES)
     if type(limit) is not int or not 2 <= limit <= MAX_TRACES:
-        return []
+        return
     entrypoint = _identifier(entrypoint)
     services = set(map(_identifier, _list(services)))
     if entrypoint not in services:
-        return []
+        return
     scope = {key: _identifier(config.get(key)) for key in _RESOURCES if key != "service"}
     tenant = _identifier(deep.get("tenant"))
     entry = _dict(_dict(deep.get("services")).get(entrypoint, {}))
     routes = _dict(entry.get("path", {}))
     if not 1 <= len(routes) <= 12 or len(set(map(_identifier, routes.values()))) != len(routes):
-        return []
+        return
     if any(not isinstance(route, str) or not 1 <= len(route) <= 256 or not route.isprintable()
            for route in routes):
-        return []
+        return
     if any(not isinstance(value, datetime) or value.utcoffset() is None for value in (start, end)):
-        return []
+        return
     first, last = _ns(start), _ns(end)
     if not 30 * _NS <= last - first <= 3600 * _NS or not 0 <= first < last < 2**63:
-        return []
+        return
     url = _url("tempo")
     if url is None:
-        return []
+        result["status"] = "unavailable"
+        return
+    result["status"] = "failed"
     batch = _Batch({**scope, "service": entrypoint}, tenant, {}, {"tempo": url}, start, end)
+    batch.transport = transport
     bounds = {"start": first // _NS, "end": (last + _NS - 1) // _NS}
     constraints = [f"resource.{key} = {json.dumps(value)}" for key, value in batch.resources.items()]
     route_filter = " || ".join(f"span.http.route = {json.dumps(route, ensure_ascii=False)}"
@@ -204,66 +222,91 @@ def _collect(config, entrypoint, services, start, end):
         "span:status = ok",
         *(f"(span.{key} >= 200 && span.{key} < 400)" for key in _HTTP_CODES),
     ])
+    queries = (("error", failed), ("ok", succeeded))
+    if threshold:
+        duration = f"{ceil(Decimal(str(threshold)) * 1_000_000)}ns"
+        normal = f"({succeeded}) && span:status != error"
+        queries = (
+            ("fast", f"{normal} && span:duration < {duration}"),
+            ("slow", f"{normal} && span:duration >= {duration}"),
+        )
     deadline = time.monotonic() + _PROVIDER_TIMEOUT
     expected = {}
     duplicates = set()
-    for outcome, query, quota in (("error", failed, limit // 2),
-                                  ("ok", succeeded, limit - limit // 2)):
+    for (cohort, query), quota in zip(queries, (limit // 2, limit - limit // 2)):
         payload = batch.get("tempo", "/api/search", deadline,
                             q="{ " + " && ".join([*constraints, f"({query})"]) + " }",
                             limit=quota, spss=1, **bounds)
         raw_traces = payload.get("traces")
         candidates = [] if raw_traces is None else _list(raw_traces)
         if len(candidates) > quota:
-            return []
+            return
         for candidate in candidates:
             raw_id = _dict(candidate).get("traceID")
-            if not isinstance(raw_id, str) or not re.fullmatch(r"[0-9a-f]{32}", raw_id):
-                return []
-            trace_id = _id(raw_id, 16)
+            if not isinstance(raw_id, str) or not re.fullmatch(r"[0-9a-f]{1,32}", raw_id):
+                return
+            trace_id = _id(raw_id.zfill(32), 16)
             if trace_id in expected:
                 duplicates.add(trace_id)
             else:
-                expected[trace_id] = outcome
+                expected[trace_id] = cohort
 
     samples = []
-    cohorts = defaultdict(set)
-    for trace_id, outcome in expected.items():
+    cohorts = defaultdict(lambda: defaultdict(int))
+    for trace_id, cohort in expected.items():
         if trace_id in duplicates:
             continue
         try:
             payload = batch.get("tempo", f"/api/traces/{trace_id}", deadline, **bounds)
         except ProviderNotFound:
             continue
+        outcome = "ok" if threshold else cohort
         try:
             sample = _sample(payload, trace_id, scope, services, routes, entrypoint,
                              first, last, outcome)
         except ValueError:
             continue
-        if sample is not None:
-            cohorts[sample["route"]].add(outcome)
-            samples.append(sample)
+        if sample is None:
+            continue
+        if threshold and (sample["duration_ms"] >= threshold) != (cohort == "slow"):
+            continue
+        cohorts[sample["route"]][cohort] += 1
+        samples.append(sample)
     if time.monotonic() >= deadline:
-        return []
-    return [sample for sample in samples if len(cohorts[sample["route"]]) == 2]
+        return
+    result["requests"] = [sample for sample in samples if len(cohorts[sample["route"]]) == 2]
+    result["status"] = "success" if any(
+        len(counts) == 2 and min(counts.values()) >= 5 for counts in cohorts.values()
+    ) else "insufficient"
+
+
+def collect_request_batch(
+    config: dict, *, entrypoint: str, services: list[str], start: datetime, end: datetime,
+) -> dict:
+    """Return paired route samples, collection status, and attempted HTTP GETs.
+
+    Both feature switches must be true. The default trace budget is 16 (8 per
+    arm), with two searches and no retries. A positive latency threshold splits
+    successful requests into fast and slow arms at the entry span duration.
+    Otherwise the arms are failed and successful requests. A batch is sufficient
+    when a paired route has at least five requests per arm. Individual service
+    coverage is determined by compare_requests. Missing or invalid traces are
+    skipped. Provider failures discard the batch and retain the attempt count.
+    """
+    result = {"requests": [], "status": "invalid_config", "http_requests": 0}
+    transport = _CountingTransport(max_response_bytes=512 * 1024)
+    try:
+        _collect(_dict(config), entrypoint, services, start, end, result, transport)
+    except (ProviderError, ValueError, OverflowError, RecursionError):
+        pass
+    result["http_requests"] = transport.attempts
+    return result
 
 
 def collect_requests(
     config: dict, *, entrypoint: str, services: list[str], start: datetime, end: datetime,
 ) -> list[dict]:
-    """Read paired route samples with at most two search GETs and max_traces trace GETs.
-
-    Both feature switches must be true. The trace budget defaults to 8 (2–16)
-    and is split by outcome. Each GET uses the deep probe timeout and 512 KiB
-    limit, with a shared 12-second deadline and no retries. Search limits are
-    sampling quotas. Missing or invalid traces are skipped. Invalid config,
-    failed provider reads, and routes without both outcomes yield no samples.
-    A request requires a server span with an allowed http.route. OTel ERROR
-    or HTTP 4xx/5xx indicates failure. OTel OK or HTTP 2xx/3xx indicates
-    success unless there is a failure signal. Unclassified entries are skipped.
-    Span self time is omitted when the trace contains out-of-scope resources.
-    """
-    try:
-        return _collect(_dict(config), entrypoint, services, start, end)
-    except (ProviderError, ValueError, OverflowError, RecursionError):
-        return []
+    """Return the paired request rows from a bounded Tempo collection."""
+    return collect_request_batch(
+        config, entrypoint=entrypoint, services=services, start=start, end=end,
+    )["requests"]
