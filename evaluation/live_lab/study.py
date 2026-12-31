@@ -9,6 +9,8 @@ observations. Each observation is an object under its tool name. Metrics use
 services[name] fields request_rate, error_rate and latency_ms. Run a metrics
 inspection to obtain the ranking in rca or memory mode. Memory and active
 require the separate live_lab.history lookup to be prepared.
+Memory retrieves once from the alert and once after two distinct usable
+tool reads. Active refreshes on the first abnormal investigation observation.
 
 Use a fresh root per repetition. audit.sqlite3 enforces four reads per case
 and mode across processes. Keep raw snapshots outside evaluators' access.
@@ -82,6 +84,24 @@ def _tools(environment):
     return TOOLS if environment == "k8s" else TOOLS[:-1]
 
 
+def _observation(tool, payload):
+    if tool != "logs" or "services" not in payload:
+        return payload
+    services = {}
+    for service, row in payload["services"].items():
+        if "errors" not in row:
+            services[service] = row
+            continue
+        groups = {}
+        for error in row["errors"]:
+            key = json.dumps(error, sort_keys=True)
+            if key not in groups:
+                groups[key] = {**error, "occurrences": 0}
+            groups[key]["occurrences"] += 1
+        services[service] = {**row, "errors": list(groups.values())}
+    return {**payload, "services": services}
+
+
 def _serve(root, case_id, mode, case):
     tools = _tools(case["environment"])
     for line in sys.stdin:
@@ -108,9 +128,11 @@ def _serve(root, case_id, mode, case):
                 response["error"] = {"code": -32602, "message": "invalid tool or arguments"}
             else:
                 try:
-                    _audit(root, case_id, mode, tool)
-                    payload = encode(case["observations"].get(tool, {}))
-                    response["result"] = {"content": [{"type": "text", "text": payload}]}
+                    used = _audit(root, case_id, mode, tool)
+                    payload = encode(_observation(tool, case["observations"].get(tool, {})))
+                    response["result"] = {
+                        "content": [{"type": "text", "text": payload}], "_meta": {"used": used},
+                    }
                 except StudyError as error:
                     response["result"] = {
                         "isError": True, "content": [{"type": "text", "text": str(error)}],
@@ -155,6 +177,7 @@ class SnapshotClient:
         payload = result["content"][0]["text"]
         if result.get("isError", False):
             raise StudyError(payload)
+        self.used = result["_meta"]["used"]
         return json.loads(payload)
 
 
@@ -190,10 +213,45 @@ def rank_services(alert, metrics):
     ]
 
 
-def _lookup(alert, environment):
+def _lookup(alert, environment, *, observations=None):
     from .history import lookup
 
-    return lookup(alert, environment)
+    return lookup(alert, environment, observations=observations)
+
+
+def _snapshot_memory(root, case_id, case, used):
+    """Use the first two distinct usable reads in this caller's audit prefix."""
+    with closing(sqlite3.connect(root / "audit.sqlite3")) as db, db:
+        db.execute("""CREATE TABLE IF NOT EXISTS memory_lookups (
+            case_id TEXT NOT NULL, stage INTEGER NOT NULL, result TEXT NOT NULL,
+            PRIMARY KEY (case_id, stage)
+        )""")
+        db.execute("BEGIN IMMEDIATE")
+        tools = db.execute(
+            """SELECT tool FROM calls WHERE case_id = ? AND mode = 'memory'
+               ORDER BY id LIMIT ?""",
+            (case_id, used),
+        )
+        observed = {}
+        for (tool,) in tools:
+            payload = case["observations"].get(tool, {})
+            if payload and "error" not in payload:
+                observed[tool] = _observation(tool, payload)
+            if len(observed) == 2:
+                break
+
+        stages = (None, observed) if len(observed) == 2 else (None,)
+        for stage, observations in enumerate(stages):
+            cached = db.execute(
+                "SELECT result FROM memory_lookups WHERE case_id = ? AND stage = ?",
+                (case_id, stage),
+            ).fetchone()
+            if cached is not None:
+                result = json.loads(cached[0])
+                continue
+            result = _lookup(case["alert"], case["environment"], observations=observations)
+            db.execute("INSERT INTO memory_lookups VALUES (?, ?, ?)", (case_id, stage, encode(result)))
+        return result
 
 
 def _number(value):
@@ -236,6 +294,7 @@ def _active(alert, environment, fetch, *, budget, tool=None):
     Zero is the reference for error rate, readiness failure and lock waits.
     These are zero-reference checks, without a measured historical baseline.
     Log error counts remain unmapped to the gate's rate-based hypotheses.
+    Trace error rate represents the highest observed rate on the request path.
     Database measurements retain a database subject because the snapshot does
     not identify the owning service. The shared timestamp denotes probe input
     assembly, not backend event time.
@@ -256,11 +315,20 @@ def _active(alert, environment, fetch, *, budget, tool=None):
         raise StudyError("metrics and the requested tool require two available calls")
     ranking = rank_services(alert, collect("metrics"))
     history = _lookup(alert, environment)
+    refreshed = False
     service = ranking[0]["service"] if ranking else alert["service"]
     anchor = datetime.now(timezone.utc)
 
     def collect_rows(name, subject, signal):
-        value = _probe_value(name, collect(name), service)
+        payload = collect(name)
+        if name == "traces":
+            values = (
+                _probe_value(name, payload, traced_service)
+                for traced_service in payload.get("services", {})
+            )
+            value = max((value for value in values if value is not None), default=None)
+        else:
+            value = _probe_value(name, payload, service)
         if value is None:
             return []
         return [{
@@ -272,17 +340,33 @@ def _active(alert, environment, fetch, *, budget, tool=None):
     keys = {}
     probes = {}
     for name in _tools(environment)[1:]:
-        subject = "database" if name == "locks" else service
+        # Kubernetes membership alone is insufficient to spend a probe on
+        # pod health. Reserve the default checks for traces, locks and logs.
+        if name == "pods" and tool != name and not any(
+            name in item.get("suggested_tools", []) for item in history
+        ):
+            continue
+        subject = {"locks": "database", "traces": "request-path"}.get(name, service)
         signal = SIGNALS[name]
         key = f"{subject}:{signal}"
         keys[name] = key
         probes[key] = lambda name=name, subject=subject, signal=signal: collect_rows(name, subject, signal)
-    memory_keys = [
-        keys[name] for item in history for name in item.get("suggested_tools", []) if name in keys
-    ]
+    def suggested_keys():
+        return list(dict.fromkeys(
+            keys[name] for item in history for name in item.get("suggested_tools", [])
+            if isinstance(name, str) and name in keys
+        ))
+
+    def refresh(_rows):
+        nonlocal history, refreshed
+        if not refreshed and len(observations) > 1:
+            refreshed = True
+            history = _lookup(alert, environment, observations=dict(observations))
+        return suggested_keys()
+
     result = investigate(
         service=service, start=anchor, end=anchor, probes=probes,
-        max_probes=budget - 1, memory_keys=memory_keys,
+        max_probes=budget - 1, memory_keys=suggested_keys(), evidence_refresh=refresh,
         planner=(lambda state: {"family": "performance",
                                 "subject": keys[tool].partition(":")[0],
                                 "keys": [keys[tool]]})
@@ -304,7 +388,10 @@ def _active(alert, environment, fetch, *, budget, tool=None):
 
 def run_live_active(alert, environment, fetch):
     """Investigate a running fault using at most four fetch(tool) calls."""
-    return _active({key: alert[key] for key in ALERT_FIELDS}, environment, fetch, budget=BUDGET)
+    return _active(
+        {key: alert[key] for key in ALERT_FIELDS}, environment,
+        lambda name: _observation(name, fetch(name)), budget=BUDGET,
+    )
 
 
 def _inspect(root, case_id, mode, case, tool):
@@ -331,7 +418,7 @@ def _inspect(root, case_id, mode, case, tool):
                 if mode != "gpt" and tool == "metrics":
                     result["ranking"] = rank_services(case["alert"], observation)
                 if mode == "memory":
-                    result["memory"] = _lookup(case["alert"], case["environment"])
+                    result["memory"] = _snapshot_memory(root, case_id, case, client.used)
         finally:
             process.stdin.close()
     return {"case_id": case_id, "mode": mode, "used": _audit(root, case_id, mode), **result}
