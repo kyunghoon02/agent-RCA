@@ -44,6 +44,7 @@ COPY tools/recommend_recovery.py /app/tools/recommend_recovery.py
 COPY tools/manage_retention.py /app/tools/manage_retention.py
 COPY tools/check_slo_impact.py /app/tools/check_slo_impact.py
 COPY tools/replay_incidents.py /app/tools/replay_incidents.py
+COPY tools/evaluate_investigation_history.py /app/tools/evaluate_investigation_history.py
 
 COPY --from=hubble-cli /usr/bin/hubble /usr/local/bin/hubble
 RUN hubble version | grep -F 'hubble v1.20.1@'
