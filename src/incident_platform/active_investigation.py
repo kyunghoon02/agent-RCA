@@ -102,37 +102,33 @@ def _fallback_key(remaining, findings, selected_subject=None):
     return next(iter(remaining))
 
 
-def _open_proposal(raw, remaining):
-    if not isinstance(raw, dict):
+def _open_proposal(raw, remaining, proposals, budget, assessment_scope):
+    if not isinstance(raw, dict) or not isinstance(checks := raw.get("checks"), list):
         return None
-    title, subject, checks = (raw.get(field) for field in ("title", "subject", "checks"))
-    if (
-        not isinstance(title, str) or not title.strip() or len(title) > 80
-        or not all(char.isalnum() or char in " -_" for char in title)
-        or not isinstance(subject, str) or not isinstance(checks, list)
-    ):
+    if not 2 <= len(checks) <= budget:
         return None
-    normalized = []
-    keys = set()
-    for check in checks:
-        if not isinstance(check, dict):
-            return None
-        key, expect, role = (check.get(field) for field in ("key", "expect", "role"))
-        if (
-            not isinstance(key, str) or key not in remaining or key in keys
-            or expect not in ("rise", "fall", "stable")
-            or role not in ("support", "refute")
-        ):
-            return None
-        keys.add(key)
-        normalized.append({"key": key, "expect": expect, "role": role})
-    support = [check for check in normalized if check["role"] == "support"]
-    refute = [check for check in normalized if check["role"] == "refute"]
-    primary = next((check for check in support if check["key"].partition(":")[0] == subject), None)
-    if primary is None or not refute:
+    try:
+        from .open_hypotheses import assess_open
+
+        # With no observations, the gate applies its admission and deduplication rules.
+        accepted = assess_open([*proposals, raw], [], **assessment_scope)
+    except Exception:
+        return None
+    if len(accepted) != len(proposals) + 1:
+        return None
+    if any(check["key"] not in remaining for check in checks):
+        return None
+    support = [check for check in checks if check["role"] == "support"]
+    refute = [check for check in checks if check["role"] == "refute"]
+    primary = next((
+        check for check in support
+        if check["key"].partition(":")[0] == raw["subject"]
+        and check["expect"] in ("rise", "fall")
+    ), None)
+    if primary is None:
         return None
     ordered = [primary, refute[0], *(check for check in support if check != primary), *refute[1:]]
-    return {"title": title.strip(), "subject": subject, "checks": ordered}
+    return {**raw, "checks": [dict(check) for check in ordered]}
 
 
 def _direction_hints(observations):
@@ -189,6 +185,7 @@ def investigate(
     pending_checks = []
     open_method = "fallback"
     prior = iter(prior_proposals)
+    assessment_scope = dict(service=service, start=start, end=end, allowed_keys=tuple(catalog))
 
     while remaining and rounds < max_probes:
         if time.monotonic() >= deadline:
@@ -197,8 +194,10 @@ def investigate(
         selected = None
         if not pending_checks and independent_of is None:
             for raw in prior:
-                proposal = _open_proposal(raw, remaining)
-                if proposal and len(proposal["checks"]) <= max_probes - rounds:
+                proposal = _open_proposal(
+                    raw, remaining, proposals, max_probes - rounds, assessment_scope,
+                )
+                if proposal:
                     proposals.append(proposal)
                     pending_checks = [check["key"] for check in proposal["checks"]]
                     open_method = "fallback"
@@ -219,13 +218,15 @@ def investigate(
             try:
                 plan = _bounded_call(planner, deadline, state)
                 if isinstance(plan, dict) and plan.get("family") == "open":
-                    proposal = _open_proposal(plan.get("proposal"), remaining)
+                    proposal = _open_proposal(
+                        plan.get("proposal"), remaining, proposals, max_probes - rounds,
+                        assessment_scope,
+                    )
                     if proposal and proposal["subject"] == plan.get("subject"):
                         check_keys = [check["key"] for check in proposal["checks"]]
                         keys = plan.get("keys")
                         if (
-                            len(check_keys) <= max_probes - rounds
-                            and isinstance(keys, list)
+                            isinstance(keys, list)
                             and all(isinstance(key, str) for key in keys)
                             and sorted(keys) == sorted(check_keys)
                         ):
@@ -296,7 +297,7 @@ def investigate(
 
             open_findings = _bounded_call(
                 assess_open, deadline, proposals, [dict(row) for row in by_id.values()],
-                service=service, start=start, end=end, allowed_keys=tuple(catalog),
+                **assessment_scope,
             )
             findings = [
                 *findings,
@@ -400,11 +401,15 @@ def make_planner_from_environment() -> Callable[[dict], dict] | None:
                     "JSON object with family, subject, and keys (an array of catalog key strings). "
                     f"Registered families: {', '.join(sorted(_FAMILIES))}. "
                     "For an unregistered hypothesis, use family open and add proposal with a "
-                    "short generic title, the same opaque subject ID, and checks. Each check "
+                    "generic title of 3 to 64 characters, the same opaque subject ID, and checks. "
+                    "Start the title with an ASCII letter or Korean syllable and use only those "
+                    "letters, digits, internal spaces, or hyphens. Avoid URLs, certainty claims, "
+                    "credential terms, long identifiers, and runs of five or more digits. Each check "
                     "has a unique available catalog key, expect (rise, fall, stable), and role "
                     "(support, refute). Use only available keys within the remaining budget "
-                    "and list exactly those keys in keys. Prefer two support checks and one "
-                    "refute check, with support for the selected subject. Entries marked "
+                    "and list exactly those keys in keys. Use two to six checks. Prefer two distinct "
+                    "support signals predicting rise or fall (one for the selected subject and "
+                    "one corroborating signal) and one refute check. Entries marked "
                     "available false are prior observations with direction hints only. "
                     "Make predictions for unread probes. Do not assert or grade findings."
                 ),
@@ -424,6 +429,10 @@ def make_planner_from_environment() -> Callable[[dict], dict] | None:
         }
         if result["family"] == "open":
             raw = decoded["proposal"]
+            if raw.keys() != {"title", "subject", "checks"} or any(
+                check.keys() != {"key", "expect", "role"} for check in raw["checks"]
+            ):
+                raise ValueError("invalid open proposal fields")
             result["proposal"] = {
                 "title": raw["title"],
                 "subject": by_subject_id[raw["subject"]],

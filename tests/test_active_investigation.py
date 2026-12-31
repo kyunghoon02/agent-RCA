@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from incident_platform.active_investigation import investigate, make_planner_from_environment
+from incident_platform.open_hypotheses import assess_open
 
 
 class ActiveInvestigationTests(unittest.TestCase):
@@ -150,23 +151,27 @@ class ActiveInvestigationTests(unittest.TestCase):
         planner = Mock(return_value={
             "family": "open", "subject": "api", "keys": list(keys[:3]), "proposal": proposal,
         })
-        finding = {"family": "open", "subject": "api", "level": "suspected"}
-        gate = Mock(return_value=[finding])
+        gate = Mock(wraps=assess_open)
         module = SimpleNamespace(assess_open=gate)
         with patch.dict(sys.modules, {"incident_platform.open_hypotheses": module}):
             result = self.run_investigation(probes, planner=planner, max_probes=3)
             self.assertEqual(result["probe_keys"], ["api:lag", "db:errors", "api:wait"])
-            self.assertEqual(result["findings"], [finding])
             saved = result["proposals"]
-            gate.assert_called_once_with(
-                saved, result["observations"], service="api", start=self.now, end=self.now,
-                allowed_keys=keys,
-            )
+            scope = dict(service="api", start=self.now, end=self.now, allowed_keys=keys)
+            self.assertEqual(result["findings"], assess_open(saved, result["observations"], **scope))
+            self.assertEqual(result["findings"][0]["title"], proposal["title"])
+            self.assertEqual(gate.call_count, 2)
+            gate.assert_called_with(saved, result["observations"], **scope)
             probes["db:load"].assert_not_called()
             planner.assert_called_once()
             for probe in probes.values():
                 probe.reset_mock()
-            gate.side_effect = ValueError("validation failed")
+            def fail_on_evidence(proposals, observations, **scope):
+                if observations:
+                    raise ValueError("assessment failed")
+                return assess_open(proposals, observations, **scope)
+
+            gate.side_effect = fail_on_evidence
             registered = {"family": "performance", "subject": "api", "level": "suspected"}
             result = self.run_investigation(
                 probes, Mock(return_value=[registered]), prior_proposals=saved, max_probes=2,
@@ -178,6 +183,13 @@ class ActiveInvestigationTests(unittest.TestCase):
             )
             self.assertEqual(result["probe_keys"], ["api:lag", "db:errors", "api:wait"])
             self.assertEqual(result["findings"], [registered])
+            gate.side_effect = ValueError("admission failed")
+            result = self.run_investigation(
+                probes, Mock(return_value=[registered]), prior_proposals=saved, max_probes=3,
+            )
+            self.assertEqual(result["proposals"], [])
+            self.assertEqual(result["findings"], [registered])
+            self.assertTrue(all(step["family"] is None for step in result["steps"]))
 
     def test_open_plan_rejects_duplicate_and_unregistered_checks(self):
         probes = {key: Mock(return_value=[]) for key in ("api:lag", "db:errors")}
@@ -196,6 +208,50 @@ class ActiveInvestigationTests(unittest.TestCase):
                 result = self.run_investigation(probes, planner=planner)
                 self.assertEqual(result["proposals"], [])
                 self.assertEqual([step["method"] for step in result["steps"]], ["fallback"] * 2)
+
+    def test_gate_rejects_invalid_model_and_prior_proposals_before_execution(self):
+        keys = ("api:lag", *(f"db:metric{i}" for i in range(6)))
+        checks = [
+            {"key": "api:lag", "expect": "rise", "role": "support"},
+            *({"key": key, "expect": "rise", "role": "refute"} for key in keys[1:]),
+        ]
+        proposal = {"title": "Worker delay", "subject": "api", "checks": checks[:2]}
+        invalid = [
+            {**proposal, "title": title}
+            for title in ("A", "A" + " b" * 32, "Worker_delay", "Token leak", "Verified delay")
+        ] + [
+            {**proposal, "checks": checks},
+            {**proposal, "checks": [{**checks[0], "expect": "stable"}, checks[1]]},
+        ]
+        for candidate in invalid:
+            plan = {
+                "family": "open", "subject": "api", "proposal": candidate,
+                "keys": [check["key"] for check in candidate["checks"]],
+            }
+            for options in ({"planner": Mock(return_value=plan)}, {"prior_proposals": [candidate]}):
+                with self.subTest(title=candidate["title"], checks=candidate["checks"], path=tuple(options)):
+                    result = self.run_investigation(
+                        dict.fromkeys(keys, lambda: []), max_probes=len(keys), **options,
+                    )
+                    self.assertEqual(result["proposals"], [])
+                    self.assertTrue(all(step["family"] is None for step in result["steps"]))
+
+    def test_gate_skips_duplicate_titles_and_limits_saved_proposals(self):
+        proposals = [
+            {
+                "title": title, "subject": f"worker{i}",
+                "checks": [
+                    {"key": f"worker{i}:lag", "expect": "rise", "role": "support"},
+                    {"key": f"worker{i}:errors", "expect": "rise", "role": "refute"},
+                ],
+            }
+            for i, title in enumerate(("Worker delay", "worker  delay", "Queue delay",
+                                       "Request delay", "Network delay"))
+        ]
+        probes = {check["key"]: lambda: [] for proposal in proposals for check in proposal["checks"]}
+        result = self.run_investigation(probes, prior_proposals=proposals, max_probes=len(probes))
+        self.assertEqual(result["proposals"], [proposals[i] for i in (0, 2, 3)])
+        self.assertEqual(sum(step["family"] == "open" for step in result["steps"]), 6)
 
     def test_environment_planner_sends_only_opaque_metadata(self):
         response = SimpleNamespace(content=[SimpleNamespace(
@@ -243,7 +299,7 @@ class ActiveInvestigationTests(unittest.TestCase):
         response.content[0].text = json.dumps({
             "family": "open", "subject": "0", "keys": ["0", "1"],
             "proposal": {
-                "title": "Worker delay", "subject": "0", "level": "confirmed",
+                "title": "Worker delay", "subject": "0",
                 "checks": [
                     {"key": "0", "expect": "rise", "role": "support"},
                     {"key": "1", "expect": "fall", "role": "refute"},
