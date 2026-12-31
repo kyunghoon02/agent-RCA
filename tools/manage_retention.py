@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Preview or remove old redundant checkpoints for one discovery scope."""
+"""Preview or remove old checkpoints or critical-path detail for one discovery scope."""
 
 from __future__ import annotations
 
@@ -29,6 +29,10 @@ def main(argv=None):
     parser.add_argument("--limit", required=True, type=int)
     parser.add_argument("--protect-batch-id", type=UUID, action="append", default=[])
     parser.add_argument("--apply", action="store_true")
+    parser.add_argument(
+        "--prune-critical-paths", action="store_true",
+        help="Select critical-path detail for retention instead of redundant checkpoints.",
+    )
     args = parser.parse_args(argv)
 
     dsn = os.environ.get("DISCOVERY_RETENTION_DSN", "").strip()
@@ -48,6 +52,7 @@ def main(argv=None):
             limit=args.limit,
             protect_batch_ids=tuple(args.protect_batch_id),
             apply=args.apply,
+            prune_critical_paths=args.prune_critical_paths,
         )
     except ValueError as error:
         parser.error(str(error))

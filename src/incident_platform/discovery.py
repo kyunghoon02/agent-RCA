@@ -9,7 +9,7 @@ from datetime import datetime, timedelta
 from typing import Any, Callable
 from uuid import UUID
 
-from .critical_paths import parse_critical_paths
+from .critical_paths import PRUNED_BODY_SHA256, normalized_body_sha256, parse_critical_paths
 from .postgresql import ConnectionFactory, _connection
 
 MAX_ITEMS = 1000
@@ -162,6 +162,8 @@ class DiscoveryRepository:
 
     def ingest(self, batch: DiscoveryBatch) -> bool:
         """Insert one event atomically. Return False for an identical retry."""
+        if PRUNED_BODY_SHA256 in batch.body:
+            raise ValueError("reserved discovery batch body field")
         key = (*batch.scope.values, batch.batch_id)
         with _connection(self._connect) as connection, connection.cursor() as cursor:
             self._lock_scope(cursor, batch.scope)
@@ -180,7 +182,12 @@ class DiscoveryRepository:
                    WHERE (environment, cluster_id, namespace, batch_id) = (%s,%s,%s,%s)""",
                 key,
             )
-            if cursor.fetchone() != (batch.observed_at, batch.kind, batch.body):
+            observed_at, kind, body = cursor.fetchone()
+            if PRUNED_BODY_SHA256 in body:
+                body_matches = body[PRUNED_BODY_SHA256] == normalized_body_sha256(batch.body)
+            else:
+                body_matches = body == batch.body
+            if (observed_at, kind) != (batch.observed_at, batch.kind) or not body_matches:
                 raise BatchConflict("batch ID already used for different content")
             return False
 
