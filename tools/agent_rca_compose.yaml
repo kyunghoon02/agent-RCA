@@ -1,0 +1,14 @@
+# Keep CLI-built images independent of other standalone projects.
+x-runtime: &runtime
+  image: ${AGENT_RCA_LOCAL_IMAGE_PREFIX:?use the agent-rca CLI}-runtime:local
+
+services:
+  incident-webhook: *runtime
+  incident-worker: *runtime
+  agent-worker: *runtime
+  investigation-worker: *runtime
+  viewer-api: *runtime
+  viewer:
+    image: ${AGENT_RCA_LOCAL_IMAGE_PREFIX:?use the agent-rca CLI}-viewer:local
+  mcp:
+    image: ${AGENT_RCA_LOCAL_IMAGE_PREFIX:?use the agent-rca CLI}-mcp:local
