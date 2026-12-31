@@ -13,6 +13,7 @@ from datetime import datetime
 from threading import Thread
 from typing import TYPE_CHECKING
 
+from .hypothesis_discrimination import choose_discriminating_probe
 from .probe_priority import ProbePriority
 
 if TYPE_CHECKING:
@@ -168,6 +169,10 @@ def investigate(
 ) -> dict:
     """Collect scoped evidence and optionally rank probes by estimated information gain.
 
+    After gated evidence appears, fallback can prefer a catalog check for a
+    competing explanation or conflicting evidence. Accepted model plans and
+    reserved open checks retain precedence.
+
     Set priority_config.enabled to True to enable ranking. Optional costs maps
     catalog keys to positive estimates in common, caller-selected units.
     default_cost is 1, and max_total_cost is an optional nonnegative estimate cap.
@@ -283,6 +288,7 @@ def investigate(
             stop_reason = "time_budget"
             break
 
+        discriminator = None
         if pending_checks:
             if priority is not None and len(pending_checks) == len(proposals[-1]["checks"]):
                 priority.admit_open(proposals[-1])
@@ -297,7 +303,13 @@ def investigate(
         else:
             family = None
             method = "fallback"
-            if priority is None:
+            discriminator = choose_discriminating_probe(
+                eligible, findings, signal_hints or {}, independent_of,
+            )
+            if discriminator is not None:
+                key = discriminator.key
+                reason = "hypothesis_discrimination"
+            elif priority is None:
                 key = _fallback_key(eligible, findings, independent_of)
             else:
                 key = next((key for key in eligible if independent_of is not None
@@ -337,6 +349,8 @@ def investigate(
             had_error = True
             outcome = "failure"
         step = {"family": family, "key": key, "method": method, "outcome": outcome}
+        if discriminator is not None:
+            step.update(decision_reason=reason, discrimination=discriminator.rationale)
         if priority is not None:
             step.update(ranking[key], decision_reason=reason,
                         measured_probe_elapsed_seconds=time.monotonic() - started)
