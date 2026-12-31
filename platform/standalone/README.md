@@ -11,6 +11,40 @@ Kubernetes 없이 Docker Compose로 Agent-RCA를 한 PC에서 실행한다. 대�
 
 Prometheus와 Alertmanager는 이 구성에 들어 있지 않다. 대상 서비스 쪽에 이미 있는 것을 쓴다.
 
+## CLI로 연결 준비하기
+
+저장소 루트에서 Python 3.12 가상 환경을 활성화하고 `python -m pip install -r requirements.txt`로
+의존성을 설치한다. 로컬 실행에는 Docker Compose v2가 필요하다. 아래는 Linux 예시다.
+Windows PowerShell에서는 `./agent-rca` 대신 `.\agent-rca.cmd`를 쓴다.
+
+```sh
+./agent-rca init --namespace shop --service checkout --operation place-order --alertname CheckoutSlow
+./agent-rca discover --json
+./agent-rca doctor
+./agent-rca start --dry-run
+./agent-rca start
+```
+
+1. `init`은 새 디렉터리 `.agent-rca`에 어댑터, 접속 정보와 로컬 실행용 자격 증명을 만든다.
+   기존 디렉터리는 덮어쓰지 않는다. 여러 프로젝트를 연결할 때는 모든 명령에 같은
+   `--project-dir`을 지정하고 프로젝트마다 다른 `--webhook-port`와 `--viewer-port`로 초기화한다.
+   생성된 `.env`는 공유하지 않는다.
+2. `discover`로 Prometheus에서 관측한 지표와 라벨을 확인한 뒤 `adapter.yaml`을 맞춘다.
+   예시는 `app_operation_duration_seconds` 히스토그램을 사용한다. 여러 클러스터가 같은
+   Prometheus를 쓰면 초기화할 때 `--cluster`와 `--cluster-label`을 지정한다.
+   기존 Viewer API를 `--viewer-url`로 지정하면 관측한 호출 경로도 조회한다.
+3. `doctor`는 호스트에서 어댑터와 계측 범위, Docker 접근 권한을 점검한다. 기본 Prometheus
+   주소는 `http://localhost:9090`이다. 호스트와 컨테이너에서 주소가 다르면 초기화할 때
+   `--prometheus-url`과 `--runtime-prometheus-url`을 따로 지정한다.
+   CLI 조회용 `AGENT_RCA_PROMETHEUS_READ_TOKEN`과 `AGENT_RCA_VIEWER_READ_TOKEN`은
+   워커에 전달되지 않는다.
+4. `start --dry-run`은 사전 검사 후 실행할 명령을 보여준다. `start`는 검사에 통과하면
+   로컬 Compose를 시작한다. 실제 경보를 받으려면 Alertmanager가 이 프로젝트의 Webhook으로
+   요청을 보내도록 아래 절차에 따라 설정한다.
+
+각 명령은 `--json` 출력을 지원한다. 종료 코드 0은 성공, 1은 검사 또는 실행 실패,
+2는 인자 오류다.
+
 ## 무엇이 달라지는가
 
 `INCIDENT_WORKER_KUBERNETES_ENABLED=false`가 cluster에 의존하는 수집을 모두 끈다. 기본값은
@@ -345,6 +379,48 @@ Viewer의 추가 조사 패널에서 알림 진입점과 실제 조사 대상을
 참조한다. 같은 신뢰 단계에서 비교 가능한 사례가 최소 30건이고, 정답률의 95% 윌슨 신뢰구간
 상한도 목표치에 못 미칠 때만 `suspected`로 낮춘다. 이력으로 신뢰 단계를 높이지 않는다.
 
+#### 검토 이력으로 조회 순서 조정하기
+
+`investigation.priority.enabled`를 켠 뒤 같은 `priority` 객체 안에 다음 설정을 추가한다.
+
+```json
+{
+  "learning": {
+    "enabled": true,
+    "minimum_cases": 5,
+    "minimum_cases_per_probe": 3,
+    "half_life_days": 30
+  }
+}
+```
+
+같은 환경과 서비스에서 같은 증상으로 조사한 이력 중 이번 조사 시작 전에 검토가 끝난
+사례를 사용한다. 예를 들어 연결 풀 소진이 원인이었다면, 풀 소진을 뒷받침한 조회와
+다른 가설을 기각하는 데 쓰인 조회를 우선한다. 복구 조치 후 정상화까지 확인된 사례에서는
+검토한 원인을 뒷받침한 조회에 가점을 더 준다. 잘못된 가설만 뒷받침한 조회는 순서를 늦춘다.
+실패하거나 결과가 없던 조회는 집계에서 뺀다.
+
+기본 설정에서는 활용 가능한 사례가 5건 이상이고 해당 조회가 그중 최소
+3건에 기여했을 때 가중치를 적용한다. 30일이 지나면 사례의 영향은 절반이 된다.
+오래 걸린 조회는 정답에 기여했더라도 가점을 줄인다. 이 조정은 조회 순서에만 적용한다.
+
+서비스를 분리하거나 저장소를 교체했다면 `learning.architecture_changed_at`에 변경 시각을
+시간대와 함께 지정할 수 있다. 예를 들어 `2026-12-01T00:00:00Z`를 지정하면 그 전에
+시작했거나 시작 시각을 확인할 수 없는 사례를 가중치 계산에서 제외한다.
+저장된 결과의 `priority_learning`에서 활용한 사례 수와 가중치를 적용한 조회 항목 수,
+실제 조회 횟수와 성공 횟수, 추정 비용과 조회 소요 시간을 확인할 수 있다.
+
+이력은 같은 증상의 과거 사례로 제한한다. 반복적으로 잘못된 가설을 지지한 조회,
+결과를 자주 수집하지 못한 신호, 복구 검증에 실패한 단일 조치를 구분해 가중치를 조정한다.
+학습 전후의 순서를 비교하려면 검토 이력을 기준일 전후로 분리한다.
+아래 명령은 `scope`, `training`, `holdout`이 있는 JSON 파일을 읽는다.
+각 평가 사례의 `catalog`에는 당시 조회할 수 있던 항목만 넣는다.
+
+```powershell
+$env:PYTHONPATH = 'src'
+python -m incident_platform.evaluate_review_priority cases.json --cutoff 2026-12-01T00:00:00Z --as-of 2026-12-31T00:00:00Z
+```
+
 ### 로그와 트레이스 직접 조회
 
 [설정 예시](../../config/examples/deep-probes.json)의 `deep_probes`를 기존 조사 JSON에
@@ -361,6 +437,94 @@ Viewer의 추가 조사 패널에서 알림 진입점과 실제 조사 대상을
 - 조사 구간은 30초부터 1시간까지다. 직전의 같은 길이 구간을 기준으로 삼는다.
   조사 결과에는 별칭과 집계값을 남긴다. 조회 한도에 걸려 자료가 불완전하면 정상으로 간주하지 않는다.
 
+### 같은 경로에서 정상 요청과 장애 요청 비교하기
+
+주문 API가 느려졌을 때 결제 호출을 기다린 시간과 주문 서비스 자체에서 쓴 시간을
+구분하려면 `multi_service.enabled`와 `deep_probes.enabled`를 켠다.
+진입 서비스의 `deep_probes.services` 설정에 `path`로 허용할 HTTP 경로 템플릿과
+별칭을 등록하고 `RCA_DEEP_TEMPO_URL`을 설정한다. 기존 `investigation` 안에 다음을 추가한다.
+
+```json
+{
+  "differential": {
+    "enabled": true,
+    "max_traces": 16,
+    "latency_threshold_ms": 250,
+    "cost_per_request": 0.1
+  }
+}
+```
+
+오류율 알림은 같은 경로의 성공 요청과 실패 요청을 비교한다. 지연 알림은 성공한 요청만
+대상으로 위 예시에서는 250ms 미만과 250ms 이상을 비교한다. 서비스별로 두 집단에
+각각 최소 5건이 필요하고, 각 집단에서 해당 값을 측정한 요청이 80% 이상이어야 한다.
+하위 호출이 겹치는 구간은 한 번만 빼고, 같은 서비스가 반복 호출되면 가장 긴 자체 처리
+시간을 사용한다. 수집한 요청 원문은 추가 조사 결과에 저장하지 않는다.
+
+오류율 차이가 20%p 이상이거나 자체 처리 시간 중앙값 차이가 5ms 이상이면서 기준값의
+25% 이상이면 순위 조정에 쓸 수 있다. 표본을 갖춘 경로끼리 방향이 다르면 그 신호로
+순위를 조정하지 않는다. 이 기준은 조사 순서를 정하는 데 쓰며 원인을 확정하지 않는다.
+
+최대 두 번 검색하고 트레이스를 최대 16건 조회한다. `priority.max_total_cost`를 적용할
+때는 `cost_per_request`가 필요하다. 위 예시에서는 최대 1.8의 예산이 있어야 수집을
+시작한다. 실패한 HTTP 요청도 비용에 포함하며, 남은 예산은 일반 조회에 배분한다.
+수집에 실패하거나 표본이 부족하면 기존 교차 조사 순위를 유지한다.
+
+#### 경로별 기준선과 요청 특성 비교
+
+평소에도 오래 걸리는 경로는 과거 성공 요청의 p95를 기준으로 비교할 수 있다.
+기존 `investigation.differential`에 아래 두 항목을 추가한다.
+
+```json
+{
+  "route_baselines": {
+    "enabled": true,
+    "artifact_path": "/data/checkout-baseline.json",
+    "min_samples": 20,
+    "max_age_hours": 168
+  },
+  "segments": { "enabled": true }
+}
+```
+
+이력 파일에는 요청마다 한 줄씩 아래와 같은 JSON을 넣는다. `route`에는 수집기에 등록한
+경로 별칭을 쓴다. 요청 인자와 고객 식별자는 넣지 않는다.
+
+```json
+{"scope":{"environment":"lab","cluster_id":"local","namespace":"shop","service":"checkout"},"timestamp":"2026-12-07T09:05:00Z","route":"order","outcome":"ok","duration_ms":185,"status_code":200,"cache_status":"hit","spans":[{"service":"db"}]}
+```
+
+저장소 루트에서 실행하고 출력 파일을 워커의 `artifact_path`에 읽기 전용으로 연결한다.
+이미 장애로 확인한 구간은 `--exclude`로 제외한다. 여러 구간을 지정할 수 있다.
+
+```powershell
+$env:PYTHONPATH = 'src'
+python tools/build_route_baselines.py --input history.jsonl --output checkout-baseline.json --environment lab --cluster-id local --namespace shop --service checkout --start 2026-12-01T00:00:00Z --end 2026-12-29T00:00:00Z --exclude 2026-12-07T12:00:00Z 2026-12-07T13:00:00Z
+```
+
+조사 시작 시각과 같은 UTC 요일·시간대의 표본을 사용한다. 범위가 다르거나 오래됐거나
+표본이 부족한 경로는 설정한 고정 임계값을 쓴다. 동적 기준선을 사용해도 고정 목표와의
+비교는 별도로 남긴다. 표본으로 뽑은 트레이스만으로 전체 요청의 목표 달성률을 계산할 수는 없다.
+
+주기적으로 기준선을 다시 만들려면 위 명령의 `--start`와 `--end` 대신
+`--refresh-days 28`을 지정한다. 실행할 때마다 마지막 UTC 정각 전 28일을 집계한다.
+실행 주기는 운영 환경의 스케줄러에서 설정한다. 과거 행의 `requests_per_second`와
+현재 `route_baselines.route_rps`의 경로별 초당 요청 수가 있으면 1, 10, 100을
+경계로 같은 트래픽 구간을 먼저 찾는다. 표본이 적으면 해당 시간대 전체를 사용한다.
+
+`segments`를 켜면 같은 경로에서 버전, 리전, DB 인스턴스, 외부 의존성, 캐시 적중 여부,
+DB 호출 횟수에 따라 오류나 지연이 집중되는지 비교한다. 각 집단에 최소 5건이 필요하다.
+여러 특성을 동시에 검사할 때는 Fisher 정확 검정에 Holm 보정을 적용한다.
+범주 이름은 한 번의 수집 안에서만 유효한 그룹 번호로 바뀐다. 연관성이 강해도
+추가 조사 후보로만 사용한다.
+
+#### 모델과 관측 근거가 다를 때
+
+모델 플래너가 제안한 등록 가설이 엔진의 선두 가설과 다르면 기존 예산 안에서
+최대 4개의 추가 조회를 시도한다. 모델 쪽으로 판단을 바꾸려면 새 증거가 모델의
+가설을 지지하고 기존 선두 후보를 반박해야 한다. 충돌을 풀지 못하면
+`model_crosscheck.decision`에 `hold`를 남긴다. 두 판단이 일치해도 신뢰도를 올리지 않는다.
+
 ### 배포와 함수 변경 대조
 
 [코드 대조 예시](../../config/examples/code-correlation.json)의 `code_correlation`을
@@ -372,6 +536,21 @@ Viewer의 추가 조사 패널에서 알림 진입점과 실제 조사 대상을
 `lookback_seconds`는 조사 시작 전 배포를 얼마나 거슬러 찾을지 정한다.
 기본값은 0초, 예시는 30분, 상한은 24시간이다. 관측 구간은 늘어나지 않는다.
 배포 전후 SHA와 변경 줄이 관측된 함수에 겹쳐도 해당 배포를 장애 원인으로 확정하지 않는다.
+
+실행 기록을 함께 비교하려면 서비스 설정에 `"runtime_metadata_env": "KRCA_CHECKOUT_METADATA"`를
+추가하고 워커 환경변수에 UTF-8 JSON 배열 파일의 절대 경로를 지정한다.
+최대 256건, 256 KiB까지 허용한다. 환경·클러스터·네임스페이스·서비스와
+`at`, `evidence_id`, `subject`가 기존 관측과 일치해야 한다.
+`functions`에 등록한 파일과 함수, `operations` 목록에 있는 연산만 사용한다.
+
+```json
+[{"environment":"lab","cluster_id":"local","namespace":"shop","service":"checkout","at":"2026-12-01T10:00:00Z","evidence_id":"span-1","subject":"runtime","trace_operation":"checkout.place","stack_frame":{"file":"orders.py","function":"place_order"},"sql_call_counts":{"calls":6,"requests":2,"baseline_calls":2,"baseline_requests":2}}]
+```
+
+같은 연산의 요청당 SQL 호출 수가 늘고 변경된 Python 반복문과 실행 기록이 겹치면
+`n-plus-one-loop` 가설을 제시한다. 설정과 기능 플래그는 `revisions`에 등록한
+키의 변경 기록과 이후 실행 버전을 대조한다. 원본 SQL이나 설정값을 넣지 말고
+리비전 ID만 제공한다. GitHub와 GitLab 저장소는 로컬에 있는 커밋을 사용한다.
 
 ### 미등록 원인 조사
 
@@ -568,6 +747,13 @@ Go 모듈을 변경했다면 저장소의 `mcp` 디렉터리에서 Go 1.27로 `g
 docker compose exec agent-worker python tools/incident_groups.py --incident-id "$INCIDENT_ID"
 docker compose exec agent-worker python tools/recommend_recovery.py "$INCIDENT_ID" --limit 10
 ```
+
+복구 추천에 `--recent-days 30`을 추가하면 최근 30일에 발생한 장애만 순위에 반영한다.
+`--architecture-changed-at 2026-12-01T00:00:00+09:00`도 지정하면 두 기준 중 더 늦은
+시점부터 집계한다. 전체 이력의 통계는 그대로 표시하고 순위에 쓰인 통계는 `ranking`에
+따로 담는다. 결과가 확인된 장애가 3건 이상이고 한 번 이상 정상화된 조치에만 순위를 매긴다.
+최근 기간을 지정했을 때 실패가 두 번 이상 확인된 조치는 다른 적격 조치보다 뒤에 표시한다.
+확인되지 않은 결과는 실패로 세지 않는다.
 
 복구 추천은 같은 서비스의 승인 사례에서 조치 이후 정상화가 관측된 비율을 사용한다.
 판정 가능한 독립 사례가 3건 이상이고 정상화 관측이 있어야 순위를 매긴다.

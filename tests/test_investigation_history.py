@@ -2,7 +2,7 @@
 
 import os
 import unittest
-from datetime import datetime, timedelta, timezone
+from datetime import timedelta
 from uuid import uuid4
 
 from incident_platform.incident_memory import PostgreSQLIncidentMemoryRepository
@@ -75,9 +75,13 @@ class InvestigationHistoryTests(unittest.TestCase):
     def hints(self, incident_id="current", *, before=None):
         return self.history.prior_keys(
             incident_id=incident_id,
-            before=before or datetime.now(timezone.utc) + timedelta(minutes=1),
+            before=before or self.database_time(),
             **SCOPE,
         )
+
+    def database_time(self):
+        with self.connect() as connection:
+            return connection.execute("SELECT clock_timestamp()").fetchone()[0]
 
     def test_save_preserves_first_result_and_scope(self):
         record = case()
@@ -135,7 +139,7 @@ class InvestigationHistoryTests(unittest.TestCase):
 
     def proposal_case(
         self, number, *, scope=None, level="likely", family="open", verdict="RECOVERED",
-        reviewed=True, memory_changes=None,
+        reviewed=True, memory_changes=None, labels=None,
     ):
         from psycopg.types.json import Jsonb
 
@@ -153,7 +157,7 @@ class InvestigationHistoryTests(unittest.TestCase):
         }
         self.history.save(
             incident_id=incident_id, **(SCOPE | (scope or {})),
-            result={"proposals": [proposal], "findings": [
+            result={"probe_keys": [f"db:proposal-{number}"], "proposals": [proposal], "findings": [
                 {"family": family, "level": level, "title": title},
             ]},
         )
@@ -162,8 +166,9 @@ class InvestigationHistoryTests(unittest.TestCase):
         with self.connect() as connection:
             connection.execute(
                 """INSERT INTO incidents VALUES
-                   (%s, %s, 'RESOLVED', now(), now(), now(), '{}')""",
-                (incident_id, incident_id),
+                   (%s, %s, 'RESOLVED', now(), now(), now(), %s)""",
+                (incident_id, incident_id, Jsonb({"alert": {"labels": labels}}
+                                                if labels is not None else {})),
             )
             connection.execute(
                 """INSERT INTO recovery_actions
@@ -186,7 +191,7 @@ class InvestigationHistoryTests(unittest.TestCase):
     def proposals(self, incident_id="current", *, before=None):
         return self.history.prior_proposals(
             incident_id=incident_id, **SCOPE,
-            before=before or datetime.now(timezone.utc) + timedelta(minutes=1),
+            before=before or self.database_time(),
         )
 
     def test_prior_proposals_require_reviewed_matching_open_finding_and_verified_recovery(self):
@@ -209,6 +214,58 @@ class InvestigationHistoryTests(unittest.TestCase):
             "checks": [{"key": "db:latency", "expect": "rise", "role": "support"}],
         }])
         self.assertEqual(self.proposals(accepted), [])
+
+    def test_hints_exclude_memory_first_recorded_after_the_cutoff(self):
+        record = case()
+        incident_id = record["incident_id"]
+        self.save(incident_id, "db:late-memory")
+        self.memory.record(record)
+        with self.connect() as connection:
+            changed_at = connection.execute(
+                "SELECT changed_at FROM incident_memory_revisions WHERE incident_id = %s",
+                (incident_id,),
+            ).fetchone()[0]
+        self.assertEqual(self.hints(before=changed_at), [])
+        self.assertEqual(self.hints(before=changed_at + timedelta(microseconds=1)), ["db:late-memory"])
+
+    def test_hints_and_proposals_exclude_a_backdated_revision_until_stored(self):
+        accepted = self.proposal_case(1)
+        with self.connect() as connection:
+            cutoff = connection.execute("SELECT clock_timestamp()").fetchone()[0]
+        self.assertEqual(self.hints(before=cutoff), ["db:proposal-1"])
+        self.assertEqual(len(self.proposals(before=cutoff)), 1)
+
+        self.memory.revise(
+            case(confirmed_cause="Pool contention hypothesis 1", reviewed_at="2026-07-03T00:00:00Z"),
+            expected_revision=1, reason="Backdated review correction",
+        )
+        with self.connect() as connection:
+            changed_at = connection.execute(
+                "SELECT changed_at FROM incident_memory_revisions WHERE incident_id = %s AND revision = 2",
+                (accepted,),
+            ).fetchone()[0]
+        for before in (cutoff, changed_at):
+            with self.subTest(before=before):
+                self.assertEqual(self.hints(before=before), [])
+                self.assertEqual(self.proposals(before=before), [])
+        after = changed_at + timedelta(microseconds=1)
+        self.assertEqual(self.hints(before=after), ["db:proposal-1"])
+        self.assertEqual(len(self.proposals(before=after)), 1)
+        self.memory.retract(accepted, expected_revision=2, actor="operator", reason="Wrong case")
+        self.assertEqual(self.hints(before=after), [])
+        self.assertEqual(self.proposals(before=after), [])
+
+    def test_hints_and_proposals_exclude_experiment_origins(self):
+        self.proposal_case(1, labels={"replay_cohort": "real", "synthetic": ""})
+        markers = (
+            {"verification_id": "verification"}, {"controlled_fault_id": "fault"},
+            {"experiment_id": "experiment"}, {"synthetic": "true", "replay_cohort": "real"},
+            {"replay_cohort": "experiment"},
+        )
+        for number, labels in enumerate(markers, start=2):
+            self.proposal_case(number, labels=labels)
+        self.assertEqual(self.hints(), ["db:proposal-1"])
+        self.assertEqual([proposal["title"] for proposal in self.proposals()], ["Pool contention hypothesis 1"])
 
     def test_prior_proposals_honor_cutoff_and_current_withdrawals(self):
         accepted = self.proposal_case(1)

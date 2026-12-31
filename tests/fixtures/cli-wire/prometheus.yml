@@ -1,0 +1,7 @@
+global:
+  scrape_interval: 1s
+  scrape_timeout: 1s
+scrape_configs:
+  - job_name: cli-wire
+    static_configs:
+      - targets: ["metrics:8000"]

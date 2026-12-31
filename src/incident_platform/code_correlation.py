@@ -11,13 +11,14 @@ from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from .code_change_metadata import FULL_SHA
 from .deployment_changes import MAX_WINDOW
 from .errors import ContractViolation
 from .evidence import parse_time
 from .postgresql import _connection
+from .runtime_metadata_adapter import enrich_runtime_metadata
 
 _IDENTIFIER = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.:/@+<>-]{0,254}")
-_SHA = re.compile(r"[a-fA-F0-9]{40}|[a-fA-F0-9]{64}")
 _PATH = re.compile(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*")
 _HUNK = re.compile(rb"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 _MAX_BLOB = 256 * 1024
@@ -27,10 +28,19 @@ _MAX_LOOKBACK_SECONDS = 24 * 60 * 60
 _MAX_GIT_SECONDS = 30
 _MAX_GIT_CALLS = 128
 _MAX_FILES = 16
+_MAX_OBSERVATIONS = 256
+_REVISION_KINDS = ("feature_flag", "config")
 
 
 def _identifier(value):
     return isinstance(value, str) and _IDENTIFIER.fullmatch(value)
+
+
+def _path(value):
+    return (
+        isinstance(value, str) and len(value) <= 255 and _PATH.fullmatch(value)
+        and not {".", "..", ".git"}.intersection(value.lower().split("/"))
+    )
 
 
 class _GitBudget:
@@ -44,6 +54,7 @@ class _GitBudget:
         self.env.update(
             GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="", GIT_TERMINAL_PROMPT="0",
             GIT_NO_REPLACE_OBJECTS="1", GIT_LITERAL_PATHSPECS="1",
+            GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_OPTIONAL_LOCKS="0",
         )
 
     @property
@@ -166,7 +177,7 @@ def _deployments(connect, scope, start, end):
 
 def _observed(observations, scope, service, start, end):
     rows = []
-    for item in observations:
+    for item in observations[:_MAX_OBSERVATIONS]:
         if not isinstance(item, dict) or item.get("service") != service or any(
             item.get(key, value) != value for key, value in scope.items()
         ):
@@ -179,8 +190,130 @@ def _observed(observations, scope, service, start, end):
         except ContractViolation:
             continue
         if start <= at <= end:
-            rows.append((at, subject, evidence_id, item.get("version")))
+            rows.append((at, item))
     return rows
+
+
+def _revision_overlaps(rows, binding, identity):
+    """Link an allowlisted revision event to later observations carrying its revision."""
+    mappings = binding.get("revisions")
+    if not isinstance(mappings, list):
+        return []
+    results = []
+    for mapping in mappings[:32]:
+        if not isinstance(mapping, dict):
+            continue
+        kind, key, subjects = (mapping.get(field) for field in ("kind", "key", "subjects"))
+        if kind not in _REVISION_KINDS or not _identifier(key) or not isinstance(subjects, list):
+            continue
+        aliases = {subject for subject in subjects[:32] if _identifier(subject)}
+        events, runtime = [], []
+        for at, row in rows:
+            event = row.get("revision_change")
+            if isinstance(event, dict) and event.get("kind") == kind and event.get("key") == key:
+                # Keep incomplete events as temporal boundaries.
+                events.append((at, row, event.get("before"), event.get("after")))
+            values = row.get("runtime_revisions")
+            revisions = values.get(kind) if isinstance(values, dict) else None
+            if row["subject"] in aliases and isinstance(revisions, dict) and _identifier(revisions.get(key)):
+                runtime.append((at, row, revisions[key]))
+        events.sort(key=lambda item: item[0])
+        for index, (at, event, before, after) in enumerate(events):
+            if not (_identifier(before) and _identifier(after) and before != after):
+                continue
+            if index and events[index - 1][0] == at:
+                continue
+            next_at = events[index + 1][0] if index + 1 < len(events) else None
+            matching = {
+                row["evidence_id"] for observed_at, row, revision in runtime
+                if at <= observed_at and (next_at is None or observed_at < next_at)
+                and revision == after and row["evidence_id"] != event["evidence_id"]
+                and (event.get("version") is None or row.get("version") == event["version"])
+            }
+            if matching:
+                results.append({
+                    **identity, "assessment": "revision-observation-overlap",
+                    "revision_kind": kind, "revision_key": key, "changed_at": at.isoformat(),
+                    "evidence_ids": [event["evidence_id"], *sorted(matching)[:31]],
+                })
+                if len(results) == _MAX_RESULTS:
+                    return results
+    return results
+
+
+def _increased_sql(counts):
+    """Compare per-request calls from paired cohorts of the same operation."""
+    if not isinstance(counts, dict):
+        return False
+    calls, requests, baseline_calls, baseline_requests = (
+        counts.get(field) for field in ("calls", "requests", "baseline_calls", "baseline_requests")
+    )
+    return (
+        all(type(value) is int and 0 <= value <= 2**31 - 1
+            for value in (calls, requests, baseline_calls, baseline_requests))
+        and requests > 0 and baseline_requests > 0 and calls > requests
+        and calls * baseline_requests > baseline_calls * requests
+    )
+
+
+def _trace_matches(row, item):
+    operation = row.get("trace_operation")
+    frame = row.get("stack_frame")
+    operations = item.get("operations")
+    by_operation = bool(
+        _identifier(operation) and isinstance(operations, list) and operation in operations[:32]
+    )
+    by_frame = (
+        isinstance(frame, dict) and frame.get("file") == item["file"]
+        and frame.get("function") == item["function"]
+    )
+    return by_operation, by_frame
+
+
+def _loop_call_spans(source):
+    """Find Python call sites inside loop bodies without crossing function boundaries."""
+    if source is None:
+        return {}
+    try:
+        tree = ast.parse(source)
+        spans = defaultdict(list)
+
+        class Calls(ast.NodeVisitor):
+            in_loop = False
+            scope = ""
+
+            def visit_scope(self, node):
+                parent, parent_scope = self.in_loop, self.scope
+                name = node.name if hasattr(node, "name") else "<lambda>"
+                self.scope = f"{parent_scope}.{name}" if parent_scope else name
+                self.in_loop = False
+                if isinstance(node.body, list):
+                    for statement in node.body:
+                        self.visit(statement)
+                self.in_loop, self.scope = parent, parent_scope
+
+            visit_FunctionDef = visit_AsyncFunctionDef = visit_ClassDef = visit_Lambda = visit_scope
+
+            def visit_loop(self, node):
+                parent = self.in_loop
+                self.in_loop = True
+                for statement in node.body:
+                    self.visit(statement)
+                self.in_loop = parent
+                for statement in node.orelse:
+                    self.visit(statement)
+
+            visit_For = visit_AsyncFor = visit_While = visit_loop
+
+            def visit_Call(self, node):
+                if self.in_loop:
+                    spans[self.scope].append((node.lineno, node.end_lineno))
+                self.generic_visit(node)
+
+        Calls().visit(tree)
+        return spans
+    except (SyntaxError, ValueError, RecursionError):
+        return {}
 
 
 def _repository_root(git):
@@ -211,8 +344,18 @@ def _correlate_file(git, before, after, file, mappings):
     old, new, hunks = diff
     old_ranges = _function_ranges(old, file, before, mappings)
     new_ranges = _function_ranges(new, file, after, mappings)
+    loop_calls = _loop_call_spans(new) if file.endswith(".py") and any(
+        item["sql_evidence"] for item in mappings
+    ) else {}
     for item in mappings:
         function = item["function"]
+        if not new_ranges.get(function):
+            item = dict(
+                item, frame_evidence=set(),
+                sql_evidence=item["sql_evidence"] & item["operation_evidence"],
+            )
+            if not (item["subjects"] or item["operation_evidence"]):
+                continue
         changed = []
         for old_hunk, new_hunk in hunks:
             old_lines = _overlap(old_hunk, old_ranges.get(function))
@@ -222,7 +365,11 @@ def _correlate_file(git, before, after, file, mappings):
                 if len(changed) == 16:
                     break
         if changed:
-            yield item, changed
+            loop_overlap = any(
+                span["new"] and first <= span["new"][1] and last >= span["new"][0]
+                for span in changed for first, last in loop_calls.get(function, ())
+            )
+            yield item, changed, loop_overlap
 
 
 def correlate_code(
@@ -235,6 +382,15 @@ def correlate_code(
     must match the repository binding for this cluster/namespace/service. Callers
     must provide observations collected using the same scope when rows omit it.
     An observation's version, when supplied, must match the active deployment.
+
+    Trace inputs are normalized trace_operation, stack_frame {file, function},
+    and sql_call_counts {calls, requests, baseline_calls, baseline_requests}.
+    Adapters must build the paired SQL cohorts for the same operation and scope.
+    Revision inputs are revision_change {kind, key, before, after} and
+    runtime_revisions {kind: {key: revision}}. The service's revisions mapping
+    allowlists each kind/key and the observation subjects that can match it.
+    A service binding may set runtime_metadata_env to the environment variable
+    holding the absolute path to a trusted local JSON metadata file.
     """
     settings = config.get("code_correlation")
     if not isinstance(settings, dict) or settings.get("enabled") is not True:
@@ -257,25 +413,30 @@ def correlate_code(
         or start.utcoffset() is None or end.utcoffset() is None
         or not start <= end <= start + MAX_WINDOW):
         return []
+    if not isinstance(observations, list) or len(observations) > _MAX_OBSERVATIONS:
+        return []
+    rows = _observed(observations, scope, service, start, end)
+    identity = {**scope, "service": service}
+    rows = enrich_runtime_metadata(rows, binding, identity)
+    results = _revision_overlaps(rows, binding, identity)
+    if len(results) == _MAX_RESULTS:
+        return results
     env = binding.get("repository_env")
     root = os.environ.get(env) if isinstance(env, str) and re.fullmatch(r"[A-Z_][A-Z0-9_]*", env) else None
     repo = Path(root) if root else None
-    if repo is None or not repo.is_absolute() or not repo.is_dir():
-        return []
-    rows = _observed(observations, scope, service, start, end)
     mappings = binding.get("functions")
-    if not rows or not isinstance(mappings, list):
-        return []
+    if (not rows or not isinstance(mappings, list) or not mappings
+        or repo is None or not repo.is_absolute() or not repo.is_dir()):
+        return results
     git = _GitBudget(repo)
     if not _repository_root(git):
-        return []
+        return results
     changes = _deployments(
         connect, (scope["cluster_id"], scope["namespace"], service), deployment_start, end,
     )
     if sum(at >= deployment_start for _, at, _, _ in changes) > _MAX_CHANGES:
-        return []
+        return results
     timestamps = Counter(at for _, at, _, _ in changes)
-    results = []
     files_checked = 0
     for index, (change_id, deployed_at, after, version) in enumerate(changes[1:], 1):
         if files_checked >= _MAX_FILES or git.exhausted:
@@ -283,15 +444,18 @@ def correlate_code(
         previous_id, previous_at, before, _ = changes[index - 1]
         if (deployed_at < deployment_start
             or any(timestamps[at] != 1 for at in (previous_at, deployed_at))
-            or before == after or not all(isinstance(sha, str) and _SHA.fullmatch(sha)
+            or before == after or not all(isinstance(sha, str) and FULL_SHA.fullmatch(sha)
                                          for sha in (before, after))):
             continue
         next_at = changes[index + 1][1] if index + 1 < len(changes) else None
         by_subject = defaultdict(set)
-        for at, subject, evidence_id, observed_version in rows:
+        active_rows = []
+        for at, row in rows:
+            observed_version = row.get("version")
             if (deployed_at <= at and (next_at is None or at < next_at)
                 and (observed_version is None or observed_version == version)):
-                by_subject[subject].add(evidence_id)
+                by_subject[row["subject"]].add(row["evidence_id"])
+                active_rows.append(row)
         if not by_subject or any(
             git("cat-file", "-t", sha) != b"commit\n" for sha in (before, after)
         ):
@@ -301,26 +465,56 @@ def correlate_code(
             if not isinstance(item, dict):
                 continue
             file, function, aliases = (item.get(key) for key in ("file", "function", "subjects"))
-            if (isinstance(file, str) and len(file) <= 255 and _PATH.fullmatch(file)
-                and not {".", "..", ".git"}.intersection(file.lower().split("/"))
-                and _identifier(function) and isinstance(aliases, list)):
-                matches = [alias for alias in aliases[:32] if _identifier(alias) and alias in by_subject]
-                if matches:
-                    by_file[file].append(dict(item, subjects=sorted(set(matches))))
+            if not (_path(file) and _identifier(function)):
+                continue
+            matches = sorted({
+                alias for alias in aliases[:32] if _identifier(alias) and alias in by_subject
+            }) if isinstance(aliases, list) else []
+            operation_ids, frame_ids, sql_ids = set(), set(), set()
+            for row in active_rows:
+                operation, frame = _trace_matches(row, item)
+                if operation:
+                    operation_ids.add(row["evidence_id"])
+                if frame:
+                    frame_ids.add(row["evidence_id"])
+                if ((operation or frame) and _identifier(row.get("trace_operation"))
+                    and _increased_sql(row.get("sql_call_counts"))):
+                    sql_ids.add(row["evidence_id"])
+            if matches or operation_ids or frame_ids:
+                by_file[file].append(dict(
+                    item, subjects=matches, operation_evidence=operation_ids,
+                    frame_evidence=frame_ids, sql_evidence=sql_ids,
+                ))
         for file, entries in by_file.items():
             if files_checked >= _MAX_FILES or git.exhausted:
                 return results
             files_checked += 1
-            for item, changed in _correlate_file(git, before, after, file, entries):
+            for item, changed, loop_overlap in _correlate_file(git, before, after, file, entries):
                 subjects = item["subjects"]
-                evidence = sorted({key for subject in subjects for key in by_subject[subject]})
+                evidence = {key for subject in subjects for key in by_subject[subject]}
+                trace_evidence = item["operation_evidence"] | item["frame_evidence"]
+                sql_evidence = item["sql_evidence"] if loop_overlap else set()
+                ids = sorted(sql_evidence)[:32]
+                ids.extend(sorted(trace_evidence.difference(ids))[:32 - len(ids)])
+                ids.extend(sorted(evidence.difference(ids))[:32 - len(ids)])
+                kinds = [
+                    label for label, keys in (
+                        ("trace-operation", item["operation_evidence"]),
+                        ("stack-frame", item["frame_evidence"]),
+                    ) if keys.intersection(ids)
+                ]
                 results.append({
-                    **scope, "service": service, "change_id": change_id,
+                    **identity, "change_id": change_id,
                     "previous_change_id": previous_id, "deployed_at": deployed_at.isoformat(),
                     "before_sha": before, "after_sha": after, "file": file,
                     "function": item["function"], "subjects": subjects,
-                    "changed_lines": changed, "evidence_ids": evidence[:32],
+                    "changed_lines": changed, "evidence_ids": ids,
                     "assessment": "code-observation-overlap",
+                    **({"runtime_matches": kinds} if kinds else {}),
+                    **({
+                        "hypothesis": "n-plus-one-loop",
+                        "sql_evidence_ids": sorted(sql_evidence)[:32],
+                    } if sql_evidence else {}),
                 })
                 if len(results) == _MAX_RESULTS:
                     return results

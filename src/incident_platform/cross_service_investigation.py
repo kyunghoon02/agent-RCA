@@ -6,6 +6,7 @@ from typing import Mapping
 
 from .errors import ContractViolation
 from .evidence import parse_time
+from .investigation_status import probe_summary
 from .sli import RANKED_HOP_STATUSES
 
 _LOGGER = logging.getLogger(__name__)
@@ -81,12 +82,19 @@ def select_targets(assessment, localization, scope, allowed, primary, entrypoint
     return targets
 
 
+def _empty_result(stop_reason):
+    return {
+        "findings": [], "observations": [], "probe_keys": [], "steps": [],
+        "proposals": [], "rounds": 0, "stop_reason": stop_reason,
+    }
+
+
 def _run_service(run, service, budget):
     try:
         return run(service, budget)
     except Exception:
         _LOGGER.warning("Investigation failed for service %s", service, exc_info=True)
-        return None
+        return _empty_result("investigation_error")
 
 
 def _relations(propagation, targets, onsets, tolerance):
@@ -138,7 +146,7 @@ def run_cross_service(assessment, targets, primary, run, *, include_correlations
         onset_groups[onset] = group
 
     rows = []
-    for service, (original_rank, _, _) in targets.items():
+    for service, (original_rank, _, signal) in targets.items():
         result = results[service] or {}
         onset = onsets[service]
         findings = result.get("findings", [])
@@ -157,9 +165,21 @@ def run_cross_service(assessment, targets, primary, run, *, include_correlations
             "service": service, "original_rank": original_rank,
             "onset": onset.isoformat() if onset else None, "role": role,
             "findings": findings, "observations": result.get("observations", []),
+            "probe_summary": probe_summary(
+                results[service],
+                signal.get("status") if signal.get("kind") == assessment["sli_kind"] else None,
+            ),
         }
         if include_correlations:
             row["code_correlations"] = result.get("code_correlations", [])
+        if "model_crosscheck" in result:
+            row["model_crosscheck"] = result["model_crosscheck"]
+            row["steps"] = [
+                {field: step.get(field) for field in ("method", "family", "key")}
+                for step in result.get("steps", ())
+                if isinstance(step, Mapping)
+                and step.get("method") == "model" and step.get("family") != "open"
+            ]
         rows.append((priority, row))
 
     ranked = []
@@ -172,10 +192,7 @@ def run_cross_service(assessment, targets, primary, run, *, include_correlations
 
     primary_result = results[primary]
     if primary_result is None:
-        primary_result = {
-            "findings": [], "observations": [], "probe_keys": [], "steps": [],
-            "proposals": [], "rounds": 0, "stop_reason": "investigation_error",
-        }
+        primary_result = _empty_result("result_missing")
     if include_correlations and "code_correlations" not in primary_result:
         primary_result["code_correlations"] = []
     return {**primary_result, "cross_service": {"services": ranked, "relations": relations}}

@@ -148,6 +148,7 @@ def _investigate(
     investigator: Callable | None = None,
     planner_factory: Callable | None = None,
     signal_hint_factory: Callable | None = None,
+    request_collector: Callable | None = None,
 ) -> None:
     assessment = report.get("sli_assessment")
     if not assessment or incident["status"] != "REPORTED":
@@ -271,6 +272,19 @@ def _investigate(
         hints = dict(prior_proposals=prior_proposals, signal_hints={})
         if priority is not None:
             hints["priority_config"] = priority
+            learning = priority.get("learning")
+            if (
+                isinstance(learning, Mapping) and learning.get("enabled") is True
+                and accepts("priority_config") and accepts("learned_priority")
+            ):
+                from .learned_priority import learn_priority
+
+                learned = _optional_lookup(
+                    learn_priority, None, learning, calibration_labels, target_identity,
+                    start, connect, probes,
+                )
+                if learned is not None:
+                    hints["learned_priority"] = learned
             if priority.get("max_total_cost") is not None:
                 if cost_shares > 1:
                     hints["priority_cost_shares"] = cost_shares
@@ -323,11 +337,25 @@ def _investigate(
         targets = select_targets(
             assessment, report.get("fault_localization"), scope, services, service, entrypoint
         )
+        differential = settings.get("differential")
+        summary = None
+        if (
+            isinstance(deep, Mapping) and deep.get("enabled") is True
+            and isinstance(differential, Mapping) and differential.get("enabled") is True
+        ):
+            from .differential_runtime import apply_differential, collect_differential
+
+            summary, comparisons, priority = collect_differential(
+                config, entrypoint=entrypoint, targets=targets, symptom=symptom,
+                start=start, end=end, priority=priority, scope=scope, collector=request_collector,
+            )
         result = run_cross_service(
             assessment, targets, service,
             lambda target, budget: run(target, budget, len(targets)),
             include_correlations=correlate,
         )
+        if summary is not None:
+            result = apply_differential(result, summary, comparisons)
     else:
         result = run(service)
     history.save(**identity, result={**result, "selection": selection})

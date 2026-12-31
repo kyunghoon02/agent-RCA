@@ -15,25 +15,20 @@
 
 Agent RCA는 Prometheus 알림을 받으면 장애가 발생한 시점의 호출 경로를 따라가며 서비스별 지표를 평소와 비교합니다. 원인을 확인한 경우 보고서에서 근거를 바로 열어 볼 수 있습니다. 원인이 불분명할 때는 먼저 살펴볼 서비스와 추가로 필요한 정보를 보여줍니다.
 
-![메모리 한도 초과로 종료된 주문 서비스의 장애 보고서](assets/viewer-rca-conclusive.png)
+![누락된 ConfigMap과 복구 확인 기준을 보여주는 주문 서비스 장애 보고서](assets/viewer-rca-conclusive.png)
 
-**주문 서비스는 왜 재시작됐을까요?** GCP 실험 환경에서 같은 파드의 종료 기록과 재시작 횟수, 커널 로그를 대조했습니다. 메모리 한도를 넘어 종료된 사실은 확인됐습니다. 애플리케이션에 메모리 누수가 있었는지는 추가 조사가 필요합니다.
+**배포 후 주문 요청이 왜 실패했을까요?** 로컬 Viewer 데모에서 주문 서비스(`checkoutservice`)의 8번째 배포 버전은 존재하지 않는 `checkout-settings` ConfigMap을 참조했습니다. 컨테이너가 시작되지 않아 요청을 처리할 수 있는 파드가 하나도 남지 않았습니다.
 
 <details>
 <summary>보고서에 인용된 근거와 원인 판단을 보류한 사례 보기</summary>
 
-![Only Evidence cited by the RCA Report](assets/viewer-evidence-traceability.png)
+**Evidence** 탭에서 **Cited by Report**를 선택하면 보고서가 인용한 근거 5개만 볼 수 있습니다. 배포 설정에서 무엇이 바뀌었는지, 파드에 왜 `CreateContainerConfigError`가 발생했는지, 어떤 ConfigMap이 누락됐는지 차례로 확인할 수 있습니다.
 
-`Cited by Report`로 필터링하면 같은 Pod UID에 관한 세 근거를 대조할 수 있다.
-Kubernetes의 `OOMKilled`·exit code 137, Prometheus의 restart 증가 1회, Loki의 kernel
-cgroup OOM 신호가 동일한 Frozen Context에 포함된다. 메모리 제한에 의한 종료를 입증하는
-것이지, 애플리케이션 내부의 메모리 누수까지 진단한 것은 아니다.
+![Deployment, 파드, ConfigMap별로 묶은 근거 5개](assets/viewer-evidence-traceability.png)
 
-![Evidence Gate ABSTAIN on a no-fault control](assets/viewer-abstain.png)
+두 번째 데모에서는 `POST /cart/checkout`의 오류율이 0.2%에서 11%로 올랐습니다. 다른 서비스 호출이 실패했는지 확인하려면 장애 당시의 트레이스와 프런트엔드 로그가 더 필요합니다. 보고서는 원인 판단을 보류하고(`ABSTAIN`) 다음에 확인할 항목을 보여줍니다.
 
-no-fault control에서는 분석 작업 자체는 정상 완료되지만, 원인별 증명 조건을 만족하지 않아
-root cause를 만들지 않고 `ABSTAIN`한다. 화면의 6개 누락 조건은 미확정 가설에 관한 것이며,
-이 대조군의 결과를 모든 정상 서비스에 대한 무오탐 보장으로 해석하지 않는다.
+![주문 요청의 오류율과 원인 판단에 필요한 트레이스 및 로그](assets/viewer-abstain.png)
 
 </details>
 

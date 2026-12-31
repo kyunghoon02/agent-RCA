@@ -230,4 +230,10 @@ class ActiveInvestigationWireTests(unittest.TestCase):
             "schema_version": "1.0.0",
             "incident_id": incident_id,
             "investigation": expected_investigation,
+            "status": {
+                "execution": "completed",
+                "assessment": "anomaly_observed",
+                "queries": {"success": 2, "failure": 0, "missing": 0},
+                "reasons": [],
+            },
         })

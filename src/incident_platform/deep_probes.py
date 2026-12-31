@@ -196,10 +196,10 @@ class _Batch:
         seen = set()
         for trace in traces:
             trace_id = _dict(trace).get("traceID")
-            if (
-                not isinstance(trace_id, str) or not re.fullmatch(r"[0-9a-f]{32}", trace_id)
-                or trace_id == "0" * 32 or trace_id in seen
-            ):
+            if not isinstance(trace_id, str) or not re.fullmatch(r"[0-9a-f]{1,32}", trace_id):
+                raise ValueError("invalid Tempo search trace identity")
+            trace_id = trace_id.zfill(32)
+            if trace_id == "0" * 32 or trace_id in seen:
                 raise ValueError("invalid Tempo search trace identity")
             seen.add(trace_id)
             trace = self.get("tempo", f"/api/traces/{trace_id}", deadline, start=start, end=end)
