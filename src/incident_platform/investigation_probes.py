@@ -20,6 +20,7 @@ from .providers.prometheus import PrometheusHTTPAPI, PrometheusRangeResult
 
 _IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
 _SIGNAL_NAME = re.compile(r"[a-z][a-z0-9]*(?:_[a-z0-9]+)*")
+_MAX_DETAIL_SAMPLES = 3
 _STEP = 30
 _FRESHNESS = 60
 _MAX_PROBES = 12
@@ -42,6 +43,7 @@ _RUNTIME_SIGNALS = {
     "kubernetes": "unavailable",
     "postgresql": "lock_wait_ms",
 }
+_RESERVED_DISCOVERY_SIGNALS = _GATE_SIGNALS | set().union(*_SIGNALS.values())
 
 
 def _identifier(value: object) -> str:
@@ -56,6 +58,29 @@ def _iso(timestamp: float) -> str:
 
 def _safe_signal(value: object) -> bool:
     return isinstance(value, str) and len(value) <= 64 and bool(_SIGNAL_NAME.fullmatch(value))
+
+
+def _discovery_settings(config: dict) -> tuple[bool, tuple[str, ...]]:
+    discovery = config.get("discovery", {})
+    if (
+        not isinstance(discovery, dict)
+        or discovery.keys() - {"enabled", "signal_prefixes"}
+        or type(discovery.get("enabled", False)) is not bool
+    ):
+        raise ValueError("investigation discovery requires a boolean enabled setting")
+    prefixes = discovery.get("signal_prefixes")
+    if "signal_prefixes" in discovery and (
+        not isinstance(prefixes, list)
+        or not 1 <= len(prefixes) <= _MAX_PROBES
+        or any(
+            not isinstance(prefix, str) or not 2 <= len(prefix) < 64
+            or not _safe_signal(prefix.removesuffix("_"))
+            for prefix in prefixes
+        )
+        or len(set(prefixes)) != len(prefixes)
+    ):
+        raise ValueError("investigation discovery requires concrete signal_prefixes")
+    return discovery.get("enabled", False), tuple(prefixes or ())
 
 
 @dataclass(frozen=True)
@@ -175,6 +200,7 @@ def _discover(
     client: PrometheusHTTPAPI,
     scope: dict[str, str],
     signals: dict[str, _OpenSignal],
+    prefixes: tuple[str, ...],
     end: float,
 ) -> dict[str, dict[str, str]]:
     # Each branch binds the metric name and signal label before matching the
@@ -183,6 +209,15 @@ def _discover(
     for signal, spec in sorted(signals.items()):
         matchers = _matchers(dict(scope, kind=spec.kind, signal=signal))
         selector = f"{_metric_name(signal)}{{{matchers}}}"
+        branches.append(f"({_fresh(selector)})")
+    if prefixes:
+        prefix_pattern = "|".join(prefixes)
+        signal_pattern = f"({prefix_pattern})[a-z0-9_]*"
+        kind_pattern = "|".join(sorted(_OPEN_KINDS))
+        selector = (
+            f'{{{_matchers(scope)},__name__=~"{_metric_name(signal_pattern)}",'
+            f'signal=~"{signal_pattern}",kind=~"{kind_pattern}"}}'
+        )
         branches.append(f"({_fresh(selector)})")
     deadline = time.monotonic() + _REQUEST_TIMEOUT
     try:
@@ -205,7 +240,14 @@ def _discover(
             kind, subject, signal = (
                 _identifier(labels.get(name)) for name in ("kind", "subject", "signal")
             )
-            if signal not in signals or kind != signals[signal].kind:
+            spec = signals.get(signal)
+            if spec is not None:
+                if kind != spec.kind:
+                    continue
+            elif (
+                kind not in _OPEN_KINDS or not _safe_signal(signal)
+                or signal in _RESERVED_DISCOVERY_SIGNALS or not signal.startswith(prefixes)
+            ):
                 continue
             selectors = dict(scope, kind=kind, subject=subject, signal=signal)
             if "origin" in labels:
@@ -219,36 +261,52 @@ def _discover(
         if key in candidates:
             ambiguous.add(key)
         candidates[key] = selectors
-    return {key: candidates[key] for key in sorted(candidates.keys() - ambiguous)}
+    ordered = sorted(
+        candidates.keys() - ambiguous, key=lambda key: (candidates[key]["signal"] not in signals, key),
+    )
+    return {key: candidates[key] for key in ordered}
+
+
+@dataclass(frozen=True)
+class _Probe:
+    scope: dict[str, str]
+    aggregation: str = "max"
+    canonical: bool = False
+    discovered: bool = False
 
 
 class _ProbeBatch:
-    def __init__(self, client: PrometheusHTTPAPI) -> None:
+    def __init__(self, client: PrometheusHTTPAPI, detail_sink: Callable | None = None) -> None:
         self.client = client
+        self.detail_sink = detail_sink
         self.lock = Lock()
         self.deadline: float | None = None
         self.cache: dict[str, list[dict]] = {}
 
     def run(
-        self, key: str, scope: dict[str, str], start: float, end: float, *,
-        aggregation: str = "max", canonical: bool = False,
+        self, key: str, probe: _Probe, start: float, end: float,
     ) -> list[dict]:
+        detail = None
         with self.lock:
             if self.deadline is None:
                 self.deadline = time.monotonic() + _TOTAL_TIMEOUT
             if key not in self.cache:
                 try:
-                    self.cache[key] = [
-                        self._collect(scope, start, end, aggregation=aggregation, canonical=canonical)
-                    ]
+                    observation, attributes, samples = self._collect(probe, start, end)
+                    self.cache[key] = [observation]
+                    detail = (dict(observation), attributes, samples)
                 except (ProviderError, ValueError, OverflowError):
                     self.cache[key] = []
-            return [dict(item) for item in self.cache[key]]
+            rows = [dict(item) for item in self.cache[key]]
+        if detail is not None and self.detail_sink is not None:
+            self.detail_sink(*detail)
+        return rows
 
     def _collect(
-        self, scope: dict[str, str], start: float, end: float, *, aggregation: str, canonical: bool
-    ) -> dict:
+        self, probe: _Probe, start: float, end: float,
+    ) -> tuple[dict, dict, list[dict]]:
         assert self.deadline is not None
+        scope = probe.scope
         name = _metric_name(scope["signal"])
         metric = f"{name}{{{_matchers(scope)}}}"
         # Range response times are evaluation times, so check source freshness in PromQL.
@@ -277,14 +335,17 @@ class _ProbeBatch:
         (incident_labels, incident), (baseline_labels, baseline) = reads
         if incident_labels != baseline_labels:
             raise ValueError("investigation probe series changed across windows")
-        if canonical and incident_labels != dict(scope, __name__=name):
+        if probe.canonical and incident_labels != dict(scope, __name__=name):
             raise ValueError("investigation probe series differs from canonical labels")
-        direction = -1 if aggregation == "min" else 1
-        at, value = max(incident, key=lambda sample: (direction * sample[1], sample[0]))
+        direction = -1 if probe.aggregation == "min" else 1
+        extremes = sorted(
+            incident, key=lambda sample: (direction * sample[1], sample[0]), reverse=True,
+        )[:_MAX_DETAIL_SAMPLES]
+        at, value = extremes[0]
         baseline_value = max(baseline, key=lambda sample: direction * sample[1])[1]
         identity = json.dumps([scope, start, end], sort_keys=True).encode()
         origin = scope.get("origin")
-        return {
+        observation = {
             "evidence_id": f"probe-{hashlib.sha256(identity).hexdigest()[:32]}",
             "service": scope["service"],
             "subject": scope["subject"],
@@ -294,10 +355,21 @@ class _ProbeBatch:
             "value": value,
             "baseline": baseline_value,
         }
+        attributes = {
+            "kind": scope["kind"],
+            "signal": scope["signal"],
+            "aggregation": probe.aggregation,
+            "sample_count": len(incident),
+            "baseline_count": len(baseline),
+            "truncated": len(incident) > len(extremes),
+        }
+        samples = [{"at": _iso(timestamp), "value": level} for timestamp, level in sorted(extremes)]
+        return observation, attributes, samples
 
 
 def build_probes(
-    config: dict, *, service: str, start: datetime, end: datetime, prometheus_url: str
+    config: dict, *, service: str, start: datetime, end: datetime, prometheus_url: str,
+    detail_sink: Callable[[dict, dict, list[dict]], None] | None = None,
 ) -> dict[str, Callable[[], list[dict]]]:
     """Build lazy probes from services[service], with optional origin per entry.
 
@@ -319,6 +391,11 @@ def build_probes(
     Discovered series must carry exactly the scope, kind, subject and signal
     labels, plus the metric name and optional origin. Aggregate log counts and
     span durations upstream before exposing them as recording metrics.
+    Add discovery.signal_prefixes to discover unregistered metric/log/trace
+    signals for configured services. Prefixes match the signal suffix after
+    rca_investigation_ literally. Unregistered signals use max aggregation.
+    detail_sink receives each successful observation once per batch with
+    counts and up to three extreme incident samples in chronological order.
 
     To opt in, set runtime_probes.enabled to true and add
     runtime_probes.services[service] entries with kind, subject and origin.
@@ -332,6 +409,37 @@ def build_probes(
     from inside that window. Upstream rules must preserve source freshness,
     including when a scrape or inventory lookup fails.
     """
+    client, probes, first, last = _prepare_probes(
+        config, service=service, start=start, end=end, prometheus_url=prometheus_url,
+    )
+    batch = _ProbeBatch(client, detail_sink)
+    return {key: partial(batch.run, key, probe, first, last) for key, probe in probes.items()}
+
+
+def discover_catalog(
+    config: dict, *, service: str, start: datetime, end: datetime, prometheus_url: str,
+) -> list[dict]:
+    """List scoped probes that return complete measurements in both windows."""
+    client, probes, first, last = _prepare_probes(
+        config, service=service, start=start, end=end, prometheus_url=prometheus_url,
+    )
+    batch = _ProbeBatch(client)
+    return [
+        {
+            "key": key,
+            "kind": probe.scope["kind"],
+            "signal": probe.scope["signal"],
+            "subject": probe.scope["subject"],
+            "discovered": probe.discovered,
+        }
+        for key, probe in probes.items()
+        if batch.run(key, probe, first, last)
+    ]
+
+
+def _prepare_probes(
+    config: dict, *, service: str, start: datetime, end: datetime, prometheus_url: str,
+) -> tuple[PrometheusHTTPAPI, dict[str, _Probe], float, float]:
     service = _identifier(service)
     scope = {key: _identifier(config.get(key)) for key in ("cluster_id", "namespace", "environment")}
     scope["service"] = service
@@ -342,13 +450,7 @@ def build_probes(
     if not isinstance(entries, list) or len(entries) > _MAX_PROBES:
         raise ValueError("investigation probe service exceeds configuration limits")
     signals = _open_signals(config, service)
-    discovery = config.get("discovery", {})
-    if (
-        not isinstance(discovery, dict)
-        or discovery.keys() - {"enabled"}
-        or type(discovery.get("enabled", False)) is not bool
-    ):
-        raise ValueError("investigation discovery requires a boolean enabled setting")
+    discovery_enabled, prefixes = _discovery_settings(config)
     if start.utcoffset() is None or end.utcoffset() is None:
         raise ValueError("investigation probe window requires timezone-aware timestamps")
     first, last = start.timestamp(), end.timestamp()
@@ -359,8 +461,7 @@ def build_probes(
     client = PrometheusHTTPAPI(
         prometheus_url, transport=BoundedJSONTransport(max_response_bytes=64 * 1024)
     )
-    batch = _ProbeBatch(client)
-    probes: dict[str, Callable[[], list[dict]]] = {}
+    probes: dict[str, _Probe] = {}
     required_fields = {"kind", "subject", "signal"}
     for entry in entries:
         if not isinstance(entry, dict) or entry.keys() - {"origin"} != required_fields:
@@ -378,7 +479,7 @@ def build_probes(
         selectors = dict(scope, kind=kind, subject=subject, signal=signal)
         if "origin" in entry:
             selectors["origin"] = _identifier(entry["origin"])
-        probes[key] = partial(batch.run, key, selectors, grid_start, last, aggregation=aggregation)
+        probes[key] = _Probe(selectors, aggregation=aggregation)
     runtime = _runtime_entries(config, service) if service in services else []
     if len(probes) + len(runtime) > _MAX_PROBES:
         raise ValueError("investigation probe service exceeds configuration limits")
@@ -386,14 +487,16 @@ def build_probes(
         key = f'{entry["subject"]}:{entry["signal"]}'
         if key in probes:
             raise ValueError("duplicate investigation probe key")
-        probes[key] = partial(batch.run, key, dict(scope, **entry), grid_start, last, canonical=True)
-    if discovery.get("enabled") and signals and len(probes) < _MAX_PROBES:
-        for key, selectors in _discover(client, scope, signals, last).items():
+        probes[key] = _Probe(dict(scope, **entry), canonical=True)
+    prefixes = prefixes if service in services else ()
+    if discovery_enabled and (signals or prefixes) and len(probes) < _MAX_PROBES:
+        for key, selectors in _discover(client, scope, signals, prefixes, last).items():
             if key not in probes:
-                probes[key] = partial(
-                    batch.run, key, selectors, grid_start, last,
-                    aggregation=signals[selectors["signal"]].aggregation, canonical=True,
+                spec = signals.get(selectors["signal"])
+                probes[key] = _Probe(
+                    selectors, aggregation=spec.aggregation if spec else "max",
+                    canonical=True, discovered=True,
                 )
             if len(probes) == _MAX_PROBES:
                 break
-    return probes
+    return client, probes, grid_start, last
