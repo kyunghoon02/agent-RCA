@@ -110,6 +110,12 @@ state, attempt count, lease/claim/completion timestamp, worker ID, last error co
   근거와 반증 ID, 추가로 필요한 지표를 담는다. `confirmed`는 해당 관측에만 적용된다.
 - `observations`는 근거 ID별 서비스, 대상, 신호, 출처, 시각, 관측값과 기준값을 담는다.
   이 ID는 추가 조사 안에서 대조한다. 기존 보고서의 Evidence 목록을 변경하지 않는다.
+- `selection`이 있으면 `entrypoint`는 알림이 발생한 서비스, `service`는 실제 조사한 서비스다.
+  `reason`이 `unique_leader`이면 SLI 순위에서 단독 1위를 선택했고, `entrypoint`이면
+  진입점을 조사했다. 이 필드가 없는 이전 조사 결과도 조회할 수 있다.
+- `family`가 `open`인 항목의 `title`은 미등록 가설의 이름이다. 기존 유형과 구분해
+  상위 가설로 표시하고, 신뢰 단계는 최대 `likely`로 제한한다. 모델이 제안한 검사 계획은
+  공개하지 않는다.
 
 워커가 보고서를 저장한 뒤 추가 조사를 실행하므로 두 결과의 조회 가능 시점이 다를 수 있다.
 조사 순서와 모델 입력은 이 응답에 포함하지 않는다.
