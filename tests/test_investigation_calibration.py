@@ -15,13 +15,17 @@ from incident_platform.investigation_calibration import (
     evaluate_history, load_history,
 )
 from incident_platform.postgresql import apply_migrations
+from tests.test_hypothesis_gate import exhaustion, results
 
 T0 = datetime(2026, 7, 1, tzinfo=UTC)
 DAY = timedelta(days=1)
-FINDING = {"subject": "db", "title": "Pool exhausted", "level": "confirmed", "role": "upstream"}
+FINDING = {"subject": "connection_pool", "title": "Pool exhausted", "level": "confirmed",
+           "role": "upstream", "support_ids": ["pool-evidence"]}
+OBSERVATION = {"evidence_id": "pool-evidence", "subject": "connection_pool", "service": "db"}
 CASE = ReviewedInvestigation(
-    "i1", "prod", "cluster", "shop", "checkout", "real", T0,
-    {"findings": [FINDING]}, "db", T0 + DAY, "Pool exhausted", T0 + DAY,
+    "i1", "prod", "cluster", "shop", "db", "real", T0,
+    {"findings": [FINDING], "observations": [OBSERVATION]},
+    "db", T0 + DAY, "Pool exhausted", T0 + DAY,
 )
 
 
@@ -33,7 +37,7 @@ class CalibrationTests(unittest.TestCase):
         external = {
             "manual": {
                 "i1": {"input_as_of": T0.isoformat(), "result": {
-                    "findings": [{**FINDING, "subject": "api"}],
+                    "findings": [{**FINDING, "service": "api"}],
                     "measurement": {
                         "incident_started_at": (T0 - 3 * DAY).isoformat(),
                         "detected_at": (T0 - DAY).isoformat(),
@@ -56,6 +60,9 @@ class CalibrationTests(unittest.TestCase):
         self.assertEqual(paired["incident_ids"], ["i1"])
         self.assertEqual(paired["rejected"], {"invalid_input_cutoff": 1})
         self.assertEqual(paired["external"]["targets"]["confirmed_service"]["top1"]["rate"], 0)
+        self.assertEqual(paired["external"]["targets"]["confirmed_service"]["coverage"]["rate"], 1)
+        self.assertEqual(paired["external"]["targets"]["confirmed_service"]["false_confirmation"]["n"], 0)
+        self.assertEqual(paired["external"]["targets"]["confirmed_cause"]["top1"]["rate"], 1)
         self.assertEqual(paired["external"]["measurements"], {
             "mttd_seconds": {"n": 1, "mean": 172800},
             "mtti_seconds": {"n": 1, "mean": 86400},
@@ -63,9 +70,39 @@ class CalibrationTests(unittest.TestCase):
         })
         self.assertIsNone(real["comparisons"]["model_without_results"]["external"])
 
+    def test_external_requires_explicit_service_and_stored_fallback_requires_matching_support(self):
+        implicit = {"input_as_of": T0.isoformat(), "result": CASE.result}
+        mismatched = replace(CASE, result={**CASE.result, "observations": [
+            {**OBSERVATION, "service": "other"},
+            {**OBSERVATION, "subject": "unrelated_pool"},
+        ]})
+        report, = evaluate_history([mismatched], {"implicit": {"i1": implicit}})
+        for metrics in (report["stored"], report["comparisons"]["implicit"]["external"]):
+            self.assertEqual(metrics["targets"]["confirmed_service"]["coverage"]["numerator"], 0)
+            self.assertEqual(metrics["targets"]["confirmed_cause"]["top1"]["numerator"], 1)
+
+    def test_cross_service_uses_rank_without_promoting_local_confirmations(self):
+        services = [
+            {"service": "db", "rank": 1, "role": "possible_independent_origin",
+             "findings": [FINDING]},
+            {"service": "api", "rank": 1},
+            {"service": "cache", "rank": 3},
+            {"service": "worker", "rank": 3},
+        ]
+        for truth, top3 in (("db", 1), ("api", 1), ("cache", 0), ("worker", 0)):
+            for order in (services, list(reversed(services))):
+                case = replace(CASE, confirmed_service=truth, result={
+                    **CASE.result, "cross_service": {"services": order},
+                })
+                metrics = evaluate_history([case])[0]["stored"]["targets"]
+                self.assertEqual(metrics["confirmed_service"]["top1"]["numerator"], 0)
+                self.assertEqual(metrics["confirmed_service"]["top3"]["numerator"], top3)
+                self.assertEqual(metrics["confirmed_service"]["false_confirmation"]["n"], 0)
+                self.assertEqual(metrics["confirmed_cause"]["top1"]["numerator"], 1)
+
     def test_downgrade_requires_opt_in_and_enough_prior_same_scope_cases(self):
         current = replace(CASE, recorded_at=T0 + 2 * DAY)
-        samples = [replace(CASE, incident_id=f"prior-{i}", confirmed_cause="Other")
+        samples = [replace(CASE, incident_id=f"prior-{i}", confirmed_cause="title:Other")
                    for i in range(30)]
         policy = DowngradePolicy(enabled=True)
         later = replace(samples[-1], cause_reviewed_at=current.recorded_at)
@@ -77,6 +114,38 @@ class CalibrationTests(unittest.TestCase):
         self.assertEqual(FINDING["level"], "confirmed")
         correct = [replace(sample, confirmed_cause=FINDING["title"]) for sample in samples[:25]]
         self.assertIs(calibrate_finding(FINDING, current, [*correct, *samples[25:]], policy), FINDING)
+
+    def test_registered_family_scoring_and_comparable_review_calibration(self):
+        assessments = results(*exhaustion())
+        finding = assessments["db.pool", "exhaustion"]
+        self.assertNotIn("title", finding)
+        case = replace(CASE, service="checkout", confirmed_service="checkout",
+                       result={"findings": list(assessments.values()), "observations": exhaustion()},
+                       confirmed_cause="exhaustion")
+        metrics = evaluate_history([case])[0]["stored"]["targets"]
+        self.assertEqual(metrics["confirmed_cause"]["top1"]["numerator"], 1)
+        self.assertEqual(metrics["confirmed_service"]["top1"]["numerator"], 1)
+
+        current = replace(case, recorded_at=T0 + 2 * DAY)
+        policy = DowngradePolicy(enabled=True)
+        wrong = [replace(case, incident_id=f"family-{i}", confirmed_cause="family:dependency")
+                 for i in range(30)]
+        prose = replace(wrong[-1], confirmed_cause="Database got slow after the rollout")
+        self.assertIs(calibrate_finding(finding, current, [*wrong[:-1], prose], policy), finding)
+        self.assertEqual(calibrate_finding(finding, current, wrong, policy)["level"], "suspected")
+        unscorable = evaluate_history([prose])[0]["stored"]["targets"]["confirmed_cause"]
+        self.assertEqual(unscorable["unscorable"], 1)
+        self.assertEqual(unscorable["top1"]["n"], 0)
+
+    def test_paired_title_metrics_share_review_denominator(self):
+        comparisons = {"manual": {"i1": {"input_as_of": T0.isoformat(), "result": {
+            "findings": [{**FINDING, "title": "Different title"}],
+        }}}}
+        report, = evaluate_history([CASE], comparisons)
+        paired = report["comparisons"]["manual"]
+        self.assertEqual(paired["stored"]["targets"]["confirmed_cause"]["top1"]["numerator"], 1)
+        self.assertEqual(paired["external"]["targets"]["confirmed_cause"]["top1"]["n"], 1)
+        self.assertEqual(paired["external"]["targets"]["confirmed_cause"]["top1"]["numerator"], 0)
 
 
 @unittest.skipUnless(os.environ.get("POSTGRES_TEST_DSN"), "requires PostgreSQL")
@@ -102,13 +171,17 @@ class CalibrationDatabaseTests(unittest.TestCase):
             "occurred_at": (T0 - DAY).isoformat(), "reviewed_at": (T0 + DAY).isoformat(),
             "review_status": "approved", "confirmed_cause": "Pool exhausted",
         })
+        stored_result = {**CASE.result, "cross_service": {"services": [
+            {"service": "checkout", "rank": 2},
+            {"service": "db", "rank": 1, "role": "possible_origin"},
+        ]}}
         with connect() as db:
             for incident, labels in (("i1", {}), ("i2", {"experiment_id": "exp"}), ("i3", {})):
                 db.execute("INSERT INTO incidents VALUES (%s,%s,'open',%s,%s,%s,%s)",
                            (incident, incident, T0, T0, T0, Jsonb({"alert": {"labels": labels}})))
                 db.execute(
                     "INSERT INTO active_investigations VALUES (%s,'prod','cluster','shop',"
-                    "'checkout','latency',%s,%s)", (incident, T0, Jsonb(CASE.result)),
+                    "'checkout','latency',%s,%s)", (incident, T0, Jsonb(stored_result)),
                 )
             db.execute(
                 "INSERT INTO incident_memories VALUES ('i1','doc',2,'retired','cluster',"
@@ -138,6 +211,9 @@ class CalibrationDatabaseTests(unittest.TestCase):
         self.assertEqual(cases[0].confirmed_service, "db")
         self.assertEqual(cases[0].confirmed_cause, "Pool exhausted")
         self.assertIsNone(cases[1].confirmed_cause)
+        metrics = evaluate_history(cases)[0]["stored"]["targets"]
+        self.assertEqual(metrics["confirmed_service"]["top1"]["numerator"], 1)
+        self.assertEqual(metrics["confirmed_cause"]["top1"]["numerator"], 1)
         retracted, _ = load_history(connect, replace(scope, as_of=T0 + 4 * DAY))
         self.assertIsNone(retracted[0].confirmed_service)
         self.assertIsNone(retracted[0].confirmed_cause)

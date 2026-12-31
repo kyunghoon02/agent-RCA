@@ -36,7 +36,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--comparisons", type=Path, help=(
             "JSON mapping method name to incident ID to {input_as_of, result}. "
             "Each input_as_of attests that only information available by then was used. "
-            "Use findings with role, level, subject, and title in result. Optional "
+            "For service scoring, provide cross_service.services with service and rank, "
+            "or a service on the result or causal finding. For cause scoring, provide "
+            "findings with role, level, and a registered family code or open hypothesis title. "
+            "Cause reviews accept registered codes or explicit family:<code> and title:<text>. "
+            "A single-service confirmation requires "
+            "finding support_ids linked to observations by evidence_id, service, and subject. Optional "
             "measurement fields are incident_started_at, detected_at, identified_at "
             "(timezone-aware ISO timestamps), and cost_usd."
         ),
