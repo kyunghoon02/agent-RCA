@@ -42,6 +42,13 @@ class ActiveInvestigationTests(unittest.TestCase):
         result = self.run_investigation(probes, planner=planner, max_probes=2)
         self.assertEqual(result["probe_keys"], ["api:latency", "db:connections"])
         self.assertEqual(result["rounds"], 2)
+        self.assertEqual(json.loads(json.dumps(result["steps"])), [
+            {"family": "performance", "key": "api:latency", "method": "model",
+             "outcome": "success"},
+            {"family": None, "key": "db:connections", "method": "fallback",
+             "outcome": "success"},
+        ])
+        self.assertEqual(result["findings"], [])
         self.assertEqual(result["stop_reason"], "probe_budget")
         probes["api:errors"].assert_not_called()
 
@@ -58,8 +65,26 @@ class ActiveInvestigationTests(unittest.TestCase):
         )
         self.assertEqual(result["probe_keys"], ["db:latency", "api:errors"])
         self.assertEqual(result["stop_reason"], "probes_exhausted")
+        planner.assert_called_once()
         for probe in probes.values():
             probe.assert_called_once()
+
+    def test_plan_must_match_subject_of_first_key(self):
+        planner = Mock(return_value={
+            "family": "performance", "subject": "api",
+            "keys": ["db:latency", "api:errors"],
+        })
+        result = self.run_investigation(
+            {"api:errors": Mock(return_value=[]), "db:latency": Mock(return_value=[])},
+            planner=planner,
+        )
+        planner.assert_called_once()
+        self.assertEqual(result["probe_keys"], [])
+        self.assertEqual(result["rounds"], 2)
+        self.assertEqual(result["steps"], [
+            {"family": None, "key": key, "method": "fallback", "outcome": "missing"}
+            for key in ("api:errors", "db:latency")
+        ])
 
     def test_fallback_seeks_missing_signals(self):
         keys = ("api:errors", "api:latency", "api:saturation")
@@ -90,6 +115,8 @@ class ActiveInvestigationTests(unittest.TestCase):
         self.assertEqual(result["observations"], [row])
         self.assertEqual(result["probe_keys"], ["api:errors"])
         self.assertEqual(result["rounds"], 3)
+        self.assertEqual([step["outcome"] for step in result["steps"]],
+                         ["success", "failure", "failure"])
         self.assertEqual(result["findings"][0]["level"], "likely")
         self.assertEqual(finding["level"], "confirmed")
 
@@ -106,6 +133,7 @@ class ActiveInvestigationTests(unittest.TestCase):
                 release.set()
         self.assertEqual(result["stop_reason"], "time_budget")
         self.assertEqual(result["probe_keys"], [])
+        self.assertEqual(result["steps"][0]["outcome"], "failure")
         next_probe.assert_not_called()
 
     def test_environment_planner_sends_only_opaque_metadata(self):
@@ -125,12 +153,12 @@ class ActiveInvestigationTests(unittest.TestCase):
         }), patch.dict(sys.modules, {"anthropic": sdk}):
             planner = make_planner_from_environment()
             result = planner({
-                "remaining_keys": ["internal-prod:private-metric"],
+                "remaining_keys": ["internal-prod:private-metric", "core-db:latency_ms"],
                 "remaining_budget": 1,
                 "observations": [self.row("api:errors")],
                 "findings": [{
                     "family": "performance", "subject": "internal-prod",
-                    "level": "suspected", "missing_signals": ["private-metric"],
+                    "level": "suspected", "missing_signals": ["private-metric", "latency_ms"],
                     "explanation": "raw diagnosis",
                 }],
             })
@@ -140,10 +168,13 @@ class ActiveInvestigationTests(unittest.TestCase):
         })
         payload = client.messages.create.call_args.kwargs["messages"][0]["content"]
         self.assertEqual(json.loads(payload), {
-            "catalog": [{"key": "0", "subject": "0", "signal": "0"}],
+            "catalog": [
+                {"key": "0", "subject": "0", "signal": "0"},
+                {"key": "1", "subject": "1", "signal": "latency_ms"},
+            ],
             "findings": [{
                 "family": "performance", "subject": "0", "level": "suspected",
-                "missing_signals": ["0"],
+                "missing_signals": ["0", "latency_ms"],
             }],
             "remaining_budget": 1,
         })

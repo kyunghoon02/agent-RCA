@@ -6,13 +6,18 @@ import json
 import os
 import time
 from collections.abc import Callable, Sequence
-from concurrent.futures import Future
+from concurrent.futures import Future, wait
 from datetime import datetime
 from threading import Thread
 
 _FAMILIES = frozenset({
     "exhaustion", "saturation", "dependency", "regression", "contention",
     "traffic", "availability", "performance",
+})
+_PUBLIC_SIGNALS = frozenset({
+    "utilization", "wait_ms", "queue_depth", "timeout_rate", "error_rate",
+    "latency_ms", "change", "lock_wait_ms", "request_rate", "unavailable",
+    "cpu_throttle", "duration_ms",
 })
 _TIME_BUDGET_SECONDS = 20.0
 
@@ -32,14 +37,15 @@ def _bounded_call(callback, deadline, *args, **kwargs):
 
     # Injected collectors cannot be forcibly canceled. Late results are discarded.
     Thread(target=run, daemon=True).start()
-    try:
-        value = result.result(timeout=max(0, deadline - time.monotonic()))
-    except TimeoutError:
-        result.cancel()
-        raise
+    while not result.done():
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            result.cancel()
+            raise TimeoutError
+        wait((result,), timeout=remaining)
     if time.monotonic() >= deadline:
         raise TimeoutError
-    return value
+    return result.result()
 
 
 def _validated_rows(rows, key, service, start, end):
@@ -64,19 +70,19 @@ def _validated_rows(rows, key, service, start, end):
     return rows
 
 
-def _planned_keys(plan, remaining):
+def _planned_probe(plan, remaining):
     if not isinstance(plan, dict):
-        return []
+        return None
     family, subject, keys = (plan.get(field) for field in ("family", "subject", "keys"))
     if (
         not isinstance(family, str) or family not in _FAMILIES
         or not isinstance(subject, str)
         or not isinstance(keys, list) or not keys
         or not all(isinstance(key, str) and key in remaining for key in keys)
-        or not any(key.partition(":")[0] == subject for key in keys)
+        or keys[0].partition(":")[0] != subject
     ):
-        return []
-    return list(dict.fromkeys(keys))
+        return None
+    return family, keys[0]
 
 
 def _fallback_key(remaining, findings, selected_subject=None):
@@ -124,6 +130,7 @@ def investigate(
     by_id = {}
     findings = []
     probe_keys = []
+    steps = []
     rounds = 0
     had_error = False
     independent_of = None
@@ -133,7 +140,7 @@ def investigate(
         if time.monotonic() >= deadline:
             stop_reason = "time_budget"
             break
-        selected = []
+        selected = None
         if planner is not None and independent_of is None:
             state = {
                 "remaining_keys": list(remaining),
@@ -146,17 +153,22 @@ def investigate(
                 "remaining_budget": max_probes - rounds,
             }
             try:
-                selected = _planned_keys(_bounded_call(planner, deadline, state), remaining)
+                selected = _planned_probe(_bounded_call(planner, deadline, state), remaining)
             except Exception:
+                selected = None
+            if selected is None:
                 planner = None
         if time.monotonic() >= deadline:
             stop_reason = "time_budget"
             break
 
         if selected:
-            key = selected[0]
+            family, key = selected
+            method = "model"
             independent_of = key.partition(":")[0]
         else:
+            family = None
+            method = "fallback"
             key = _fallback_key(remaining, findings, independent_of)
             independent_of = None
         del remaining[key]
@@ -172,9 +184,14 @@ def investigate(
                     raise ValueError("conflicting observations share an evidence ID")
                 batch[evidence_id] = dict(row)
             by_id = batch
-            probe_keys.append(key)
+            outcome = "missing"
+            if rows:
+                probe_keys.append(key)
+                outcome = "success"
         except Exception:
             had_error = True
+            outcome = "failure"
+        steps.append({"family": family, "key": key, "method": method, "outcome": outcome})
 
         try:
             findings = _bounded_call(
@@ -208,12 +225,13 @@ def investigate(
         "observations": list(by_id.values()),
         "probe_keys": probe_keys,
         "rounds": rounds,
+        "steps": steps,
         "stop_reason": stop_reason,
     }
 
 
 def make_planner_from_environment() -> Callable[[dict], dict] | None:
-    """Use Claude Messages with opaque catalog labels and gated confidence only."""
+    """Use Claude Messages with allowlisted signal names and opaque identifiers."""
     if os.environ.get("ACTIVE_INVESTIGATION_MODEL_ENABLED", "").strip().lower() not in {
         "1", "true", "yes", "on",
     } or not os.environ.get("ANTHROPIC_API_KEY", "").strip():
@@ -230,7 +248,8 @@ def make_planner_from_environment() -> Callable[[dict], dict] | None:
         subjects = dict.fromkeys(key.partition(":")[0] for key in keys)
         subject_ids = {subject: str(index) for index, subject in enumerate(subjects)}
         signal_ids = {
-            signal: str(index) for index, signal in enumerate(
+            signal: signal if signal in _PUBLIC_SIGNALS else str(index)
+            for index, signal in enumerate(
                 dict.fromkeys(key.partition(":")[2] for key in keys)
             )
         }
@@ -255,7 +274,9 @@ def make_planner_from_environment() -> Callable[[dict], dict] | None:
                 model=model,
                 max_tokens=256,
                 system=(
-                    "Select the next read-only incident probes. Identifiers are opaque. "
+                    "Select the next read-only incident probes. Key and subject IDs "
+                    "and numeric signal IDs are opaque. The first key must belong to "
+                    "the selected subject. "
                     "Prefer missing evidence and independent counterevidence. Return only a "
                     "JSON object with family, subject, and keys (an array of catalog key strings). "
                     f"Allowed families: {', '.join(sorted(_FAMILIES))}."
