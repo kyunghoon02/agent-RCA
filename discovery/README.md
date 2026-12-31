@@ -36,6 +36,26 @@ the backend is across an untrusted network. Set the Collector's resource
 attributes to the intended scope, especially when one Collector handles multiple
 environments.
 
+## Estimating request latency
+
+Enable `DISCOVERY_CRITICAL_PATH_ENABLED=1` on the collector after upgrading
+the backend to accept `critical_paths`. Leave it unset to send only API and
+dependency counts. Sampling affects the detailed paths only.
+
+For each sampled request, the collector attributes each interval to one
+operation. A nested operation takes that time out of its parent. When siblings
+overlap, the one finishing last gets the overlap. For example, if two calls
+start together and finish after 40 ms and 70 ms, they account for 70 ms in
+total. This estimates the synchronous path from span timing. It cannot tell
+which result the application actually waited for. Instrument pool acquisition
+and query execution separately to distinguish connection waits from SQL time.
+
+Errors take priority, followed by requests lasting at least 500 ms. As the
+in-memory span count grows, fewer ordinary traces qualify. A batch contains
+at most 32 paths with up to 32 contributions each. Traces over 128 spans
+fall back to the root duration and are marked `incomplete`. Late spans do not
+revise published estimates. Use unsampled request metrics for SLO calculations.
+
 ## Monitoring
 
 `GET /healthz` checks that the receiver responds. It does not verify backend delivery.
