@@ -88,6 +88,8 @@ export interface CrossServiceInvestigation {
     onset: string | null;
     role: string;
     status?: InvestigationStatus;
+    stop_reason?: InvestigationStopReason;
+    memory_guidance?: MemoryGuidance;
     ranking?: ServiceRanking;
     differential?: RequestDifferential;
     findings: InvestigationFinding[];
@@ -97,12 +99,28 @@ export interface CrossServiceInvestigation {
   relations: { source: string; target: string; reason: string }[];
 }
 
+const investigationStopReasons = [
+  "time_budget", "cost_budget", "probe_budget", "result_missing", "investigation_error", "probes_exhausted",
+] as const;
+
+export type InvestigationStopReason = (typeof investigationStopReasons)[number];
+
+export function isInvestigationStopReason(value: unknown): value is InvestigationStopReason {
+  return investigationStopReasons.some((reason) => reason === value);
+}
+
 const memoryGuidanceStatuses = ["matched", "no_match", "review", "unavailable", "shadow"] as const;
 const memoryGuidanceKeyFields = ["suggested_keys", "used_keys", "countercheck_keys", "missing_keys"] as const;
 
 export type MemoryGuidance = {
   status: (typeof memoryGuidanceStatuses)[number];
 } & Record<(typeof memoryGuidanceKeyFields)[number], string[]>;
+
+export function sameMemoryGuidance(left: MemoryGuidance, right: MemoryGuidance): boolean {
+  return left.status === right.status && memoryGuidanceKeyFields.every((field) =>
+    left[field].length === right[field].length && left[field].every((key, index) => key === right[field][index]),
+  );
+}
 
 export function isMemoryGuidance(value: unknown): value is MemoryGuidance {
   if (!value || typeof value !== "object" || !("status" in value)) return false;
@@ -120,6 +138,7 @@ export interface InvestigationResponse {
   status?: InvestigationStatus;
   investigation: {
     memory_guidance?: MemoryGuidance;
+    stop_reason?: InvestigationStopReason;
     findings: InvestigationFinding[];
     observations: InvestigationObservation[];
     cross_service?: CrossServiceInvestigation;

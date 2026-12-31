@@ -266,6 +266,7 @@ export function IncidentDetailView({ incidentId }: { incidentId: string }) {
       {investigation.data?.incident_id === incidentId &&
         (investigation.data.investigation || (complete && investigation.data.status)) && (
         <InvestigationPanel
+          key={incidentId}
           language={language}
           result={investigation.data.investigation}
           status={investigation.data.status}

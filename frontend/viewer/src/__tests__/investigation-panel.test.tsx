@@ -1,7 +1,7 @@
 import { fireEvent, render, screen, within } from "@testing-library/react";
 
 import { InvestigationPanel } from "@/components/incident-detail/investigation-panel";
-import type { InvestigationObservation, MemoryGuidance } from "@/lib/investigation";
+import type { InvestigationObservation, InvestigationStopReason, MemoryGuidance } from "@/lib/investigation";
 
 const memoryGuidance: MemoryGuidance = {
   status: "matched",
@@ -65,6 +65,68 @@ it("preserves investigation content when optional guidance is malformed", () => 
 
   expect(screen.getByText("Service investigated")).toBeVisible();
   expect(screen.queryByRole("heading", { name: "Investigation memory" })).toBeNull();
+});
+
+it("shows a stop-only response with the next action in English", () => {
+  render(<InvestigationPanel
+    result={{ findings: [], observations: [], stop_reason: "probe_budget" }}
+    evidenceIds={[]}
+    onFocusEvidence={vi.fn()}
+    stale={false}
+  />);
+
+  expect(screen.getByText("Probe limit reached")).toBeVisible();
+  expect(screen.getByText(/Check the highest-priority remaining signals first/)).toHaveAttribute("lang", "en");
+});
+
+it("scopes guidance and stop reasons to the selected service and suppresses original duplicates", () => {
+  const service = {
+    original_rank: null, rank: null, onset: null, role: "",
+    findings: [], observations: [], code_correlations: [],
+  };
+  render(<InvestigationPanel
+    result={{
+      findings: [], observations: [],
+      selection: { service: "checkout", entrypoint: "checkout", reason: "entrypoint" },
+      memory_guidance: memoryGuidance,
+      stop_reason: "time_budget",
+      cross_service: {
+        services: [
+          { ...service, service: "checkout", memory_guidance: { ...memoryGuidance }, stop_reason: "time_budget" },
+          {
+            ...service, service: "cart", stop_reason: "cost_budget",
+            memory_guidance: { ...memoryGuidance, suggested_keys: ["cart.errors"] },
+          },
+          {
+            ...service, service: "billing",
+            stop_reason: "constructor" as InvestigationStopReason,
+            memory_guidance: { ...memoryGuidance, missing_keys: [123] } as unknown as MemoryGuidance,
+          },
+        ],
+        relations: [],
+      },
+    }}
+    evidenceIds={[]}
+    onFocusEvidence={vi.fn()}
+    stale={false}
+    language="ko"
+  />);
+
+  const picker = screen.getByRole("combobox", { name: "조사 세부 정보를 볼 서비스" });
+  expect(picker).toHaveValue("checkout");
+  expect(screen.getAllByRole("heading", { name: "조사 메모리" })).toHaveLength(1);
+  expect(screen.getAllByText("시간 한도 도달")).toHaveLength(1);
+  expect(screen.queryByText("cart.errors")).toBeNull();
+
+  fireEvent.change(picker, { target: { value: "cart" } });
+  const cart = screen.getByText("cart", { selector: "span" }).closest("li")!;
+  expect(within(cart).getByText("cart.errors")).toBeVisible();
+  expect(within(cart).getByText("비용 한도 도달")).toBeVisible();
+
+  fireEvent.change(picker, { target: { value: "billing" } });
+  expect(screen.queryByText("cart.errors")).toBeNull();
+  expect(screen.queryByText("비용 한도 도달")).toBeNull();
+  expect(screen.getAllByRole("heading", { name: "조사 메모리" })).toHaveLength(1);
 });
 
 it("shows tied and independent candidates, with evidence scoped to each service", () => {
