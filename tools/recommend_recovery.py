@@ -21,13 +21,27 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("incident_id")
     parser.add_argument("--limit", type=int, default=10)
+    parser.add_argument(
+        "--recent-days", type=int,
+        help="rank using incidents in this many days before the evidence cutoff",
+    )
+    parser.add_argument(
+        "--architecture-changed-at",
+        help="rank using incidents since this architecture change (RFC3339 with timezone)",
+    )
     arguments = parser.parse_args(argv)
     load_dotenv(Path(__file__).resolve().parents[1] / ".env")
     try:
         connect = connection_factory_from_environment(
             os.environ, application_name="agent-rca-recovery-advice"
         )
-        result = recommend_recovery(connect, arguments.incident_id, limit=arguments.limit)
+        result = recommend_recovery(
+            connect,
+            arguments.incident_id,
+            limit=arguments.limit,
+            recent_days=arguments.recent_days,
+            architecture_changed_at=arguments.architecture_changed_at,
+        )
     except ContractViolation as error:
         print(f"error: {error}", file=sys.stderr)
         return 1
