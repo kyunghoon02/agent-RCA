@@ -23,6 +23,10 @@ MAX_HTTP_REQUESTS = MAX_TRACES + 2
 _HTTP_CODES = ("http.response.status_code", "http.status_code")
 _STATUS_CODES = {"STATUS_CODE_UNSET": 0, "STATUS_CODE_OK": 1, "STATUS_CODE_ERROR": 2}
 _SERVER = (2, "SPAN_KIND_SERVER")
+_CLIENT = (3, "SPAN_KIND_CLIENT")
+_RESOURCE_SEGMENTS = {"service.version", "cloud.region"}
+_SPAN_SEGMENTS = {"db.system", "db.system.name", "db.instance.id", "db.instance",
+                  "peer.service", "service.peer.name"}
 
 
 @dataclass(frozen=True)
@@ -35,6 +39,34 @@ class _Span:
     route: str | None = None
     outcome: str | None = None
     cache_hit: bool | None = None
+    segments: dict | None = None
+    db_call: bool = False
+    db_call_count: int | None = None
+
+
+def _segment_attributes(raw, keys):
+    # Optional telemetry must not invalidate the existing differential sample.
+    try:
+        attrs = _attributes(raw, keys)
+    except ValueError:
+        return {}
+    values = {}
+    for key, attr in attrs.items():
+        value = attr.get("stringValue")
+        if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,47}", value):
+            values[key] = value
+    return values
+
+
+def _reported_db_calls(raw):
+    try:
+        attributes = _attributes(raw, {"db.call_count"})
+    except ValueError:
+        return None
+    count = attributes.get("db.call_count", {}).get("intValue")
+    if isinstance(count, str) and re.fullmatch(r"[0-9]{1,19}", count):
+        count = int(count)
+    return min(count, 8) if type(count) is int and 0 <= count < 2**63 else None
 
 
 def _attributes(raw: object, keys: set[str]) -> dict:
@@ -83,7 +115,7 @@ def _span_status(span: dict, attrs: dict) -> tuple[bool | None, str | None]:
     return (error if status or code else None), outcome
 
 
-def _read_spans(payload, trace_id, scope, services, routes, entrypoint):
+def _read_spans(payload, trace_id, scope, services, routes, entrypoint, segments_enabled):
     spans = {}
     foreign = False
     for item in _list(payload.get("batches", payload.get("resourceSpans", []))):
@@ -98,6 +130,9 @@ def _read_spans(payload, trace_id, scope, services, routes, entrypoint):
         if resource_scope != scope or not isinstance(service, str) or service not in services:
             foreign = True
             continue
+        resource_segments = _segment_attributes(
+            resource.get("attributes", []), _RESOURCE_SEGMENTS,
+        ) if segments_enabled else {}
         for group in _list(batch.get("scopeSpans")):
             for raw in _list(_dict(group).get("spans")):
                 span = _dict(raw)
@@ -121,8 +156,29 @@ def _read_spans(payload, trace_id, scope, services, routes, entrypoint):
                 ):
                     route = routes.get(template)
                 hit = attrs.get("cache.hit", {}).get("boolValue")
+                segments = {}
+                db_call = False
+                db_call_count = None
+                if segments_enabled and route is not None:
+                    segments = {
+                        "version": resource_segments.get("service.version"),
+                        "region": resource_segments.get("cloud.region"),
+                    }
+                    db_call_count = _reported_db_calls(span.get("attributes", []))
+                if segments_enabled and kind in _CLIENT:
+                    optional = _segment_attributes(span.get("attributes", []), _SPAN_SEGMENTS)
+                    db_call = bool(optional.get("db.system.name") or optional.get("db.system"))
+                    if db_call:
+                        segments["datastore_instance"] = optional.get(
+                            "db.instance.id", optional.get("db.instance"),
+                        )
+                    else:
+                        segments["external_dependency"] = optional.get(
+                            "service.peer.name", optional.get("peer.service"),
+                        )
                 spans[span_id] = _Span(service, parent, start, end, error, route, outcome,
-                                       hit if type(hit) is bool else None)
+                                       hit if type(hit) is bool else None, segments, db_call,
+                                       db_call_count)
     return spans, foreign
 
 
@@ -138,8 +194,11 @@ def _self_ns(span: _Span, children: list[_Span]) -> int:
     return span.end - span.start - covered
 
 
-def _sample(payload, trace_id, scope, services, routes, entrypoint, first, last, expected):
-    spans, foreign = _read_spans(payload, trace_id, scope, services, routes, entrypoint)
+def _sample(payload, trace_id, scope, services, routes, entrypoint, first, last, expected,
+            segment_categories=None):
+    spans, foreign = _read_spans(
+        payload, trace_id, scope, services, routes, entrypoint, segment_categories is not None,
+    )
     entries = [(key, span) for key, span in spans.items() if span.route is not None]
     if len(entries) != 1:
         return None
@@ -169,8 +228,44 @@ def _sample(payload, trace_id, scope, services, routes, entrypoint, first, last,
         result.append(row)
         pending.extend((child, span_id) for child in reversed(children[key]))
     topology_complete = not foreign and not root.parent and len(seen) == len(spans)
-    return {"outcome": expected, "route": root.route, "duration_ms": (root.end - root.start) / 1e6,
-            "spans": result, "topology_complete": topology_complete}
+    sample = {"outcome": expected, "route": root.route, "duration_ms": (root.end - root.start) / 1e6,
+              "spans": result, "topology_complete": topology_complete}
+    if segment_categories is not None:
+        sample["segments"] = _request_segments(
+            root, [spans[key] for key in seen], topology_complete, segment_categories,
+        )
+    return sample
+
+
+def _request_segments(root, spans, topology_complete, categories):
+    values = dict(root.segments)
+    if root.cache_hit is not None:
+        values["cache_hit"] = root.cache_hit
+    if topology_complete:
+        hits = {span.cache_hit for span in spans if span.cache_hit is not None}
+        if len(hits) == 1:
+            values["cache_hit"] = hits.pop()
+        elif hits:
+            values.pop("cache_hit", None)
+        calls = [span for span in spans if span.db_call]
+        if calls:
+            values["db_call_count"] = min(len(calls), 8)
+        for dimension in ("datastore_instance", "external_dependency"):
+            labels = {span.segments[dimension] for span in spans if dimension in span.segments}
+            if len(labels) == 1 and None not in labels:
+                values[dimension] = labels.pop()
+    if root.db_call_count is not None:
+        values["db_call_count"] = root.db_call_count
+    result = {}
+    for dimension, value in values.items():
+        if isinstance(value, str):
+            aliases = categories[dimension]
+            if value not in aliases and len(aliases) < MAX_TRACES:
+                aliases[value] = f"group-{len(aliases) + 1}"
+            value = aliases.get(value)
+        if value is not None:
+            result[dimension] = value
+    return result
 
 
 class _CountingTransport(BoundedJSONTransport):
@@ -188,9 +283,7 @@ def _collect(config, entrypoint, services, start, end, result, transport):
         result["status"] = "unavailable"
         return
     threshold = settings.get("latency_threshold_ms")
-    if threshold is not None and (
-        type(threshold) not in (int, float) or not 0 <= threshold < 2**63 / 1e6
-    ):
+    if threshold is not None and not _valid_threshold(threshold):
         return
     limit = settings.get("max_traces", MAX_TRACES)
     if type(limit) is not int or not 2 <= limit <= MAX_TRACES:
@@ -222,22 +315,34 @@ def _collect(config, entrypoint, services, start, end, result, transport):
     batch.transport = transport
     bounds = {"start": first // _NS, "end": (last + _NS - 1) // _NS}
     constraints = [f"resource.{key} = {json.dumps(value)}" for key, value in batch.resources.items()]
-    route_filter = " || ".join(f"span.http.route = {json.dumps(route, ensure_ascii=False)}"
-                               for route in routes)
-    constraints.extend(["span:kind = server", f"({route_filter})"])
+    route_filters = {
+        alias: f"span.http.route = {json.dumps(route, ensure_ascii=False)}"
+        for route, alias in routes.items()
+    }
+    constraints.append("span:kind = server")
     failed = " || ".join(["span:status = error", *(f"span.{key} >= 400" for key in _HTTP_CODES)])
     succeeded = " || ".join([
         "span:status = ok",
         *(f"(span.{key} >= 200 && span.{key} < 400)" for key in _HTTP_CODES),
     ])
     queries = (("error", failed), ("ok", succeeded))
-    if threshold:
-        duration = f"{ceil(Decimal(str(threshold)) * 1_000_000)}ns"
+    baselines = settings.get("_resolved_baselines")
+    baselines = baselines if isinstance(baselines, dict) else {}
+    thresholds = {}
+    for route in route_filters:
+        baseline = baselines.get(route)
+        resolved = baseline.get("latency_threshold_ms") if isinstance(baseline, dict) else None
+        effective = resolved if _valid_threshold(resolved) and resolved else threshold
+        if effective:
+            thresholds[route] = effective
+    if thresholds:
         normal = f"({succeeded}) && span:status != error"
-        queries = (
-            ("fast", f"{normal} && span:duration < {duration}"),
-            ("slow", f"{normal} && span:duration >= {duration}"),
+        queries = tuple(
+            (cohort, f"{normal} && ({_latency_filter(route_filters, thresholds, operator)})")
+            for cohort, operator in (("fast", "<"), ("slow", ">="))
         )
+    else:
+        constraints.append("(" + " || ".join(route_filters.values()) + ")")
     deadline = time.monotonic() + _PROVIDER_TIMEOUT
     expected = {}
     duplicates = set()
@@ -260,6 +365,10 @@ def _collect(config, entrypoint, services, start, end, result, transport):
                 expected[trace_id] = cohort
 
     samples = []
+    segments = settings.get("segments")
+    segment_categories = (
+        defaultdict(dict) if isinstance(segments, dict) and segments.get("enabled") is True else None
+    )
     cohorts = defaultdict(lambda: defaultdict(int))
     for trace_id, cohort in expected.items():
         if trace_id in duplicates:
@@ -268,16 +377,18 @@ def _collect(config, entrypoint, services, start, end, result, transport):
             payload = batch.get("tempo", f"/api/traces/{trace_id}", deadline, **bounds)
         except ProviderNotFound:
             continue
-        outcome = "ok" if threshold else cohort
+        outcome = "ok" if thresholds else cohort
         try:
             sample = _sample(payload, trace_id, scope, services, routes, entrypoint,
-                             first, last, outcome)
+                             first, last, outcome, segment_categories)
         except ValueError:
             continue
         if sample is None:
             continue
-        if threshold and (sample["duration_ms"] >= threshold) != (cohort == "slow"):
-            continue
+        if thresholds:
+            effective = thresholds.get(sample["route"])
+            if effective is None or (sample["duration_ms"] >= effective) != (cohort == "slow"):
+                continue
         cohorts[sample["route"]][cohort] += 1
         samples.append(sample)
     if time.monotonic() >= deadline:
@@ -286,6 +397,18 @@ def _collect(config, entrypoint, services, start, end, result, transport):
     result["status"] = "success" if any(
         len(counts) == 2 and min(counts.values()) >= 5 for counts in cohorts.values()
     ) else "insufficient"
+
+
+def _valid_threshold(value):
+    return type(value) in (int, float) and 0 <= value < 2**63 / 1e6
+
+
+def _latency_filter(route_filters, thresholds, operator):
+    return " || ".join(
+        f"({route_filters[route]} && span:duration {operator} "
+        f"{ceil(Decimal(str(threshold)) * 1_000_000)}ns)"
+        for route, threshold in thresholds.items()
+    )
 
 
 def collect_request_batch(
@@ -300,6 +423,12 @@ def collect_request_batch(
     when a paired route has at least five requests per arm. Individual service
     coverage is determined by compare_requests. Missing or invalid traces are
     skipped. Provider failures discard the batch and retain the attempt count.
+
+    Resolved per-route thresholds override the fixed threshold for their route
+    aliases. Latency searches include only routes with a positive threshold.
+    Optional segments retain batch-local category numbers, typed cache hits,
+    and capped DB call counts. A request-level db.call_count, when present, is
+    preferred to counting instrumented DB client spans on a complete trace.
     """
     result = {"requests": [], "status": "invalid_config", "http_requests": 0}
     transport = _CountingTransport(max_response_bytes=512 * 1024)
