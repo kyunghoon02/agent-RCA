@@ -100,6 +100,32 @@ Anthropic을 선택한 경우 실행할 셸에서 `ANTHROPIC_API_KEY`를 제공�
   연결을 해제해도 이미 실행 중인 앱과 수신기는 그대로 남는다. 앱을 원래 명령으로 다시 실행하고
   해당 프로젝트의 `discovery`와 `discovery-api` 컨테이너를 정리한다.
 
+### 앱을 수정하지 않고 계측 준비하기
+
+`init`을 마친 뒤 앱 디렉터리를 지정한다. 아래의 `../checkout`은 실제 앱 경로로 바꾼다.
+Windows에서는 `./agent-rca` 대신 `.\agent-rca.cmd`를 쓴다.
+
+```sh
+./agent-rca instrument plan --app-dir ../checkout --otel --postgres
+./agent-rca instrument apply --app-dir ../checkout --otel --postgres --approve
+./agent-rca instrument status
+```
+
+필요한 항목만 선택한다. `plan`은 파일을 쓰지 않는다. `apply`는 전용 프로젝트 디렉터리 아래
+`instrumentation/`에 실행 도우미와 설정 예시를 만든다. 원본 소스, 패키지 목록, 기존 배포 설정은
+건드리지 않는다. 앱 실행과 재시작, Prometheus 설정 반영은 별도 작업이다.
+
+- Java는 `--java-agent`로 검토한 로컬 JAR을 지정할 수 있다. Python과 Node는 안내에 따라
+  계측 의존성을 준비한다. .NET은 프로파일러 환경을 준비하고 Go와 Rust는 SDK 안내를 따른다.
+- 이미 `connect otel`로 만든 로컬 수신기를 사용하려면 실행 도우미에 `--use-project-otel`을
+  지정한다. 예를 들어 Python 계측 환경을 준비한 뒤 기존 실행을 대체할 때만
+  `python .agent-rca/instrumentation/launch.py --use-project-otel -- python app.py`를 실행한다.
+  계측 토큰을 로그나 명령줄에 붙이지 않는다.
+- `--postgres`는 로컬 exporter 실행 도우미와 스크레이프 예시를 만든다. 모니터링 전용 계정과
+  exporter 실행 파일은 별도로 준비한다. DB 지표만으로 앱 내부 풀 대기를 측정할 수는 없다.
+- 해제할 때는 실행 중인 도우미와 별도 exporter를 중지하고 앱을 기존 명령으로 실행한다.
+  `./agent-rca instrument remove --approve`는 관리 파일을 검사하고 사용자 변경이 있으면 중단한다.
+
 ### 명령 인자로 초기화하기
 
 기존 자동화에서는 `init --non-interactive`로 질문을 건너뛴다. 여러 설정을 한 번에 적용하려면
@@ -359,6 +385,33 @@ Neo4j를 쓰던 이전 구성에서 올릴 때는 `docker compose up --detach --
 3. Compose의 `.env`에 `ACTIVE_INVESTIGATION_CONFIG`로 호스트의 JSON 절대 경로를 지정하고
    `PROMETHEUS_URL`에 워커에서 접근 가능한 주소를 넣는다. 기본 수집용 `PROMETHEUS_BASE_URL`과
    별도 설정이다. Compose를 다시 적용한다.
+
+단일 범위 전용 CLI 프로젝트에서는 다음 명령으로 조사 설정을 관리할 수 있다.
+이미 수집 중인 조사 지표가 있어야 한다. 수집할 지표를 직접 지정하려면
+`--catalog`로 해당 서비스의 조회 설정 JSON을 제공한다.
+
+```sh
+./agent-rca connect investigation --discovery --memory-mode shadow --preview
+./agent-rca connect investigation --discovery --memory-mode shadow --yes
+./agent-rca doctor
+```
+
+미리보기에서 범위와 서비스를 확인한다. CLI 설정은 `single_scope`를 활성화하므로
+여러 환경의 알림을 받는 워커에는 위의 수동 설정을 사용한다. `doctor`의 `verified`는 호스트에서
+두 구간의 샘플을 조회했다는 뜻이다. 워커 연결과 실제 장애 판정은 별도로 확인한다.
+연결을 해제하려면 `./agent-rca disconnect investigation`을 사용한다.
+실행 중인 구성의 변경은 운영자가 `./agent-rca start`로 반영한다.
+
+`ACTIVE_INVESTIGATION_MEMORY_MODE`는 추가 조사에서 과거 사례를 쓰는 방식을 정한다.
+
+- `off`는 기본값으로 기존 조사 순서를 유지한다.
+- `shadow`는 기존 조사를 유지하면서 검토된 사례의 추천 검사만 기록한다.
+- `guided`는 후속 조사가 설정된 경우 최초 보고에서 과거 사례를 빼고, 복구가 검증된 승인 사례에서
+  지지 또는 반증에 쓰인 검사 중 현재 서비스에서 허용된 항목만 가져온다. 정보 이득과 비용이
+  같은 후보의 순서를 정할 때 참고한다. 판정에는 이번 장애에서 얻은 관측만 사용한다.
+
+Viewer의 조사 상세와 MCP의 `get_incident_investigation`에서 추천 검사, 실제 사용한 검사,
+반증 검사와 관측 누락을 구분할 수 있다. 누락은 정상 관측으로 간주하지 않는다.
 
 워커는 장애 구간과 그 시작 90초 전에 끝나는 같은 길이의 구간에서 기본적으로 최댓값을 비교한다.
 기본 조사 한도는 8개 항목과 20초다. 같은 범위·서비스·증상의 승인된 과거 장애에서
