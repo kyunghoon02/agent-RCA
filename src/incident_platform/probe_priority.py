@@ -115,7 +115,7 @@ class ProbePriority:
         reliability = self.learned.signal_reliability.get(key.partition(":")[2], 1)
         return Fraction(self.learned.weights.get(key, 1) * (1 + family_delta) * reliability)
 
-    def rank(self, keys, directions):
+    def rank(self, keys, directions, *, memory_order=None):
         weights = [1 / len(self.candidates)] * len(self.candidates)
         for key, direction in directions.items():
             if key not in self.modeled_keys or direction not in _DIRECTIONS:
@@ -136,10 +136,12 @@ class ProbePriority:
                             for probabilities in zip(*outcomes)]
                 conditional = fsum(weight * _entropy(probs) for weight, probs in zip(weights, outcomes))
                 gain = max(0.0, _entropy(marginal) - conditional)
-            history_weight = 1.25 if key in self.historical else 1.0
-            learned_weight = self._learned_weight(key, weights)
+            history_weight = 1.25 if memory_order is None and key in self.historical else 1.0
+            learned_weight = self._learned_weight(key, weights) if memory_order is None else 1
             scores[key] = (Fraction(gain * history_weight) * learned_weight / self.cost(key),
                            Fraction(history_weight) * learned_weight / self.cost(key))
+            if memory_order is not None:
+                scores[key] += (-memory_order.get(key, len(memory_order)),)
             details[key] = {
                 "expected_information_gain_bits": gain,
                 "history_weight": history_weight,

@@ -13,7 +13,7 @@ from datetime import datetime
 from threading import Thread
 from typing import TYPE_CHECKING
 
-from .hypothesis_discrimination import choose_discriminating_probe
+from .hypothesis_discrimination import choose_discriminating_probe, is_independent_probe
 from .model_crosscheck import HypothesisCrosscheck
 from .probe_priority import ProbePriority
 
@@ -167,6 +167,7 @@ def investigate(
     priority_config: dict | None = None,
     priority_cost_shares: int = 1,
     learned_priority: LearnedPriority | None = None,
+    memory_keys: Sequence[str] | None = None,
 ) -> dict:
     """Collect scoped evidence and optionally rank probes by estimated information gain.
 
@@ -185,6 +186,11 @@ def investigate(
     selected for exploration from a mixed affordable catalog. Set it to 0 to
     disable this preference. Failed and empty attempts still consume cost.
     Concurrent services each receive one equal share of the incident cost cap.
+    Passing memory_keys enables guided scheduling, even for an empty sequence.
+    Reviewed keys can order equally ranked fallback probes. Model plans and
+    current evidence still determine checks and findings.
+    Guidance lists the catalog matches, suggested probes selected as ordinary
+    fallback, attempted counterchecks, and attempts without usable observations.
     """
     if start.utcoffset() is None or end.utcoffset() is None or start > end:
         raise ValueError("investigation requires an ordered timezone-aware window")
@@ -202,8 +208,24 @@ def investigate(
         if key.partition(":")[0] and key.partition(":")[2]
     }
     remaining = dict.fromkeys([key for key in prior_keys if key in catalog] + sorted(catalog))
+    memory_order = None
+    guidance = None
+    if memory_keys is not None:
+        suggested = list(dict.fromkeys(
+            key for key in memory_keys if isinstance(key, str) and key in catalog
+        ))
+        memory_order = {key: index for index, key in enumerate(suggested)}
+        guidance = {
+            "status": "matched" if suggested else "no_match",
+            "suggested_keys": suggested,
+            "used_keys": [],
+            "countercheck_keys": [],
+            "missing_keys": [],
+        }
     priority = (
-        ProbePriority(remaining, prior_keys, priority_config, learned_priority)
+        ProbePriority(remaining, prior_keys, {"max_exploration_probes": 0, **(priority_config or {})})
+        if guidance is not None
+        else ProbePriority(remaining, prior_keys, priority_config, learned_priority)
         if priority_config is not None and priority_config.get("enabled") is True
         else None
     )
@@ -232,7 +254,10 @@ def investigate(
         eligible = remaining
         ranking = {}
         if priority is not None:
-            ranking = priority.rank(remaining, _direction_hints(by_id.values()))
+            ranking = priority.rank(
+                remaining, _direction_hints(by_id.values()),
+                memory_order={} if guidance is not None else None,
+            )
             eligible = {key: None for key in ranking if priority.affordable((key,))}
             if not eligible:
                 stop_reason = "cost_budget"
@@ -296,6 +321,7 @@ def investigate(
             break
 
         discriminator = None
+        guided_countercheck = False
         crosscheck_key = (
             crosscheck.next_probe(eligible, findings)
             if crosscheck is not None and not pending_checks else None
@@ -319,8 +345,23 @@ def investigate(
         else:
             family = None
             method = "fallback"
+            if guidance is not None:
+                ranked = priority.rank(eligible, _direction_hints(by_id.values()),
+                                       memory_order=memory_order)
+                eligible = dict.fromkeys(ranked)
+                if guidance["used_keys"] and not guidance["countercheck_keys"]:
+                    reference = guidance["used_keys"][0]
+                    alternatives = {key: None for key in ranking
+                                    if key in eligible and is_independent_probe(key, reference)}
+                    if alternatives and (
+                        max_probes - rounds == 1
+                        or not priority.affordable((next(iter(eligible)), min(alternatives, key=priority.cost)))
+                    ):
+                        eligible = alternatives
+                        guided_countercheck = True
             discriminator = choose_discriminating_probe(
                 eligible, findings, signal_hints or {}, independent_of,
+                guided=guidance is not None,
             )
             if discriminator is not None:
                 key = discriminator.key
@@ -340,6 +381,14 @@ def investigate(
                     reason = ("information_gain_per_cost"
                               if ranking[key]["expected_information_gain_bits"] > 0
                               else "history_and_cost")
+            if guidance is not None:
+                if guided_countercheck:
+                    reason = "guided_countercheck"
+                if (guided_countercheck or discriminator is not None
+                        or (independent_of is not None and key.partition(":")[0] != independent_of)):
+                    guidance["countercheck_keys"].append(key)
+                elif key in memory_order:
+                    guidance["used_keys"].append(key)
             independent_of = None
         del remaining[key]
         rounds += 1
@@ -374,6 +423,14 @@ def investigate(
         if crosscheck_key is not None:
             step["decision_reason"] = reason
             crosscheck.record_check(key, new_ids)
+        if guidance is not None:
+            if crosscheck_key is not None or (family == "open" and any(
+                check["key"] == key and check["role"] == "refute"
+                for check in proposals[-1]["checks"]
+            )):
+                guidance["countercheck_keys"].append(key)
+            if outcome != "success":
+                guidance["missing_keys"].append(key)
         if priority is not None:
             step.update(ranking[key], decision_reason=reason,
                         measured_probe_elapsed_seconds=time.monotonic() - started)
@@ -445,6 +502,8 @@ def investigate(
     }
     if priority is not None:
         result["measurement"] = {"incident_started_at": start.isoformat()}
+    if guidance is not None:
+        result["memory_guidance"] = guidance
     if crosscheck_result is not None:
         result["model_crosscheck"] = crosscheck_result
     if priority is not None and learned_priority is not None:

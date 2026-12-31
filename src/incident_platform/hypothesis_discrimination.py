@@ -29,7 +29,21 @@ class DiscriminatingProbe:
     rationale: dict
 
 
-def choose_discriminating_probe(eligible, findings, signal_hints, independent_of=None):
+def is_independent_probe(key, reference):
+    """Recognize a different subject or a different mechanism on the same subject."""
+    subject, _, signal = key.partition(":")
+    reference_subject, _, reference_signal = reference.partition(":")
+    signature = _SIGNATURES.get(signal)
+    reference_signature = _SIGNATURES.get(reference_signal)
+    return subject != reference_subject or (
+        signature is not None and signature[1] > 0
+        and (reference_signature is None or signature[0] != reference_signature[0])
+    )
+
+
+def choose_discriminating_probe(
+    eligible, findings, signal_hints, independent_of=None, *, guided=False,
+):
     """Compare unread signatures against evidence assessed by the gate.
 
     An eligible probe can test a rival or check a gap in a contested finding.
@@ -57,7 +71,7 @@ def choose_discriminating_probe(eligible, findings, signal_hints, independent_of
         if independent_of is not None and subject == independent_of:
             continue
         checks = [
-            ((1, 0), "resolve_conflicting_evidence", family, finding)
+            ((3 if guided else 1, 0), "resolve_conflicting_evidence", family, finding)
             for (owner, family), finding in supported.items()
             if owner == subject and finding.get("counter_ids")
             and signal in finding.get("missing_signals", ())
