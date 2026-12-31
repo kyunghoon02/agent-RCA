@@ -1,6 +1,7 @@
 export interface InvestigationFinding {
   family: string;
   subject: string;
+  title?: string;
   level: "confirmed" | "highly_likely" | "likely" | "suspected" | "unknown" | "rejected";
   role: "direct" | "upstream";
   support_ids: string[];
@@ -25,5 +26,10 @@ export interface InvestigationResponse {
   investigation: {
     findings: InvestigationFinding[];
     observations: InvestigationObservation[];
+    selection?: {
+      service: string;
+      entrypoint: string;
+      reason: "unique_leader" | "entrypoint";
+    };
   } | null;
 }

@@ -39,11 +39,18 @@ def investigation_payload(incident_id: str, result: dict | None) -> dict:
         findings = []
         for row in _rows(result, "findings"):
             level, role = row.get("level"), row.get("role")
+            family = _text(row.get("family"))
+            title = _text(row.get("title"))
+            if family == "open":
+                role = "upstream"
+                if level in ("confirmed", "highly_likely"):
+                    level = "likely"
             if role not in ("direct", "upstream"):
                 continue
             findings.append({
                 **{field: _text(row.get(field)) for field in _FINDING_TEXT},
                 **{field: _text_list(row.get(field)) for field in _FINDING_LISTS},
+                **({"title": title} if family == "open" and title.strip() else {}),
                 "level": level if level in _LEVELS else "unknown",
                 "role": role,
             })
@@ -58,6 +65,15 @@ def investigation_payload(incident_id: str, result: dict | None) -> dict:
                 "baseline": _measurement(row.get("baseline")),
             })
         investigation = {"findings": findings, "observations": observations}
+        selection = result.get("selection")
+        if isinstance(selection, Mapping):
+            service = _text(selection.get("service"))
+            entrypoint = _text(selection.get("entrypoint"))
+            reason = _text(selection.get("reason"))
+            if service.strip() and entrypoint.strip() and reason in ("unique_leader", "entrypoint"):
+                investigation["selection"] = {
+                    "service": service, "entrypoint": entrypoint, "reason": reason,
+                }
 
     return {
         "schema_version": "1.0.0",
