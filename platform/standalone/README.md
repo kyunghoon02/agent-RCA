@@ -367,6 +367,31 @@ MCP에서는 이 기록을 변경할 수 없다.
 아래 후보가 원인으로 확인됐을 때 인접한 한 쌍의 순위를 한 번 바꾼다. 동점은 유지한다.
 보고서에서 기존 순위와 보정 근거를 확인할 수 있다. 원인 확정에 필요한 증거 기준은 그대로다.
 
+## 장애 전파와 배포 이력 확인
+
+SLI 보고서에 `sli_assessment.propagation`이 있으면 호출 방향과 증상이 시작된 순서를
+함께 확인한다. 예를 들어 주문 서비스가 결제 서비스를 호출하고 결제 쪽에서 90초 먼저
+지연이 시작됐다면 `caller_minus_callee_seconds`는 90이다. 시차가 관측 오차 범위 안에
+있으면 선후 관계를 유보한다. 경로가 분리된 후보도 공통 원인이 있을 수 있으므로
+이 분석만으로 원인을 확정하지 않는다.
+
+배포가 끝나면 CI에서 아래처럼 실제 배포 시각과 버전을 등록한다. 저장소 루트에서
+`PYTHONPATH=src`와 `POSTGRES_DSN`을 설정하고 예시 값을 교체한다.
+설정은 변경한 키 이름만 기록한다. 같은 배포를 재전송할 때는 ID와 내용을 유지하고,
+롤백은 새 ID와 `--rollback-of`로 원래 배포를 가리킨다.
+
+```sh
+python tools/manage_deployment_changes.py register --change-id ci-123 \
+  --cluster-id prod --namespace shop --service checkout \
+  --deployed-at 2026-12-31T01:00:00Z --version v1.2.3 \
+  --git-commit "$DEPLOYED_COMMIT_SHA" --config-key TIMEOUT
+python tools/manage_deployment_changes.py correlate "$INCIDENT_ID" --related-service payments
+```
+
+조회에는 알림의 `cluster_id`와 장애의 네임스페이스가 쓰인다. 추가 서비스는
+`--related-service`로 지정한다. 등록되지 않은 배포는 조회할 수 없다.
+과거 시점에 알 수 있었던 변경만 확인하려면 `--as-of`에 RFC 3339 시각을 지정한다.
+
 ## 배포 전 변경 사항 검토
 
 [변경 예시](../../contracts/examples/change-risk.example.json)의 환경, 서비스, 작업 이름과
