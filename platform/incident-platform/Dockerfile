@@ -24,6 +24,7 @@ COPY tools/run_stategraph_reconciler.py /app/tools/run_stategraph_reconciler.py
 COPY tools/run_incident_receiver.py /app/tools/run_incident_receiver.py
 COPY tools/run_incident_worker.py /app/tools/run_incident_worker.py
 COPY tools/run_agent_worker.py /app/tools/run_agent_worker.py
+COPY tools/run_investigation_worker.py /app/tools/run_investigation_worker.py
 COPY tools/run_incident_viewer.py /app/tools/run_incident_viewer.py
 COPY tools/run_discovery.py /app/tools/run_discovery.py
 COPY tools/import_discovery.py /app/tools/import_discovery.py
