@@ -154,7 +154,7 @@ class ActiveInvestigationWireTests(unittest.TestCase):
             self.assertEqual((row["baseline"], row["value"]), (baseline, elevated))
             self.assertEqual(
                 (row["service"], row["subject"], row["source"]),
-                (SERVICE, SUBJECT, "prometheus:dependency"),
+                (SERVICE, SUBJECT, "prometheus"),
             )
         evidence_ids = {row["evidence_id"] for row in observations.values()}
         self.assertEqual(len(evidence_ids), len(SIGNALS))
