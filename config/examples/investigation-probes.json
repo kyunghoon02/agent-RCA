@@ -1,0 +1,14 @@
+{
+  "cluster_id": "dev-krca",
+  "namespace": "online-boutique",
+  "environment": "dev",
+  "services": {
+    "checkoutservice": [
+      {"kind": "function", "subject": "place-order", "signal": "duration_ms"},
+      {"kind": "sql", "subject": "fp-9f1c78d2", "signal": "duration_ms"},
+      {"kind": "pool", "subject": "orders-pool", "signal": "utilization"},
+      {"kind": "lock", "subject": "order-write-lock", "signal": "lock_wait_ms"},
+      {"kind": "dependency", "subject": "paymentservice", "signal": "latency_ms"}
+    ]
+  }
+}
