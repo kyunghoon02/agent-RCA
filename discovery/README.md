@@ -119,8 +119,22 @@ idle traffic from a broken upstream pipeline.
   flush intervals. The receiver allows four concurrent requests, 4 MiB bodies
   before and after gzip decompression, and 10,000 spans per request. Late
   observations for closed windows cannot be published.
-- The agent holds up to 32 queued outgoing batches and one batch being sent.
+- In the default memory mode the agent holds up to 32 queued outgoing batches and one batch being sent.
   Timeouts, HTTP 408, 429 and 5xx retry up to four times with the same body and
   batch ID. Other non-2xx responses drop the batch and log the status. Queue
   overflows and rejected spans are logged. State lives in memory and is lost
   on restart.
+
+## Durable delivery on Linux
+
+Set `DISCOVERY_SPOOL_DIR` to a persistent directory owned by the collector.
+Only one collector can use a directory at a time. The collector writes the
+aggregated request body and a checksum before delivery. A restart replays
+pending batches with their original IDs. The backend deduplicates by batch ID.
+Temporary failures back off from one second to one minute. A successful
+response removes the file. Corrupt files and permanent failures go into
+quarantine. Check the spool alerts before discarding any quarantined records.
+
+The defaults are 128 batches and 64 MiB. Adjust `DISCOVERY_SPOOL_MAX_BATCHES`
+and `DISCOVERY_SPOOL_MAX_BYTES` to cover expected outages. A full or unavailable
+disk can still lose batches. Spans waiting for aggregation are held in memory.

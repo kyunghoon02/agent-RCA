@@ -94,6 +94,23 @@ docker compose -f compose.yaml -f compose.discovery.yaml exec discovery-api \
 이전 데이터를 마이그레이션한 뒤에는 해당 범위의 다음 배치가 들어올 때 기존 이력도 처리한다.
 과거 시각의 배치가 뒤늦게 도착하면 이후 상태를 다시 계산하므로 쓰기 시간이 늘어날 수 있다.
 
+### 요청별 지연 기여도와 재전송
+
+백엔드 업데이트 후 `.env`에 `DISCOVERY_CRITICAL_PATH_ENABLED=1`을 설정하면
+오류가 있거나 500ms 이상 걸린 요청을 우선 표본으로 남긴다. 아래 명령은 디스크에
+전송 대기 배치를 보관하는 구성도 함께 사용한다.
+
+```sh
+docker compose -f compose.yaml -f compose.discovery.yaml -f compose.discovery-spool.yaml up -d --build
+docker compose -f compose.yaml -f compose.discovery.yaml exec discovery-api \
+  python -m tools.run_discovery critical-paths 2026-12-30T16:00:00Z 2026-12-30T16:30:00Z --service checkout
+```
+
+겹치는 시간은 가장 늦게 끝난 호출에 한 번만 배분한다. 실제로 어느 호출을 기다렸는지
+계측하지 않았다면 기여 시간은 추정값이다. `incomplete` 표시도 함께 확인한다.
+표본이 느린 요청에 치우치므로 전체 사용자 영향은
+[기능별 SLO와 영향 요청 집계](../../config/examples/slo-checkout.md)를 사용한다.
+
 ## 지표와 Alert 준비
 
 요일과 시간대에 따라 부하가 크게 달라지면 어댑터의 `sli`에 `seasonal_weeks: 5`를
@@ -326,6 +343,25 @@ Go 모듈을 변경했다면 저장소의 `mcp` 디렉터리에서 Go 1.27로 `g
 과거에 비슷한 증상이 있었다는 사실만으로 이번 장애의 원인을 확정할 수 없다.
 호출 기록도 샘플링이나 수집 중단으로 빠질 수 있다. 복구 결과가 비어 있으면
 조치가 기록됐는지, 복구 검증을 켰는지부터 확인한다.
+
+### 검색 비용과 복구 조치 비교
+
+과거 장애 검색은 기본적으로 PostgreSQL GIN 인덱스로 후보를 찾고 부분 문자열을 확인한다.
+흔한 단어는 여전히 많은 행을 읽을 수 있다. 기존 데이터가 많으면 015 마이그레이션의
+테이블 재작성과 인덱스 생성 시간, 여유 디스크를 먼저 확인한다.
+`VIEWER_MEMORY_SEARCH_MODE=ollama-pgvector`를 켜면 상위 후보 최대 15건을
+로컬 Ollama로 다시 정렬한다. 벡터 검색이 불가능하면 키워드 순서를 유지한다.
+
+아래 명령은 저장된 장애의 그룹과 과거 복구 결과를 조회한다.
+
+```sh
+docker compose exec agent-worker python tools/incident_groups.py --incident-id "$INCIDENT_ID"
+docker compose exec agent-worker python tools/recommend_recovery.py "$INCIDENT_ID" --limit 10
+```
+
+복구 추천은 같은 서비스의 승인 사례에서 조치 이후 정상화가 관측된 비율을 사용한다.
+판정 가능한 독립 사례가 3건 이상이고 정상화 관측이 있어야 순위를 매긴다.
+조치가 겹쳐 효과를 구분하기 어려운 사례는 미확인으로 남긴다. 명령은 조치를 실행하지 않는다.
 
 ## 팀용 MCP 연결
 
