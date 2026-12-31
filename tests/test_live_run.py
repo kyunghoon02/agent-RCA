@@ -107,7 +107,89 @@ class LiveRunTests(unittest.TestCase):
         self.assertEqual(self.events[-4:], ["lock:stop", "delay:stop", "traffic:stop", "recovery"])
         check, = self.records("private/checks.jsonl")
         self.assertIn("traces probe failed", check["error"])
+        self.assertEqual((check["status"], check["failed_stage"]), ("failed", "collection"))
         self.assertFalse((self.output / "cases.jsonl").exists())
+
+    def test_expanded_plan_is_seeded_and_rotates_intensity(self):
+        scenarios = list(run.ALL_SCENARIOS)
+        plan = list(run.plan_trials(scenarios, 3, -42, expanded=True))
+        self.assertEqual(plan, list(run.plan_trials(scenarios, 3, -42, expanded=True)))
+        for repeat in range(1, 4):
+            self.assertCountEqual([name for name, trial in plan if trial.repeat == repeat], scenarios)
+        delays = [trial.delay_ms for name, trial in plan if name == "profile-delay"]
+        self.assertGreater(len(set(delays)), 1)
+        for name, trial in plan:
+            if name == "load-spike":
+                self.assertGreaterEqual(trial.request_rate, 12)
+            if name == "low-load":
+                self.assertLessEqual(trial.request_rate, 1.25)
+
+    def test_cache_outage_restores_owned_container_on_collection_failure(self):
+        container_id = "a" * 64
+        inspection = json.dumps([{
+            "Id": container_id,
+            "Config": {"Labels": {
+                "com.docker.compose.project": "rca-live", "com.docker.compose.service": "cache",
+            }},
+            "State": {"Running": True},
+        }])
+        with patch.object(run, "command", side_effect=[container_id, inspection, "", "false", ""]) as command:
+            with self.assertRaisesRegex(RuntimeError, "probe failed"), run.compose_cache_outage():
+                raise RuntimeError("probe failed")
+        calls = [entry.args[0] for entry in command.call_args_list]
+        self.assertEqual(calls[0][2:4], ["-p", "rca-live"])
+        self.assertEqual(calls[-3], ["docker", "container", "stop", container_id])
+        self.assertEqual(calls[-1], ["docker", "container", "start", container_id])
+
+    def test_cache_outage_rejects_container_from_another_project(self):
+        inspection = json.dumps([{
+            "Id": "other-id",
+            "Config": {"Labels": {
+                "com.docker.compose.project": "other", "com.docker.compose.service": "cache",
+            }},
+            "State": {"Running": True},
+        }])
+        with patch.object(run, "command", side_effect=["other-id", inspection]) as command:
+            with self.assertRaisesRegex(RuntimeError, "ownership"), run.compose_cache_outage():
+                self.fail("Unowned container entered the body")
+        self.assertEqual(command.call_count, 2)
+
+    def test_unhealthy_control_is_excluded_before_collection(self):
+        self.mock_lab()
+        with patch.object(sys, "stderr"):
+            self.assertFalse(run.run_case(self.options, "load-spike", self.query, run.Trial(2, 14)))
+        check, = self.records("private/checks.jsonl")
+        self.assertEqual(check["repeat"], 2)
+        self.assertEqual(check["request_rate"], 14)
+        self.assertEqual(check["failed_stage"], "validation")
+        self.assertFalse((self.output / "cases.jsonl").exists())
+
+    def test_cache_case_records_truth_after_recovery(self):
+        self.mock_lab()
+        with patch.object(run, "compose_cache_outage", self.fake_scope("cache")):
+            self.assertTrue(run.run_case(self.options, "cache-outage", self.query, run.Trial(3, 5)))
+        self.assertEqual(self.events[:3], ["traffic:start", "recovery", "cache:start"])
+        self.assertEqual(self.events[-3:], ["cache:stop", "traffic:stop", "recovery"])
+        answer, = self.records("private/truth.jsonl")
+        check, = self.records("private/checks.jsonl")
+        self.assertEqual(answer["services"], ["cache"])
+        self.assertEqual(check["injection"], ["cache-outage"])
+        self.assertEqual(check["status"], "passed")
+
+    def test_cli_expanded_adds_cache_only_for_msa(self):
+        with patch.object(run, "run_case", return_value=True) as run_case, patch.dict(
+            sys.modules, {"evaluation.live_lab.probes": SimpleNamespace(query=self.query)},
+        ):
+            for environment in ("msa", "mono"):
+                with self.subTest(environment=environment):
+                    run_case.reset_mock()
+                    self.assertEqual(run.main([
+                        "--environment", environment, "--output", str(self.output),
+                        "--expanded", "--repeats", "2", "--seed", "17",
+                    ]), 0)
+                    names = [call.args[1] for call in run_case.call_args_list]
+                    self.assertEqual(names.count("cache-outage"), 2 if environment == "msa" else 0)
+                    self.assertEqual(names.count("normal"), 2)
 
     def test_recovery_requires_three_consecutive_successes_under_threshold(self):
         samples = [

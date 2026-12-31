@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from http.client import HTTPConnection, HTTPException
 import json
 from pathlib import Path
-from random import SystemRandom
+from random import Random, SystemRandom
 import statistics
 import subprocess
 import sys
@@ -27,6 +27,19 @@ SCENARIOS = {
     "profile-delay": ("profile-delay",),
     "combined": ("pg-lock", "profile-delay"),
 }
+EXPANDED_SCENARIOS = {
+    "load-spike": (),
+    "low-load": (),
+    "cache-outage": ("cache-outage",),
+}
+ALL_SCENARIOS = SCENARIOS | EXPANDED_SCENARIOS
+
+
+@dataclass(frozen=True)
+class Trial:
+    repeat: int = 1
+    request_rate: float = 1 / INTERVAL
+    delay_ms: int | None = None
 
 
 @dataclass(frozen=True)
@@ -53,6 +66,9 @@ def checkout():
 
 
 class Traffic:
+    def __init__(self, request_rate=1 / INTERVAL):
+        self.interval = 1 / request_rate
+
     def __enter__(self):
         self.samples = []
         self.stop = threading.Event()
@@ -65,7 +81,7 @@ class Traffic:
         tick = time.monotonic()
         while not self.stop.is_set():
             self.samples.append(self.pool.submit(checkout))
-            tick += INTERVAL
+            tick += self.interval
             self.stop.wait(max(0, tick - time.monotonic()))
 
     def __exit__(self, *_):
@@ -136,13 +152,44 @@ def require_waiter(blocker_pid):
             time.sleep(INTERVAL)
 
 
-@contextmanager
-def compose_delay(environment):
-    service = "monolith" if environment == "mono" else "profile"
-    compose = [
+def compose_command():
+    return [
         "docker", "compose", "-p", "rca-live",
         "-f", str(LAB / "compose.yaml"), "-f", str(LAB / "observability.yaml"),
     ]
+
+
+@contextmanager
+def compose_cache_outage():
+    containers = command(compose_command() + ["--profile", "msa", "ps", "-q", "cache"]).splitlines()
+    if len(containers) != 1:
+        raise RuntimeError("Expected one running cache in the rca-live Compose project")
+    container_id = containers[0]
+    container, = json.loads(command(["docker", "container", "inspect", container_id]))
+    labels = container["Config"]["Labels"] or {}
+    if (
+        container["Id"] != container_id
+        or labels.get("com.docker.compose.project") != "rca-live"
+        or labels.get("com.docker.compose.service") != "cache"
+        or not container["State"]["Running"]
+    ):
+        raise RuntimeError("Cache container failed the rca-live Compose ownership or running-state check")
+    try:
+        command(["docker", "container", "stop", container_id])
+        inspect_running = ["docker", "container", "inspect", "--format", "{{.State.Running}}", container_id]
+        if command(inspect_running) != "false":
+            raise RuntimeError("Expected the lab cache to stop")
+        yield
+        if command(inspect_running) != "false":
+            raise RuntimeError("Lab cache restarted during the outage")
+    finally:
+        command(["docker", "container", "start", container_id])
+
+
+@contextmanager
+def compose_delay(environment, delay_ms=DELAY_MS):
+    service = "monolith" if environment == "mono" else "profile"
+    compose = compose_command()
     recreate = [
         "--profile", environment, "up", "-d", "--no-deps", "--force-recreate",
         "--wait", "--wait-timeout", "45", service,
@@ -150,15 +197,15 @@ def compose_delay(environment):
     with tempfile.TemporaryDirectory(prefix="rca-live-") as directory:
         override = Path(directory) / "delay.yaml"
         override.write_text(json.dumps({
-            "services": {service: {"environment": {"PROFILE_DELAY_MS": str(DELAY_MS)}}},
+            "services": {service: {"environment": {"PROFILE_DELAY_MS": str(delay_ms)}}},
         }), encoding="utf-8")
         try:
             command(compose + ["-f", str(override)] + recreate)
             actual = command(compose + [
                 "--profile", environment, "exec", "-T", service, "printenv", "PROFILE_DELAY_MS",
             ])
-            if actual != str(DELAY_MS):
-                raise RuntimeError(f"Expected PROFILE_DELAY_MS={DELAY_MS} on {service}")
+            if actual != str(delay_ms):
+                raise RuntimeError(f"Expected PROFILE_DELAY_MS={delay_ms} on {service}")
             yield
         finally:
             command(compose + recreate)
@@ -199,12 +246,14 @@ def scoped_chaos(path):
 
 
 @contextmanager
-def k8s_delay(path):
+def k8s_delay(path, delay_ms=None):
     kubectl = [
         "kubectl", "--kubeconfig", str(Path(tempfile.gettempdir()) / "rca-live-lab" / "kubeconfig"),
         "--context", "kind-rca-live-lab", "--namespace", "rca-live",
     ]
     manifest = scoped_chaos(path)
+    if delay_ms is not None:
+        manifest["spec"].setdefault("delay", {})["latency"] = f"{delay_ms}ms"
     resource = f"networkchaos/{manifest['metadata']['name']}"
     try:
         command(kubectl + ["apply", "-f", "-"], payload=json.dumps(manifest))
@@ -238,7 +287,7 @@ def append(path, row):
 
 
 def truth(case_id, environment, scenario):
-    faults = SCENARIOS[scenario]
+    faults = ALL_SCENARIOS[scenario]
     services, mechanism, cause, restored = [], [], [], []
     if "pg-lock" in faults:
         services.append("db")
@@ -250,25 +299,47 @@ def truth(case_id, environment, scenario):
         mechanism.append("NetworkChaos delay" if environment == "k8s" else "Injected application delay")
         cause.append("Injected latency in the profile request path")
         restored.append("Deleted NetworkChaos" if environment == "k8s" else "Recreated the service with its base configuration")
+    if "cache-outage" in faults:
+        services.append("cache")
+        mechanism.append("Redis container stopped")
+        cause.append("Checkout could not reach its Redis cache dependency")
+        restored.append("Restarted the original Redis container")
     return {
         "case_id": case_id, "services": services, "function": "checkout" if faults else "",
         "mechanism": "; ".join(mechanism), "cause": "; ".join(cause), "recovery": "; ".join(restored),
     }
 
 
-def run_case(options, scenario, query):
+def run_case(options, scenario, query, trial=Trial()):
     case_id = uuid4().hex
     environment = options.environment
     output = options.output
-    faults = SCENARIOS[scenario]
-    check = {"case_id": case_id, "scenario": scenario, "environment": environment, "injection": []}
+    faults = ALL_SCENARIOS[scenario]
+    delay_ms = trial.delay_ms
+    if "profile-delay" in faults and environment != "k8s" and delay_ms is None:
+        delay_ms = DELAY_MS
+    check = {
+        "case_id": case_id, "scenario": scenario, "environment": environment, "injection": [],
+        "repeat": trial.repeat, "request_rate": trial.request_rate,
+        "profile_delay_ms": delay_ms,
+    }
     checks_path = output / "private" / "checks.jsonl"
+    stage = "injection"
     try:
-        with Traffic() as traffic, ExitStack() as injections:
+        with Traffic(trial.request_rate) as traffic, ExitStack() as injections:
             if "profile-delay" in faults:
-                delay = k8s_delay(options.chaos_file) if environment == "k8s" else compose_delay(environment)
+                delay = (
+                    k8s_delay(options.chaos_file, delay_ms)
+                    if environment == "k8s" else compose_delay(environment, delay_ms)
+                )
                 injections.enter_context(delay)
                 check["injection"].append("profile-delay")
+            if "cache-outage" in faults:
+                if environment != "msa":
+                    raise ValueError("Cache outage requires the msa environment")
+                # Confirm checkout was healthy before stopping its cache dependency.
+                recovery()
+                injections.enter_context(compose_cache_outage())
             blocker = None
             if "pg-lock" in faults:
                 blocker = injections.enter_context(pg_lock())
@@ -277,6 +348,19 @@ def run_case(options, scenario, query):
             start = time.time()
             time.sleep(options.duration)
             end = time.time()
+            stage = "validation"
+            alert = traffic.alert(environment, start, end)
+            check["observed_error_rate"] = alert["error_rate"]
+            check["observed_latency_ms"] = alert["latency_ms"]
+            if not faults and (alert["error_rate"] or alert["latency_ms"] >= 500):
+                raise RuntimeError("Expected successful control checkouts with p95 under 500 ms")
+            if "cache-outage" in faults:
+                if alert["error_rate"] != 1:
+                    raise RuntimeError("Expected all measured checkouts to fail during the cache outage")
+                check["injection"].append("cache-outage")
+            if scenario == "profile-delay" and delay_ms is not None and alert["latency_ms"] < delay_ms:
+                raise RuntimeError("Measured checkout p95 did not reflect the injected profile delay")
+            stage = "collection"
             observations = {}
             names = ["locks", "metrics", "logs", "traces"]
             if environment == "k8s":
@@ -301,15 +385,15 @@ def run_case(options, scenario, query):
                 wait.get("holder_pid") == blocker for wait in observations["locks"].get("waits", [])
             ):
                 raise RuntimeError("Locks probe missed the waiter for the injected row lock")
-            alert = traffic.alert(environment, start, end)
             if options.live_active:
                 from .study import run_live_active
 
                 active = run_live_active(alert, environment, fetch)
-                append(output / "private" / "live-active.jsonl", {"case_id": case_id, "result": active})
+            stage = "cleanup"
         check["cleanup"] = "passed"
     except (Exception, KeyboardInterrupt) as error:
         check["error"] = str(error) or type(error).__name__
+        check["failed_stage"] = stage
         print(f"{scenario} failed: {check['error']}", file=sys.stderr)
         if isinstance(error, KeyboardInterrupt):
             raise
@@ -320,15 +404,35 @@ def run_case(options, scenario, query):
             check["recovery_error"] = str(error)
             print(f"{scenario} recovery failed: {error}", file=sys.stderr)
         finally:
+            check["status"] = "failed" if "error" in check or "recovery_error" in check else "passed"
             append(checks_path, check)
 
     if "recovery_error" in check or "cleanup" not in check:
         return False
+    if options.live_active:
+        append(output / "private" / "live-active.jsonl", {"case_id": case_id, "result": active})
     append(output / "private" / "truth.jsonl", truth(case_id, environment, scenario))
     append(output / "cases.jsonl", {
         "case_id": case_id, "environment": environment, "alert": alert, "observations": observations,
     })
     return True
+
+
+def plan_trials(scenarios, repeats, seed, expanded):
+    rng = SystemRandom() if seed is None else Random(seed)
+    for repeat in range(1, repeats + 1):
+        order = list(scenarios)
+        rng.shuffle(order)
+        for scenario in order:
+            if not expanded:
+                yield scenario, Trial(repeat=repeat)
+                continue
+            rate_min, rate_max = {
+                "load-spike": (12, 18), "low-load": (0.75, 1.25),
+            }.get(scenario, (3, 6))
+            rate = round(rng.uniform(rate_min, rate_max), 2)
+            delay = rng.randint(600, 1200) if "profile-delay" in ALL_SCENARIOS[scenario] else None
+            yield scenario, Trial(repeat, rate, delay)
 
 
 def main(argv=None):
@@ -337,21 +441,33 @@ def main(argv=None):
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--chaos-file", type=Path)
     parser.add_argument("--duration", type=int, default=MIN_DURATION, help="Measurement seconds per case (minimum 15)")
-    parser.add_argument("--scenario", action="append", choices=SCENARIOS, help="Run only this scenario, repeatable")
+    parser.add_argument("--scenario", action="append", choices=ALL_SCENARIOS, help="Run only this scenario, repeatable")
+    parser.add_argument("--expanded", action="store_true", help="Add load controls and the MSA cache outage")
+    parser.add_argument("--repeats", type=int, default=1, help="Number of runs of the selected scenarios")
+    parser.add_argument("--seed", type=int, help="Reproduce trial order and expanded intensities")
     parser.add_argument("--live-active", action="store_true")
     options = parser.parse_args(argv)
     if options.duration < MIN_DURATION:
         parser.error("--duration must be at least 15 seconds")
-    scenarios = list(dict.fromkeys(options.scenario or SCENARIOS))
-    if options.environment == "k8s" and any("profile-delay" in SCENARIOS[name] for name in scenarios):
+    if options.repeats < 1:
+        parser.error("--repeats must be at least 1")
+    available = dict(SCENARIOS)
+    if options.expanded:
+        available.update(EXPANDED_SCENARIOS)
+    if options.environment != "msa":
+        available.pop("cache-outage", None)
+    scenarios = list(dict.fromkeys(options.scenario or available))
+    for scenario in scenarios:
+        if scenario not in available:
+            parser.error(f"{scenario} requires --expanded" + (" and --environment msa" if scenario == "cache-outage" else ""))
+    if options.environment == "k8s" and any("profile-delay" in ALL_SCENARIOS[name] for name in scenarios):
         if not options.chaos_file or not options.chaos_file.is_file():
             parser.error("k8s profile delay requires an existing --chaos-file")
 
     from .probes import query
 
-    SystemRandom().shuffle(scenarios)
-    for scenario in scenarios:
-        if not run_case(options, scenario, query):
+    for scenario, trial in plan_trials(scenarios, options.repeats, options.seed, options.expanded):
+        if not run_case(options, scenario, query, trial):
             return 1
     return 0
 
