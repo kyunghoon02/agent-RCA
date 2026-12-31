@@ -4,12 +4,22 @@ import (
 	"context"
 	"errors"
 	"net/url"
+	"regexp"
 	"strconv"
 	"time"
 
 	"github.com/google/jsonschema-go/jsonschema"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
+
+const rawRefPattern = `^evref-[0-9a-f]{32}$`
+
+var rawRefRegexp = regexp.MustCompile(rawRefPattern)
+
+type investigationInput struct {
+	incidentInput
+	RawRef string `json:"raw_ref,omitempty" jsonschema:"Opaque raw_ref from the investigation summary. Omit to get the summary."`
+}
 
 type memorySearchInput struct {
 	ClusterID string `json:"cluster_id" jsonschema:"Cluster ID"`
@@ -104,12 +114,53 @@ func addReadOnlyTools(server *mcp.Server, client *viewerClient, idSchema *jsonsc
 		idSchema), func(ctx context.Context, _ *mcp.CallToolRequest, input incidentInput) (*mcp.CallToolResult, any, error) {
 		return textResult(client.getIncident(ctx, input.IncidentID, "/recovery"))
 	})
+	investigationSchema, err := jsonschema.For[investigationInput](nil)
+	if err != nil {
+		return err
+	}
+	investigationSchema.Properties["incident_id"].Pattern = incidentIDPattern
+	investigationSchema.Properties["raw_ref"].Pattern = rawRefPattern
 	mcp.AddTool(server, readOnlyTool("get_incident_investigation",
-		"Get stored investigation evidence, why it stopped, and available follow-up checks for an incident. Memory guidance suggests probes and is not evidence.",
-		idSchema), func(ctx context.Context, _ *mcp.CallToolRequest, input incidentInput) (*mcp.CallToolResult, any, error) {
-		return textResult(client.getIncident(ctx, input.IncidentID, "/investigation"))
+		"Get the investigation summary, or use raw_ref to read one masked evidence sample when authorized. Memory guidance suggests probes and is not evidence.",
+		investigationSchema), func(ctx context.Context, _ *mcp.CallToolRequest, input investigationInput) (*mcp.CallToolResult, any, error) {
+		return textResult(client.getInvestigation(ctx, input.IncidentID, input.RawRef))
 	})
 	return nil
+}
+
+func (c *viewerClient) getInvestigation(ctx context.Context, id, rawRef string) (string, error) {
+	const summaryPath = "/investigation"
+	remote, _ := ctx.Value(remoteRequestKey{}).(bool)
+	canReadDetail := c.allowInvestigationDetail || (!remote && c.scope == nil)
+	if rawRef != "" {
+		if !rawRefRegexp.MatchString(rawRef) {
+			return "", errors.New("raw_ref is malformed")
+		}
+		if !canReadDetail {
+			return "", errScope
+		}
+		return c.getIncident(ctx, id, summaryPath+"/evidence/"+rawRef)
+	}
+	document, err := c.getIncident(ctx, id, summaryPath)
+	if err != nil || canReadDetail {
+		return document, err
+	}
+	return projectJSON([]byte(document), stripInvestigationDetails)
+}
+
+func stripInvestigationDetails(value any) {
+	switch value := value.(type) {
+	case map[string]any:
+		delete(value, "attributes")
+		delete(value, "raw_ref")
+		for _, child := range value {
+			stripInvestigationDetails(child)
+		}
+	case []any:
+		for _, child := range value {
+			stripInvestigationDetails(child)
+		}
+	}
 }
 
 func (scope discoveryScope) values() url.Values {

@@ -132,6 +132,9 @@ func TestRemoteSDK(t *testing.T) {
 			return
 		}
 		switch r.URL.RequestURI() {
+		case incidentsPath + "/" + testIncidentID + "/investigation":
+			io.WriteString(w, `{"investigation":{"observations":[{"raw_ref":"`+testRawRef+`","attributes":{"sample":"private"},"evidence_id":"e-1"}]}}`)
+			return
 		case incidentsPath + "/" + testIncidentID + "/recovery":
 			if r.Method != http.MethodGet {
 				t.Errorf("Viewer recovery request method = %s, want GET", r.Method)
@@ -198,6 +201,16 @@ func TestRemoteSDK(t *testing.T) {
 	got, isError := call(t, session, "get_recovery_verification", map[string]any{"incident_id": testIncidentID})
 	if isError || got != recoveryResponse {
 		t.Fatalf("get_recovery_verification = %q, error %v", got, isError)
+	}
+	args := map[string]any{"incident_id": testIncidentID}
+	got, isError = call(t, session, "get_incident_investigation", args)
+	if isError || got != `{"investigation":{"observations":[{"evidence_id":"e-1"}]}}` {
+		t.Fatalf("legacy investigation summary = %q, error %v", got, isError)
+	}
+	args["raw_ref"] = testRawRef
+	got, isError = call(t, session, "get_incident_investigation", args)
+	if !isError || got != errScope.Error() {
+		t.Fatalf("legacy investigation detail = %q, error %v", got, isError)
 	}
 
 	results := make(chan error, remoteParallelism)
