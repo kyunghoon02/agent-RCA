@@ -256,6 +256,10 @@ docker compose exec agent-worker python /app/tools/evaluate_investigation_histor
 않았는지 먼저 확인한다. 서비스 순위는 운영자가 확인한 서비스명과 비교한다.
 공동 1위 두 곳 중 한 곳만 정답이면 1위 적중으로 세지 않는다.
 원인 평가는 별도로 집계하므로 서비스 순위가 맞아도 원인이 확인됐다는 의미는 아니다.
+검토자는 `confirmed_cause`에 등록 코드(예: `exhaustion` 또는 `family:exhaustion`)를
+기록하거나, 미등록 가설이면 `title:` 뒤에 제목을 적는다. 자유 서술은 예측과 일치해도
+`unscorable`로 분류해 채점과 보정에서 제외한다. 원본 장애나 라벨 객체가 없는 행도
+이력에서 제외한다. 조회 한도를 적용한 뒤 제외하므로 실제 표본은 요청한 건수보다 적을 수 있다.
 
 다른 분석 결과와 비교하려면 워커 안에서 읽을 수 있는 JSON 파일을 `--comparisons`로
 지정한다. 분석 방법별로 장애 ID를 키로 두고 `input_as_of`와 `result`를 제공한다.
