@@ -1,0 +1,368 @@
+"""Blind live-lab study. Run with src on PYTHONPATH from the repository root.
+
+python -m evaluation.live_lab.study --root DIR alerts
+python -m evaluation.live_lab.study --root DIR inspect --case ID --mode rca --tool metrics
+python -m evaluation.live_lab.study --root DIR inspect --case ID --mode active
+
+cases.jsonl rows contain case_id, environment (mono, msa or k8s), alert and
+observations. Each observation is an object under its tool name. Metrics use
+services[name] fields request_rate, error_rate and latency_ms. Run a metrics
+inspection to obtain the ranking in rca or memory mode. Memory and active
+require the separate live_lab.history lookup to be prepared.
+
+Use a fresh root per repetition. audit.sqlite3 enforces four reads per case
+and mode across processes. Keep raw snapshots outside evaluators' access.
+"""
+from __future__ import annotations
+
+import argparse
+from contextlib import closing
+from datetime import datetime, timezone
+import json
+import math
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+
+from incident_platform.active_investigation import investigate
+from incident_platform.krca import APIEdgeSignal, APIRef, KRCADrilldownLocalizer, KRCADrilldownPolicy
+
+MODES = ("gpt", "rca", "memory", "active")
+BUDGET = 4
+PROTOCOL = "2024-11-05"
+ALERT_FIELDS = ("service", "operation", "error_rate", "latency_ms", "request_rate")
+SIGNALS = {"logs": "error_count", "traces": "error_rate",
+           "locks": "lock_wait_ms", "pods": "unavailable"}
+TOOLS = ("metrics", *SIGNALS)
+
+
+class StudyError(Exception):
+    pass
+
+
+def encode(value):
+    return json.dumps(value, allow_nan=False, separators=(",", ":"))
+
+
+def _cases(root):
+    cases = {}
+    with (root / "cases.jsonl").open(encoding="utf-8") as source:
+        for line in source:
+            case = json.loads(line)
+            case_id = case["case_id"]
+            if not isinstance(case_id, str) or not case_id or case_id in cases:
+                raise StudyError("case IDs must be unique nonempty strings")
+            if case["environment"] not in ("mono", "msa", "k8s"):
+                raise StudyError("unknown case environment")
+            case["alert"] = {key: case["alert"][key] for key in ALERT_FIELDS}
+            cases[case_id] = case
+    return cases
+
+
+def _audit(root, case_id, mode, tool=None):
+    with closing(sqlite3.connect(root / "audit.sqlite3")) as db, db:
+        db.execute("""CREATE TABLE IF NOT EXISTS calls (
+            id INTEGER PRIMARY KEY, case_id TEXT NOT NULL, mode TEXT NOT NULL, tool TEXT NOT NULL
+        )""")
+        db.execute("BEGIN IMMEDIATE")
+        used = db.execute(
+            "SELECT count(*) FROM calls WHERE case_id = ? AND mode = ?", (case_id, mode),
+        ).fetchone()[0]
+        if tool is None:
+            return used
+        if used >= BUDGET:
+            raise StudyError("tool budget exhausted")
+        db.execute("INSERT INTO calls (case_id, mode, tool) VALUES (?, ?, ?)",
+                   (case_id, mode, tool))
+        return used + 1
+
+
+def _tools(environment):
+    return TOOLS if environment == "k8s" else TOOLS[:-1]
+
+
+def _serve(root, case_id, mode, case):
+    tools = _tools(case["environment"])
+    for line in sys.stdin:
+        request = json.loads(line)
+        if "id" not in request:
+            continue
+        method = request.get("method")
+        response = {"jsonrpc": "2.0", "id": request["id"]}
+        if method == "initialize":
+            response["result"] = {
+                "protocolVersion": PROTOCOL, "capabilities": {"tools": {}},
+                "serverInfo": {"name": "live-lab-snapshot", "version": "1.0"},
+            }
+        elif method == "tools/list":
+            response["result"] = {"tools": [
+                {"name": name, "description": f"Read the {name} snapshot",
+                 "inputSchema": {"type": "object", "additionalProperties": False}}
+                for name in tools
+            ]}
+        elif method == "tools/call":
+            params = request.get("params", {})
+            tool = params.get("name")
+            if tool not in tools or params.get("arguments", {}) != {}:
+                response["error"] = {"code": -32602, "message": "invalid tool or arguments"}
+            else:
+                try:
+                    _audit(root, case_id, mode, tool)
+                    payload = encode(case["observations"].get(tool, {}))
+                    response["result"] = {"content": [{"type": "text", "text": payload}]}
+                except StudyError as error:
+                    response["result"] = {
+                        "isError": True, "content": [{"type": "text", "text": str(error)}],
+                    }
+        else:
+            response["error"] = {"code": -32601, "message": "unknown method"}
+        print(encode(response), flush=True)
+
+
+class SnapshotClient:
+    def __init__(self, process):
+        self.process = process
+        self.counter = 0
+        self._request("initialize", {
+            "protocolVersion": PROTOCOL, "capabilities": {},
+            "clientInfo": {"name": "live-lab-study", "version": "1.0"},
+        })
+        self._send({"method": "notifications/initialized"})
+        self.tools = {row["name"] for row in self._request("tools/list")["tools"]}
+
+    def _send(self, request):
+        self.process.stdin.write(encode({"jsonrpc": "2.0", **request}) + "\n")
+        self.process.stdin.flush()
+
+    def _request(self, method, params=None):
+        self.counter += 1
+        self._send({"id": self.counter, "method": method, "params": params or {}})
+        line = self.process.stdout.readline()
+        if not line:
+            raise StudyError("snapshot MCP server closed its output")
+        response = json.loads(line)
+        if response.get("id") != self.counter:
+            raise StudyError("snapshot MCP response ID mismatch")
+        if "error" in response:
+            raise StudyError(response["error"]["message"])
+        return response["result"]
+
+    def fetch(self, tool):
+        if tool not in self.tools:
+            raise StudyError(f"tool unavailable: {tool}")
+        result = self._request("tools/call", {"name": tool, "arguments": {}})
+        payload = result["content"][0]["text"]
+        if result.get("isError", False):
+            raise StudyError(payload)
+        return json.loads(payload)
+
+
+def rank_services(alert, metrics):
+    """Rank aggregate latency proxies through the product KRCA localizer.
+
+    Single-window scalars cannot supply baselines, p-values, correlations or
+    real call edges. The proxy models each observed non-entrypoint service
+    as one candidate edge with relative latency as its only available feature.
+    """
+    source = APIRef(alert["service"], alert["operation"])
+    latencies = {
+        name: row["latency_ms"] for name, row in metrics.get("services", {}).items()
+        if name != source.service and type(row.get("latency_ms")) in (int, float)
+        and math.isfinite(row["latency_ms"]) and row["latency_ms"] > 0
+    }
+    if not latencies:
+        return []
+    scale = max(latencies.values())
+    signals = (
+        APIEdgeSignal(
+            parent=source, child=APIRef(name, source.operation),
+            failure_rate_correlation=0, failure_rate_p_value=1,
+            latency_anomaly=value / scale, latency_fluctuation_contribution=0,
+            latency_correlation=0, evidence_ids=(f"ev-snapshot-{index}",),
+        )
+        for index, (name, value) in enumerate(latencies.items())
+    )
+    localizer = KRCADrilldownLocalizer(policy=KRCADrilldownPolicy(propagation_threshold=0))
+    return [
+        {"service": row.api.service, "score": row.score}
+        for row in localizer.localize(source, signals).top_services
+    ]
+
+
+def _lookup(alert, environment):
+    from .history import lookup
+
+    return lookup(alert, environment)
+
+
+def _number(value):
+    return type(value) in (float, int) and math.isfinite(value) and value >= 0
+
+
+def _probe_value(name, payload, service):
+    """Extract a measured value or return None for unavailable observations."""
+    if "error" in payload:
+        return None
+    if name == "locks":
+        waits = payload.get("waits")
+        if not isinstance(waits, list):
+            return None
+        seconds = [wait.get("wait_seconds") for wait in waits]
+        if all(map(_number, seconds)):
+            return 1000 * max(seconds, default=0)
+        return None
+    if name == "pods":
+        pods = [
+            row for row in payload.get("pods", [])
+            if row.get("name", "").startswith(f"{service}-") and type(row.get("ready")) is bool
+        ]
+        return int(any(not row["ready"] for row in pods)) if pods else None
+    row = payload.get("services", {}).get(service, {})
+    errors = row.get("error_count")
+    if not _number(errors):
+        return None
+    if name == "logs":
+        return errors
+    spans = row.get("span_count")
+    if _number(spans) and 0 < spans and errors <= spans:
+        return errors / spans
+    return None
+
+
+def _active(alert, environment, fetch, *, budget, tool=None):
+    """Select tools through the product investigator within the shared budget.
+
+    Zero is the reference for error rate, readiness failure and lock waits.
+    These are zero-reference checks, without a measured historical baseline.
+    Log error counts remain unmapped to the gate's rate-based hypotheses.
+    Database measurements retain a database subject because the snapshot does
+    not identify the owning service. The shared timestamp denotes probe input
+    assembly, not backend event time.
+    """
+    calls, observations = [], {}
+
+    def collect(name):
+        if len(calls) >= budget:
+            raise StudyError("tool budget exhausted")
+        calls.append(name)
+        payload = fetch(name)
+        observations[name] = payload
+        return payload
+
+    if tool is not None and tool not in _tools(environment):
+        raise StudyError(f"tool unavailable: {tool}")
+    if tool not in (None, "metrics") and budget < 2:
+        raise StudyError("metrics and the requested tool require two available calls")
+    ranking = rank_services(alert, collect("metrics"))
+    history = _lookup(alert, environment)
+    service = ranking[0]["service"] if ranking else alert["service"]
+    anchor = datetime.now(timezone.utc)
+
+    def collect_rows(name, subject, signal):
+        value = _probe_value(name, collect(name), service)
+        if value is None:
+            return []
+        return [{
+            "evidence_id": f"ev-live-lab-{name}", "service": service, "subject": subject,
+            "signal": signal, "source": name, "at": anchor.isoformat(),
+            "value": value, "baseline": 0,
+        }]
+
+    keys = {}
+    probes = {}
+    for name in _tools(environment)[1:]:
+        subject = "database" if name == "locks" else service
+        signal = SIGNALS[name]
+        key = f"{subject}:{signal}"
+        keys[name] = key
+        probes[key] = lambda name=name, subject=subject, signal=signal: collect_rows(name, subject, signal)
+    memory_keys = [
+        keys[name] for item in history for name in item.get("suggested_tools", []) if name in keys
+    ]
+    result = investigate(
+        service=service, start=anchor, end=anchor, probes=probes,
+        max_probes=budget - 1, memory_keys=memory_keys,
+        planner=(lambda state: {"family": "performance",
+                                "subject": keys[tool].partition(":")[0],
+                                "keys": [keys[tool]]})
+        if tool in keys else None,
+    )
+    return {
+        "ranking": ranking, "memory": history, "observations": observations,
+        "calls": calls, "call_count": len(calls),
+        "investigation": {
+            "signals": [
+                {field: row[field] for field in ("evidence_id", "subject", "signal", "value", "baseline")}
+                for row in result["observations"]
+            ],
+            "steps": [{field: step[field] for field in ("key", "outcome")} for step in result["steps"]],
+            "findings": result["findings"], "stop_reason": result["stop_reason"],
+        },
+    }
+
+
+def run_live_active(alert, environment, fetch):
+    """Investigate a running fault using at most four fetch(tool) calls."""
+    return _active({key: alert[key] for key in ALERT_FIELDS}, environment, fetch, budget=BUDGET)
+
+
+def _inspect(root, case_id, mode, case, tool):
+    if mode != "active" and tool is None:
+        raise StudyError("--tool is required outside active mode")
+    used = _audit(root, case_id, mode)
+    if used >= BUDGET:
+        raise StudyError("tool budget exhausted")
+    command = [
+        sys.executable, "-m", "evaluation.live_lab.study", "--root", str(root),
+        "_serve", "--case", case_id, "--mode", mode,
+    ]
+    with subprocess.Popen(
+        command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding="utf-8",
+    ) as process:
+        try:
+            client = SnapshotClient(process)
+            if mode == "active":
+                result = _active(case["alert"], case["environment"], client.fetch,
+                                 budget=BUDGET - used, tool=tool)
+            else:
+                observation = client.fetch(tool)
+                result = {"tool": tool, "observation": observation}
+                if mode != "gpt" and tool == "metrics":
+                    result["ranking"] = rank_services(case["alert"], observation)
+                if mode == "memory":
+                    result["memory"] = _lookup(case["alert"], case["environment"])
+        finally:
+            process.stdin.close()
+    return {"case_id": case_id, "mode": mode, "used": _audit(root, case_id, mode), **result}
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--root", required=True, type=Path)
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("alerts")
+    inspect = commands.add_parser("inspect")
+    server = commands.add_parser("_serve")
+    for command in (inspect, server):
+        command.add_argument("--case", required=True)
+        command.add_argument("--mode", choices=MODES, required=True)
+    inspect.add_argument("--tool", choices=TOOLS)
+    args = parser.parse_args(argv)
+    try:
+        cases = _cases(args.root)
+        if args.command == "alerts":
+            for case_id, case in cases.items():
+                print(encode({"case_id": case_id, "alert": case["alert"]}))
+        elif args.case not in cases:
+            raise StudyError("unknown case ID")
+        elif args.command == "_serve":
+            _serve(args.root, args.case, args.mode, cases[args.case])
+        else:
+            print(encode(_inspect(args.root, args.case, args.mode, cases[args.case], args.tool)))
+    except (KeyError, OSError, ValueError, StudyError, sqlite3.Error) as error:
+        parser.exit(2, f"study: {error}\n")
+
+
+if __name__ == "__main__":
+    main()
