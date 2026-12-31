@@ -58,17 +58,19 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cases", type=Path, required=True)
     parser.add_argument("--latency-threshold-ms", type=float, default=150)
-    parser.add_argument("--with-agent-rca", action="store_true")
+    arm = parser.add_mutually_exclusive_group()
+    arm.add_argument("--with-agent-rca", action="store_true")
+    arm.add_argument("--with-monitoring", action="store_true")
     parser.add_argument("--tool", required=True, choices=(
-        "list_cases", "get_case", "analyze_case", "inspect_service",
+        "list_cases", "get_case", "service_metrics", "analyze_case", "inspect_service",
     ))
     case = parser.add_mutually_exclusive_group()
     case.add_argument("--case-id")
     case.add_argument("--all", action="store_true", help="Emit one JSON line per public case.")
     parser.add_argument("--service")
     args = parser.parse_args(argv)
-    if args.all and args.tool not in ("get_case", "analyze_case"):
-        parser.error("--all requires get_case or analyze_case")
+    if args.all and args.tool not in ("get_case", "service_metrics", "analyze_case"):
+        parser.error("--all requires get_case, service_metrics, or analyze_case")
     if args.tool == "list_cases" and args.case_id is not None:
         parser.error("list_cases takes no case ID")
     if args.tool != "list_cases" and args.case_id is None and not args.all:
@@ -82,6 +84,8 @@ def main(argv=None):
     ]
     if args.with_agent_rca:
         cmd.append("--with-agent-rca")
+    if args.with_monitoring:
+        cmd.append("--with-monitoring")
     try:
         with subprocess.Popen(
             cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding="utf-8",

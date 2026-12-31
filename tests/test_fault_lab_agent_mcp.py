@@ -4,7 +4,10 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import ModuleType
+from unittest.mock import Mock, patch
 
+from tools.fault_lab_agent_mcp import analyze
 from tools.fault_lab_mcp import load_observations
 
 
@@ -22,11 +25,13 @@ class FaultLabAgentMcpTests(unittest.TestCase):
                 requests.append({
                     "route": "/shop", "outcome": "error" if affected else "ok",
                     "duration_ms": 30, "label": "private-request-label",
+                    "cache_hit": not affected,
                     "spans": [
                         {"service": "api", "span_id": "private-root", "parent_span_id": "",
                          "start_ms": 0, "duration_ms": 30, "self_ms": 10, "error": affected},
                         {"service": "db", "span_id": "private-child", "parent_span_id": "private-root",
-                         "start_ms": 2, "duration_ms": 10, "self_ms": 10, "error": affected},
+                         "start_ms": 2, "duration_ms": 10, "self_ms": 10, "error": affected,
+                         "cache_hit": not affected},
                         {"service": "other", "span_id": "private-other", "parent_span_id": "private-root",
                          "start_ms": 15, "duration_ms": 1, "self_ms": 1, "error": not affected},
                     ],
@@ -49,18 +54,74 @@ class FaultLabAgentMcpTests(unittest.TestCase):
             {"method": "notifications/initialized"},
             {"id": 2, "method": "tools/list"},
         ]
-        for enabled in (False, True):
-            with self.subTest(enabled=enabled):
+        for arm, extra in (
+            ([], []),
+            (["--with-monitoring"], ["service_metrics"]),
+            (["--with-agent-rca"], ["service_metrics", "analyze_case", "inspect_service"]),
+        ):
+            with self.subTest(arm=arm):
                 result = subprocess.run([
                     sys.executable, str(ROOT / "tools/fault_lab_agent_mcp.py"),
-                    "--cases", str(self.cases), *(["--with-agent-rca"] if enabled else []),
+                    "--cases", str(self.cases), *arm,
                 ], input="".join(json.dumps({"jsonrpc": "2.0", **msg}) + "\n" for msg in messages),
                     text=True, capture_output=True, timeout=15, check=True)
                 tools = json.loads(result.stdout.splitlines()[1])["result"]["tools"]
-                expected = ["list_cases", "get_case"]
-                if enabled:
-                    expected += ["analyze_case", "inspect_service"]
-                self.assertEqual([tool["name"] for tool in tools], expected)
+                self.assertEqual([tool["name"] for tool in tools], ["list_cases", "get_case", *extra])
+                self.assertTrue(all(tool["annotations"]["readOnlyHint"] for tool in tools))
+
+    def test_monitoring_and_agent_rca_share_metrics_and_projection(self):
+        expected_cases, _ = load_observations(self.cases)
+        metrics = []
+        for arm in ("--with-monitoring", "--with-agent-rca"):
+            result = self.query(arm, "--tool", "get_case", "--all")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(result.stdout), expected_cases["case-000001"])
+            result = self.query(arm, "--tool", "service_metrics", "--all")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertNotIn("private-", result.stdout + result.stderr)
+            self.assertEqual([json.loads(line) for line in result.stderr.splitlines()], [
+                {"tool": "list_cases"}, {"tool": "service_metrics", "case_id": "case-000001"},
+            ])
+            metrics.append(json.loads(result.stdout))
+        self.assertEqual(*metrics)
+        summary = metrics[0]
+        self.assertEqual(set(summary), {"case_id", "routes", "services"})
+        route = summary["routes"]["/shop"]
+        self.assertEqual(route["request_count"], 10)
+        self.assertEqual(route["error_count"], 5)
+        self.assertEqual(route["cache_hits"], 5)
+        self.assertEqual(route["cache_misses"], 5)
+        self.assertEqual(route["by_outcome"]["error"]["cache_misses"], 5)
+        api = summary["services"]["api"]
+        self.assertEqual(api["duration_ms"], {"samples": 10, "p50": 30, "p95": 30, "p99": 30})
+        self.assertEqual(api["self_ms"], {"samples": 10, "p50": 10, "p95": 10, "p99": 10})
+        self.assertEqual(api["cache_misses"], 0)
+        db_errors = summary["services"]["db"]["by_outcome"]["error"]
+        self.assertEqual(db_errors["cache_misses"], 5)
+        self.assertEqual(db_errors["span_count"], 5)
+        self.assertEqual(db_errors["error_count"], 5)
+
+    def test_monitoring_omits_analysis_and_requires_explicit_arm(self):
+        for arm, tool, case_id in (
+            ([], "service_metrics", "case-000001"),
+            (["--with-monitoring"], "analyze_case", "case-000001"),
+            (["--with-monitoring"], "service_metrics", "private-case-id"),
+        ):
+            result = self.query(*arm, "--tool", tool, "--case-id", case_id)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(result.stdout, "")
+            self.assertNotIn('"tool":', result.stderr)
+            self.assertNotIn("private-", result.stderr)
+
+    def test_analysis_passes_projected_requests_to_optional_segments(self):
+        cases, _ = load_observations(self.cases)
+        requests = cases["case-000001"]["requests"]
+        module = ModuleType("incident_platform.request_segments")
+        module.compare_segments = Mock(return_value={"segments": []})
+        with patch.dict(sys.modules, {module.__name__: module}):
+            result = analyze(requests, 150)
+        self.assertEqual(result["segments"], {"segments": []})
+        module.compare_segments.assert_called_once_with(requests, latency_threshold_ms=150)
 
     def test_real_analysis_and_inspection(self):
         result = self.query("--with-agent-rca", "--tool", "analyze_case", "--all")
