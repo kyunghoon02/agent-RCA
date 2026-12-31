@@ -347,7 +347,7 @@ def _investigate(
 
             summary, comparisons, priority = collect_differential(
                 config, entrypoint=entrypoint, targets=targets, symptom=symptom,
-                start=start, end=end, priority=priority, collector=request_collector,
+                start=start, end=end, priority=priority, scope=scope, collector=request_collector,
             )
         result = run_cross_service(
             assessment, targets, service,

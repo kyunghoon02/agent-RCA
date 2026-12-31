@@ -1,6 +1,7 @@
 """Collect and apply optional request-level evidence within the probe budget."""
 
 from collections.abc import Mapping
+from json import dumps
 from math import inf, nextafter
 from sys import float_info
 
@@ -8,23 +9,66 @@ from .probe_priority import _cost
 from .request_differential import compare_requests, rerank_services
 
 _STATUSES = ("success", "insufficient", "unavailable", "failed", "invalid_config")
+_MAX_SEGMENTS = 16
+_MAX_SEGMENT_BYTES = 16_384
 
 
 def _summary(status, http_requests=0, cost=0):
     return dict(status=status, http_requests=http_requests, cost=float(cost))
 
 
+def _positive_threshold(value):
+    return type(value) in (int, float) and 0 < value <= float_info.max
+
+
+def _route_baselines(settings, scope, entrypoint, start):
+    try:
+        from .route_baseline import resolve_baselines
+
+        resolved = resolve_baselines(settings, scope={**scope, "service": entrypoint}, start=start)
+        if not isinstance(resolved, Mapping) or not resolved or not all(
+            isinstance(route, str) and isinstance(baseline, Mapping)
+            and _positive_threshold(baseline.get("latency_threshold_ms"))
+            for route, baseline in resolved.items()
+        ):
+            return None
+        return resolved
+    except Exception:
+        return None
+
+
+def _segment_evidence(requests, threshold, resolved):
+    try:
+        from .request_segments import compare_segments
+
+        segments = compare_segments(requests, latency_threshold_ms=threshold, route_baselines=resolved)
+        if not isinstance(segments, list) or any(
+            not isinstance(segment, dict) for segment in segments[:_MAX_SEGMENTS]
+        ):
+            return []
+        bounded = segments[:_MAX_SEGMENTS]
+        if len(dumps(bounded, allow_nan=False)) <= _MAX_SEGMENT_BYTES:
+            return bounded
+    except Exception:
+        pass
+    return []
+
+
 def collect_differential(config, *, entrypoint, targets, symptom, start, end, priority,
-                         collector=None):
+                         scope=None, collector=None):
     """Return summary, service comparisons and priority settings for remaining reads."""
     settings = config["investigation"]["differential"]
     limit = settings.get("max_traces", 16)
     threshold = settings.get("latency_threshold_ms") if symptom == "latency" else None
+    baseline_settings = settings.get("route_baselines")
+    baseline_enabled = isinstance(baseline_settings, Mapping) and baseline_settings.get("enabled") is True
+    segment_settings = settings.get("segments")
+    segments_enabled = isinstance(segment_settings, Mapping) and segment_settings.get("enabled") is True
     invalid = (_summary("invalid_config"), {}, priority)
     if entrypoint not in targets or type(limit) is not int or not 2 <= limit <= 16:
         return invalid
     if symptom == "latency" and (
-        type(threshold) not in (int, float) or not 0 < threshold <= float_info.max
+        not _positive_threshold(threshold) and (threshold is not None or not baseline_enabled)
     ):
         return invalid
 
@@ -43,16 +87,28 @@ def collect_differential(config, *, entrypoint, targets, symptom, start, end, pr
     if reserved > float_info.max:
         return invalid
 
+    resolved = None
+    evidence = {}
+    if baseline_enabled and symptom == "latency":
+        if scope is not None:
+            resolved = _route_baselines(baseline_settings, scope, entrypoint, start)
+        evidence["route_baseline_status"] = "resolved" if resolved else "unavailable"
+        if threshold is None and resolved is None:
+            return {**invalid[0], **evidence}, {}, priority
+
     if collector is None:
         try:
             from .request_samples import collect_request_batch
         except ImportError:
-            return _summary("unavailable"), {}, priority
+            return {**_summary("unavailable"), **evidence}, {}, priority
         collector = collect_request_batch
 
     collector_settings = {**settings, "max_traces": limit}
+    collector_settings.pop("_resolved_baselines", None)
     if symptom == "failure_rate":
         collector_settings.pop("latency_threshold_ms", None)
+    if resolved:
+        collector_settings["_resolved_baselines"] = resolved
     collector_config = {
         **config,
         "investigation": {**config["investigation"], "differential": collector_settings},
@@ -84,12 +140,15 @@ def collect_differential(config, *, entrypoint, targets, symptom, start, end, pr
     status = batch["status"]
     comparisons = {}
     if status == "success":
+        options = {"route_baselines": resolved} if resolved else {}
         comparisons = compare_requests(batch["requests"], services=targets,
-                                       latency_threshold_ms=threshold)
+                                       latency_threshold_ms=threshold, **options)
+        if segments_enabled:
+            evidence["segments"] = _segment_evidence(batch["requests"], threshold, resolved)
         cohort = "latency" if symptom == "latency" else "error"
         if not any(item[cohort]["eligible_routes"] for item in comparisons.values()):
             status = "insufficient"
-    return _summary(status, attempted, spent), comparisons, priority
+    return {**_summary(status, attempted, spent), **evidence}, comparisons, priority
 
 
 def apply_differential(result, summary, comparisons):

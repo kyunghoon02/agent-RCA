@@ -1,6 +1,8 @@
 import json
+import sys
 import unittest
-from unittest.mock import Mock, patch
+from types import SimpleNamespace
+from unittest.mock import ANY, Mock, patch
 
 from incident_platform.investigation_runtime import _investigate
 
@@ -165,3 +167,79 @@ class DifferentialRuntimeTests(unittest.TestCase):
         self.assertEqual([row["service"] for row in cross["services"]], ["payments", "checkout"])
         self.assertTrue(all("ranking" not in row for row in cross["services"]))
         self.probe.assert_not_called()
+
+    def test_optional_modules_share_entrypoint_baselines_and_save_only_bounded_evidence(self):
+        self.assessment["sli_kind"] = "latency"
+        baseline_settings = dict(enabled=True, artifact_path="private-artifact")
+        self.differential.update(route_baselines=baseline_settings, segments={"enabled": True})
+        resolved = {"private-route": {"latency_threshold_ms": 70}}
+        resolve = Mock(return_value=resolved)
+        requests = [dict(route="private-route", trace_id="private-id")]
+        self.collector.return_value = dict(status="success", requests=requests, http_requests=3)
+        segment = Mock(return_value=[{"affected_count": 5}] * 20)
+        modules = {
+            "incident_platform.route_baseline": SimpleNamespace(resolve_baselines=resolve),
+            "incident_platform.request_segments": SimpleNamespace(compare_segments=segment),
+        }
+        with patch.dict(sys.modules, modules), patch(
+            "incident_platform.differential_runtime.compare_requests", return_value={}
+        ) as compare:
+            result = self.investigate()
+        args, kwargs = self.collector.call_args
+        resolve.assert_called_once_with(
+            baseline_settings, scope=dict(environment="prod", cluster_id="east", namespace="shop",
+                                          service="checkout"), start=kwargs["start"],
+        )
+        self.assertIsNotNone(kwargs["start"].utcoffset())
+        self.assertEqual(args[0]["investigation"]["differential"]["_resolved_baselines"], resolved)
+        compare.assert_called_once_with(requests, services=ANY,
+                                        latency_threshold_ms=50, route_baselines=resolved)
+        self.assertEqual(list(compare.call_args.kwargs["services"]), ["payments", "checkout"])
+        segment.assert_called_once_with(requests, latency_threshold_ms=50, route_baselines=resolved)
+        summary = result["cross_service"]["differential"]
+        self.assertEqual(summary["route_baseline_status"], "resolved")
+        self.assertEqual(summary["segments"], [{"affected_count": 5}] * 16)
+        self.assertEqual(summary["http_requests"], 3)
+        self.assertNotIn("_resolved_baselines", self.differential)
+        self.assertNotIn("private-", json.dumps(result))
+
+    def test_optional_module_failures_preserve_global_comparison_and_budget(self):
+        self.assessment["sli_kind"] = "latency"
+        self.differential.update(route_baselines={"enabled": True}, segments={"enabled": True},
+                                 max_traces=2, cost_per_request=1)
+        self.settings["priority"] = dict(enabled=True, max_total_cost=4)
+        self.collector.return_value = dict(status="success", requests=[], http_requests=2)
+        modules = {
+            "incident_platform.route_baseline": SimpleNamespace(
+                resolve_baselines=Mock(side_effect=ValueError("private artifact"))
+            ),
+            "incident_platform.request_segments": SimpleNamespace(
+                compare_segments=Mock(side_effect=ValueError("private sample"))
+            ),
+        }
+        with patch.dict(sys.modules, modules), patch(
+            "incident_platform.differential_runtime.compare_requests", return_value={}
+        ) as compare:
+            summary = self.investigate()["cross_service"]["differential"]
+        compare.assert_called_once_with([], services=ANY, latency_threshold_ms=50)
+        self.assertNotIn("_resolved_baselines", self.collector.call_args.args[0]["investigation"]["differential"])
+        self.assertEqual(summary, dict(status="insufficient", cost=2, http_requests=2,
+                                       route_baseline_status="unavailable", segments=[]))
+        self.assertEqual(self.settings["priority"]["max_total_cost"], 4)
+
+    def test_failure_rate_does_not_resolve_latency_baselines(self):
+        self.differential.update(route_baselines={"enabled": True}, segments={"enabled": True})
+        self.collector.return_value = dict(status="success", requests=[], http_requests=2)
+        resolve = Mock()
+        segment = Mock(return_value=[])
+        modules = {
+            "incident_platform.route_baseline": SimpleNamespace(resolve_baselines=resolve),
+            "incident_platform.request_segments": SimpleNamespace(compare_segments=segment),
+        }
+        with patch.dict(sys.modules, modules):
+            self.investigate()
+        resolve.assert_not_called()
+        segment.assert_called_once_with([], latency_threshold_ms=None, route_baselines=None)
+        collector_settings = self.collector.call_args.args[0]["investigation"]["differential"]
+        self.assertNotIn("latency_threshold_ms", collector_settings)
+        self.assertNotIn("_resolved_baselines", collector_settings)
