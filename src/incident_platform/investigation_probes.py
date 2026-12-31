@@ -37,6 +37,11 @@ _SIGNALS = {
 _OPEN_KINDS = {"metric", "log", "trace"}
 _FRACTIONS = {"utilization", "timeout_rate", "error_rate", "cpu_throttle", "cache_hit_ratio"}
 _BINARY = {"change", "unavailable", "lock_conflict"}
+_RUNTIME_SIGNALS = {
+    "docker": "unavailable",
+    "kubernetes": "unavailable",
+    "postgresql": "lock_wait_ms",
+}
 
 
 def _identifier(value: object) -> str:
@@ -104,6 +109,33 @@ def _fresh(selector: str) -> str:
 
 def _metric_name(signal: str) -> str:
     return f"rca_investigation_{signal}"
+
+
+def _runtime_entries(config: dict, service: str) -> list[dict[str, str]]:
+    runtime = config.get("runtime_probes", {})
+    if (
+        not isinstance(runtime, dict)
+        or runtime.keys() - {"enabled", "services"}
+        or type(runtime.get("enabled", False)) is not bool
+    ):
+        raise ValueError("runtime probes require a boolean enabled setting")
+    if not runtime.get("enabled"):
+        return []
+    services = runtime.get("services", {})
+    if not isinstance(services, dict):
+        raise ValueError("runtime probe services must be an object")
+    entries = services.get(service, [])
+    if not isinstance(entries, list) or len(entries) > _MAX_PROBES:
+        raise ValueError("runtime probe service exceeds configuration limits")
+    scopes = []
+    for entry in entries:
+        if not isinstance(entry, dict) or entry.keys() != {"kind", "subject", "origin"}:
+            raise ValueError("runtime probe requires kind, subject and origin")
+        kind, subject, origin = (_identifier(entry[key]) for key in ("kind", "subject", "origin"))
+        if kind not in _RUNTIME_SIGNALS:
+            raise ValueError("unsupported runtime probe kind")
+        scopes.append(dict(kind=kind, subject=subject, origin=origin, signal=_RUNTIME_SIGNALS[kind]))
+    return scopes
 
 
 def _read_samples(
@@ -199,7 +231,7 @@ class _ProbeBatch:
 
     def run(
         self, key: str, scope: dict[str, str], start: float, end: float, *,
-        aggregation: str = "max", discovered: bool = False,
+        aggregation: str = "max", canonical: bool = False,
     ) -> list[dict]:
         with self.lock:
             if self.deadline is None:
@@ -207,25 +239,30 @@ class _ProbeBatch:
             if key not in self.cache:
                 try:
                     self.cache[key] = [
-                        self._collect(scope, start, end, aggregation=aggregation, discovered=discovered)
+                        self._collect(scope, start, end, aggregation=aggregation, canonical=canonical)
                     ]
                 except (ProviderError, ValueError, OverflowError):
                     self.cache[key] = []
             return [dict(item) for item in self.cache[key]]
 
     def _collect(
-        self, scope: dict[str, str], start: float, end: float, *, aggregation: str, discovered: bool
+        self, scope: dict[str, str], start: float, end: float, *, aggregation: str, canonical: bool
     ) -> dict:
         assert self.deadline is not None
         name = _metric_name(scope["signal"])
         metric = f"{name}{{{_matchers(scope)}}}"
         # Range response times are evaluation times, so check source freshness in PromQL.
-        expression = _fresh(metric)
         baseline_end = start - _FRESHNESS - _STEP
         reads = []
+        runtime = scope["kind"] in _RUNTIME_SIGNALS
         for window_start, window_end in (
             (start, end), (baseline_end - (end - start), baseline_end)
         ):
+            expression = _fresh(metric)
+            if runtime:
+                expression += f" and (timestamp({metric}) >= {window_start})"
+                # Allow a scrape to arrive within each window before evaluating it.
+                window_start += _STEP
             remaining = self.deadline - time.monotonic()
             if remaining <= 0:
                 raise ValueError("investigation probe deadline exhausted")
@@ -240,8 +277,8 @@ class _ProbeBatch:
         (incident_labels, incident), (baseline_labels, baseline) = reads
         if incident_labels != baseline_labels:
             raise ValueError("investigation probe series changed across windows")
-        if discovered and incident_labels != dict(scope, __name__=name):
-            raise ValueError("investigation probe series differs from the discovered series")
+        if canonical and incident_labels != dict(scope, __name__=name):
+            raise ValueError("investigation probe series differs from canonical labels")
         direction = -1 if aggregation == "min" else 1
         at, value = max(incident, key=lambda sample: (direction * sample[1], sample[0]))
         baseline_value = max(baseline, key=lambda sample: direction * sample[1])[1]
@@ -282,6 +319,18 @@ def build_probes(
     Discovered series must carry exactly the scope, kind, subject and signal
     labels, plus the metric name and optional origin. Aggregate log counts and
     span durations upstream before exposing them as recording metrics.
+
+    To opt in, set runtime_probes.enabled to true and add
+    runtime_probes.services[service] entries with kind, subject and origin.
+    Use docker and kubernetes with unavailable (0 for running/ready, 1 for
+    observed stopped/not ready), and postgresql with lock_wait_ms (observed
+    longest active lock wait in milliseconds, 0 after a successful scan with
+    no waits). Record these gauges continuously through existing telemetry.
+    Emit no sample for an unobserved target or an incomplete collection.
+    Runtime series require exactly the canonical labels, including origin.
+    Runtime reads start one step into each window and require source samples
+    from inside that window. Upstream rules must preserve source freshness,
+    including when a scrape or inventory lookup fails.
     """
     service = _identifier(service)
     scope = {key: _identifier(config.get(key)) for key in ("cluster_id", "namespace", "environment")}
@@ -330,12 +379,20 @@ def build_probes(
         if "origin" in entry:
             selectors["origin"] = _identifier(entry["origin"])
         probes[key] = partial(batch.run, key, selectors, grid_start, last, aggregation=aggregation)
+    runtime = _runtime_entries(config, service) if service in services else []
+    if len(probes) + len(runtime) > _MAX_PROBES:
+        raise ValueError("investigation probe service exceeds configuration limits")
+    for entry in runtime:
+        key = f'{entry["subject"]}:{entry["signal"]}'
+        if key in probes:
+            raise ValueError("duplicate investigation probe key")
+        probes[key] = partial(batch.run, key, dict(scope, **entry), grid_start, last, canonical=True)
     if discovery.get("enabled") and signals and len(probes) < _MAX_PROBES:
         for key, selectors in _discover(client, scope, signals, last).items():
             if key not in probes:
                 probes[key] = partial(
                     batch.run, key, selectors, grid_start, last,
-                    aggregation=signals[selectors["signal"]].aggregation, discovered=True,
+                    aggregation=signals[selectors["signal"]].aggregation, canonical=True,
                 )
             if len(probes) == _MAX_PROBES:
                 break
