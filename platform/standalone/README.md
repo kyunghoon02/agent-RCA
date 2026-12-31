@@ -17,6 +17,78 @@ Prometheus와 Alertmanager는 이 구성에 들어 있지 않다. 대상 서비�
 의존성을 설치한다. 로컬 실행에는 Docker Compose v2가 필요하다. 아래는 Linux 예시다.
 Windows PowerShell에서는 `./agent-rca` 대신 `.\agent-rca.cmd`를 쓴다.
 
+처음이라면 터미널에서 `./agent-rca init`을 실행한다. Prometheus 주소와 네임스페이스를
+확인하면 `app_operation_duration_seconds_count`의 `service`와 `operation` 라벨로
+후보를 찾는다. 목록에 원하는 항목이 없으면 직접 입력한다. 인증이 필요한 서버나
+다른 지표 이름을 쓰는 서비스에서는 후보가 비어 있을 수 있다.
+
+Docker, Git, kubectl 표시는 로컬에 명령이 있다는 뜻이다. OTel 표시는 수집기 명령 또는
+OTLP 환경 변수를 찾았다는 뜻이다. 실행 중인 서비스나 트레이스 수신 여부는 따로 확인한다.
+초기 설정만으로 대상 앱을 재시작하거나 Alertmanager의 설정을 바꾸지 않는다.
+
+보고서 작성과 과거 장애 검색은 별개다. 모델을 선택하지 않아도 규칙 기반 보고서를 만들 수 있다.
+[과거 장애 검색](../../knowledge/README.md)을 켜면 기본적으로 키워드로 찾는다.
+의미까지 비교하려면 하이브리드 검색을 따로 설정한다. 임베딩은 문장 간 유사도를 비교할 수 있게
+텍스트를 숫자 배열로 변환하는 과정이다. 기본 임베딩 제공자는 로컬 Ollama이며,
+OpenAI를 직접 선택하면 문서와 검색어가 외부로 전송된다.
+
+### 나중에 연결하거나 해제하기
+
+기본 프로젝트 경로는 현재 디렉터리 아래의 `.agent-rca`다. 다른 경로를 쓰면 각 명령에
+`--project-dir 경로`를 지정한다. 아래 예시는 필요한 명령만 골라 실행한다.
+
+```sh
+./agent-rca status
+./agent-rca config
+./agent-rca connect git --path ../checkout --service checkout
+./agent-rca connect otel --language python --service checkout
+./agent-rca connect prometheus --url http://localhost:9090
+./agent-rca connect model anthropic
+./agent-rca disconnect model
+./agent-rca disconnect git
+./agent-rca disconnect otel
+```
+
+`status`는 설정 상태를 보여준다. `config`는 인증 정보를 가린다. 실제 접근 가능 여부는
+`doctor`로 점검한다. 연결을 바꾸면 `start --dry-run`으로 구성을 확인한 뒤 `start`로 반영한다.
+Prometheus 연결을 해제하면 다시 연결할 때까지 분석 스택을 시작할 수 없다.
+Anthropic을 선택한 경우 실행할 셸에서 `ANTHROPIC_API_KEY`를 제공해야 한다.
+장애 근거가 외부로 전송되고 API 요금이 발생할 수 있다.
+
+### 연결 전에 확인할 사항
+
+- **Git**은 신뢰하는 로컬 저장소 한 곳을 선택한다. GitHub나 GitLab을 쓰면 먼저 평소 방식으로
+  복제해 둔다. 워커 두 개에 `.git` 디렉터리가 읽기 전용으로 연결된다. 커밋 이력과 원격 주소도
+  읽을 수 있으므로 인증 정보가 URL에 포함된 저장소는 사용하지 않는다. 커밋된 Python 파일이
+  50개 이하이고 작업 이름과 정확히 일치하는 함수가 하나라면 자동으로 연결을 시도한다.
+  `GET /health` 같은 경로만으로는 함수를 특정할 수 없다. `Mapping needed`가 표시되면
+  [함수 매핑](#배포와-함수-변경-대조)을 확인한다. 실제 비교에는 배포 전후 커밋과 실행 근거도 필요하다.
+- **OpenTelemetry**를 선택하면 로컬 수신기 설정과 `.agent-rca/otel/README.md`가 생성된다.
+  호스트에서 실행하는 앱은 생성된 안내에 따라 Python, Java, Node.js 계측을 적용하거나
+  기존 OTLP 내보내기를 연결한다. 포트 4318은 한 프로젝트만 사용할 수 있다.
+  `otel/settings.json`에 인증 토큰이 있으므로 프로젝트 설정 디렉터리는 공유하지 않는다.
+  연결을 해제해도 이미 실행 중인 앱과 수신기는 그대로 남는다. 앱을 원래 명령으로 다시 실행하고
+  해당 프로젝트의 `discovery`와 `discovery-api` 컨테이너를 정리한다.
+
+### 명령 인자로 초기화하기
+
+기존 자동화에서는 `init --non-interactive`로 질문을 건너뛴다. 여러 설정을 한 번에 적용하려면
+다음 예시를 `agent-rca.yaml`로 저장하고 `./agent-rca init --config agent-rca.yaml --non-interactive`를
+실행한다. 명령행에서 직접 지정한 값이 YAML보다 우선한다. 선택하지 않을 연동은 해당 줄을 뺀다.
+
+```yaml
+namespace: shop
+service: checkout
+operation: place_order
+alertname: CheckoutSlow
+prometheus_url: http://localhost:9090
+model: "off"
+git: {path: ../checkout, service: checkout}
+otel: {language: python, service: checkout}
+```
+
+아래는 별도 YAML 없이 초기화하는 예시다.
+
 ```sh
 ./agent-rca init --namespace shop --service checkout --operation place-order --alertname CheckoutSlow
 ./agent-rca discover --json

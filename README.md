@@ -34,7 +34,7 @@ In a second demo, the error rate for `POST /cart/checkout` rose from 0.2% to 11%
 
 ## Quick Start
 
-Choose a starting point based on what you want to investigate.
+With the [standalone prerequisites](platform/standalone/README.md#cli로-연결-준비하기) installed, run `./agent-rca init` in a terminal (`.\agent-rca.cmd init` on Windows). Choose a service and skip any optional connections you want to set up later. Run `./agent-rca status` to review the settings and `./agent-rca doctor` to check connectivity before starting.
 
 | Goal | What you need | Guide |
 | --- | --- | --- |

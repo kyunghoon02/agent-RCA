@@ -34,6 +34,8 @@ Agent RCA는 Prometheus 알림을 받으면 장애가 발생한 시점의 호출
 
 ## 빠른 시작
 
+[실행 환경](platform/standalone/README.md#cli로-연결-준비하기)을 준비한 뒤 터미널에서 `./agent-rca init`을 실행합니다. Windows에서는 `.\agent-rca.cmd init`을 사용합니다. 분석할 서비스를 선택하고 Git이나 OpenTelemetry 연결은 나중으로 미룰 수 있습니다. `./agent-rca status`로 설정을 확인한 뒤 `./agent-rca doctor`로 연결을 점검하세요.
+
 | 하고 싶은 일 | 시작할 곳 |
 | --- | --- |
 | Docker나 VM에서 실행 중인 서비스 연결 | [Docker Compose로 시작하기](platform/standalone/README.md) |
