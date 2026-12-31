@@ -29,6 +29,7 @@ services:
       DISCOVERY_LISTEN: ":4318"
       DISCOVERY_BACKEND_URL: http://discovery-api:8080
       DISCOVERY_FLUSH_SECONDS: "30"
+      DISCOVERY_CRITICAL_PATH_ENABLED: ${DISCOVERY_CRITICAL_PATH_ENABLED:-0}
     ports:
       - "127.0.0.1:4318:4318"
     depends_on:

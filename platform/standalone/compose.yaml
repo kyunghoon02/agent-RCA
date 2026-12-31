@@ -150,6 +150,11 @@ services:
       POSTGRES_USERNAME: agent_rca_viewer
       POSTGRES_PASSWORD: ${VIEWER_POSTGRES_PASSWORD:?set VIEWER_POSTGRES_PASSWORD in .env}
       VIEWER_BEARER_TOKEN: ${VIEWER_BEARER_TOKEN:?set VIEWER_BEARER_TOKEN in .env}
+      VIEWER_MEMORY_SEARCH_MODE: ${VIEWER_MEMORY_SEARCH_MODE:-lexical}
+      KNOWLEDGE_EMBEDDING_MODEL: ${KNOWLEDGE_EMBEDDING_MODEL:-qwen3-embedding:0.6b}
+      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://host.docker.internal:11434}
+    extra_hosts:
+      - host.docker.internal:host-gateway
     depends_on:
       incident-webhook:
         condition: service_healthy
