@@ -209,6 +209,20 @@ def _refresh_matches(
                     yield key, len(overlap)
 
 
+def _validated_details(result, service):
+    if "evidence_details" not in result:
+        return result
+    from .evidence_details import safe_details
+
+    result = result.copy()
+    details = safe_details(result, service)
+    if details:
+        result["evidence_details"] = details
+    else:
+        del result["evidence_details"]
+    return result
+
+
 class InvestigationHistory:
     def __init__(self, connect: ConnectionFactory) -> None:
         self._connect = connect
@@ -218,6 +232,7 @@ class InvestigationHistory:
         namespace: str, service: str, symptom: str, result: dict,
     ) -> None:
         """Keep the first recorded investigation, including on concurrent retries."""
+        result = _validated_details(result, service)
         guidance = result.get("memory_guidance")
         if isinstance(guidance, dict) and guidance.get("status") in (
             "matched", "no_match", "review", "unavailable"
@@ -237,11 +252,11 @@ class InvestigationHistory:
     def get(self, incident_id: str) -> dict | None:
         with _connection(self._connect) as connection, connection.cursor() as cursor:
             cursor.execute(
-                "SELECT result FROM active_investigations WHERE incident_id = %s",
+                "SELECT result, service FROM active_investigations WHERE incident_id = %s",
                 (incident_id,),
             )
             row = cursor.fetchone()
-        return _decode_document(row[0]) if row else None
+        return _validated_details(_decode_document(row[0]), row[1]) if row else None
 
     def prior_keys(
         self, *, incident_id: str, environment: str, cluster_id: str,

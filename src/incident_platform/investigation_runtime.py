@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping
 
 from .evidence import parse_time
+from .evidence_details import EvidenceDetails
 from .investigation_policy import needs_investigation
 
 _LOGGER = logging.getLogger(__name__)
@@ -205,6 +206,7 @@ def investigation_from_environment(
         _investigate(
             incident, report, config, prometheus_url, connect, model_enabled,
             memory_mode=memory_mode,
+            evidence_details=environment.get("RCA_EVIDENCE_DETAILS") == "1",
         )
 
     return follow_up
@@ -219,6 +221,7 @@ def _investigate(
     model_enabled: bool,
     *,
     memory_mode: str = "off",
+    evidence_details: bool = False,
     history_factory: Callable | None = None,
     probe_factory: Callable | None = None,
     investigator: Callable | None = None,
@@ -296,6 +299,7 @@ def _investigate(
     if history.get(incident_id) is not None:
         return
     identity = dict(incident_id=incident_id, service=service, symptom=symptom, **scope)
+    default_probe_factory = probe_factory is None
     if probe_factory is None:
         from .investigation_probes import build_probes
 
@@ -326,6 +330,7 @@ def _investigate(
     correlation = config.get("code_correlation")
     correlate = isinstance(correlation, Mapping) and correlation.get("enabled") is True
     deep = config.get("deep_probes")
+    details = EvidenceDetails(service) if evidence_details else None
 
     def run(target, budget=None, cost_shares=1):
         target_identity = {**identity, "service": target}
@@ -337,14 +342,21 @@ def _investigate(
                 prior_proposals = _optional_lookup(
                     history.prior_proposals, [], **target_identity, before=start
                 )
+        detail_options = {}
+        if details is not None:
+            capture = details if target == service else EvidenceDetails(target)
+            detail_options["detail_sink"] = capture.capture
         probes = probe_factory(
-            config, service=target, start=start, end=end, prometheus_url=prometheus_url
+            config, service=target, start=start, end=end, prometheus_url=prometheus_url,
+            **(detail_options if default_probe_factory else {}),
         )
         deep_keys = set()
         if isinstance(deep, Mapping) and deep.get("enabled") is True:
             from .deep_probes import build_deep_probes
 
-            extra = _optional_lookup(build_deep_probes, {}, config, service=target, start=start, end=end)
+            extra = _optional_lookup(
+                build_deep_probes, {}, config, service=target, start=start, end=end, **detail_options,
+            )
             deep_keys = extra.keys() - probes.keys()
             probes = {**probes, **{key: callback for key, callback in extra.items() if key in deep_keys}}
         memory_status, suggested_keys = "off", []
@@ -487,6 +499,12 @@ def _investigate(
         )
         result = {**result, "attribution": {**attribution, "affected_services": affected}}
     result = {**result, "selection": selection}
+    result.pop("evidence_details", None)
     if "report_id" in report:
         result["source_report_id"] = report["report_id"]
+    if details is not None:
+        try:
+            result = details.attach(result)
+        except Exception:
+            _LOGGER.warning("Investigation evidence details unavailable")
     history.save(**identity, result=result)
