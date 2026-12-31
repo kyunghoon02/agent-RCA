@@ -3,16 +3,18 @@
 python -m evaluation.live_lab.study --root DIR alerts
 python -m evaluation.live_lab.study --root DIR inspect --case ID --mode rca --tool metrics
 python -m evaluation.live_lab.study --root DIR inspect --case ID --mode active
+python -m evaluation.live_lab.study --root DIR inspect --case ID --mode integrated
 
 cases.jsonl rows contain case_id, environment (mono, msa or k8s), alert and
 observations. Each observation is an object under its tool name. Metrics use
 services[name] fields request_rate, error_rate and latency_ms. Run a metrics
-inspection to obtain the ranking in rca or memory mode. Memory and active
+inspection to obtain the ranking in rca or memory mode. Memory, active and integrated
 require the separate live_lab.history lookup to be prepared.
 Alerts include the static deployment catalog shared by all study modes.
 Memory refreshes at the first matching audit prefix with at least two distinct
 usable tool reads. Active refreshes when observed signals can match history and
-the investigator can still probe.
+the investigator can still probe. Integrated applies the product eligibility
+policy to the initial alert and projects the investigation into a report update.
 
 Use a fresh root per repetition. audit.sqlite3 enforces four reads per case
 and mode across processes. Keep raw snapshots outside evaluators' access.
@@ -29,10 +31,12 @@ import sqlite3
 import subprocess
 import sys
 
+from incident_platform import report_update
 from incident_platform.active_investigation import investigate
+from incident_platform.investigation_policy import needs_investigation
 from incident_platform.krca import APIEdgeSignal, APIRef, KRCADrilldownLocalizer, KRCADrilldownPolicy
 
-MODES = ("gpt", "rca", "memory", "active")
+MODES = ("gpt", "rca", "memory", "active", "integrated")
 BUDGET = 4
 PROTOCOL = "2024-11-05"
 ALERT_FIELDS = ("service", "operation", "error_rate", "latency_ms", "request_rate")
@@ -79,7 +83,11 @@ def _cases(root):
             environment = case["environment"]
             if not isinstance(environment, str) or environment not in DEPLOYMENT_CATALOG:
                 raise StudyError("unknown case environment")
-            case["alert"] = {key: case["alert"][key] for key in ALERT_FIELDS}
+            alert = case["alert"]
+            case["alert"] = {
+                "service": alert["service"], "operation": alert["operation"],
+                **{key: alert.get(key) for key in ALERT_FIELDS[2:]},
+            }
             cases[case_id] = case
     return cases
 
@@ -286,6 +294,33 @@ def _number(value):
     return type(value) in (float, int) and math.isfinite(value) and value >= 0
 
 
+def _initial_report(case_id, alert):
+    """Map the public alert to the product's initial SLI report contract."""
+    error_rate = alert.get("error_rate")
+    latency = alert.get("latency_ms")
+    traffic = alert.get("request_rate")
+    valid_error = _number(error_rate) and error_rate <= 1
+    valid_latency = _number(latency)
+    kind = "latency"
+    if valid_error and error_rate >= 0.05:
+        status, kind = "DEGRADED", "failure_rate"
+    elif valid_latency and latency >= 500:
+        status = "DEGRADED"
+    elif valid_error and valid_latency and _number(traffic) and traffic > 0:
+        status = "NOT_DEGRADED"
+    else:
+        status = "INSUFFICIENT_DATA"
+    return {
+        "report_id": f"rpt-{case_id}",
+        "root_cause": None,
+        "sli_assessment": {
+            "entrypoint": {"service": alert["service"]},
+            "sli_kind": kind,
+            "impact": {"status": status, "kind": kind},
+        },
+    }
+
+
 def _probe_value(name, payload, service):
     """Extract a measured value or return None for unavailable observations."""
     if "error" in payload:
@@ -316,7 +351,7 @@ def _probe_value(name, payload, service):
     return None
 
 
-def _active(alert, environment, fetch, *, budget, tool=None):
+def _active(alert, environment, fetch, *, budget, tool=None, initial_report=None, case_id=None):
     """Select tools through the product investigator within the shared budget.
 
     Zero is the reference for error rate, readiness failure and lock waits.
@@ -405,7 +440,7 @@ def _active(alert, environment, fetch, *, budget, tool=None):
     )
     attribution = result.get("attribution", {})
     resource_services = {service: service, "database": "db"}
-    return {
+    response = {
         "ranking": ranking, "memory": history, "observations": observations,
         "calls": calls, "call_count": len(calls),
         "investigation": {
@@ -425,6 +460,20 @@ def _active(alert, environment, fetch, *, budget, tool=None):
             },
         },
     }
+    if initial_report is not None:
+        impact = initial_report["sli_assessment"]["impact"]
+        affected = [alert["service"]] if impact["status"] == "DEGRADED" else []
+        report_id = initial_report["report_id"]
+        result["selection"] = {
+            "service": service, "entrypoint": alert["service"],
+            "reason": "unique_leader" if ranking else "entrypoint",
+        }
+        result["source_report_id"] = report_id
+        result["attribution"] = {**attribution, "affected_services": affected}
+        response["investigation"]["attribution"]["affected_services"] = affected
+        response["initial_status"] = impact["status"]
+        response["analysis_update"] = report_update.analysis_update(case_id, report_id, result)
+    return response
 
 
 def run_live_active(alert, environment, fetch):
@@ -436,9 +485,17 @@ def run_live_active(alert, environment, fetch):
 
 
 def _inspect(root, case_id, mode, case, tool):
-    if mode != "active" and tool is None:
+    if mode not in ("active", "integrated") and tool is None:
         raise StudyError("--tool is required outside active mode")
     used = _audit(root, case_id, mode)
+    initial_report = _initial_report(case_id, case["alert"]) if mode == "integrated" else None
+    if initial_report is not None and not needs_investigation(initial_report):
+        return {
+            "case_id": case_id, "mode": mode, "used": used,
+            "initial_status": initial_report["sli_assessment"]["impact"]["status"],
+            "ranking": [], "memory": [], "observations": {}, "investigation": None,
+            "analysis_update": None, "calls": [], "call_count": 0,
+        }
     if used >= BUDGET:
         raise StudyError("tool budget exhausted")
     command = [
@@ -450,9 +507,10 @@ def _inspect(root, case_id, mode, case, tool):
     ) as process:
         try:
             client = SnapshotClient(process)
-            if mode == "active":
+            if mode in ("active", "integrated"):
                 result = _active(case["alert"], case["environment"], client.fetch,
-                                 budget=BUDGET - used, tool=tool)
+                                 budget=BUDGET - used, tool=tool,
+                                 initial_report=initial_report, case_id=case_id)
             else:
                 observation = client.fetch(tool)
                 result = {"tool": tool, "observation": observation}
