@@ -239,6 +239,61 @@ Neo4j를 쓰던 이전 구성에서 올릴 때는 `docker compose up --detach --
 [로컬 장애 평가](../../evaluation/active_investigation/README.md)에서 직접 계측한 경우와
 증거가 빠진 경우를 비교할 수 있다.
 
+### 저장된 조사 결과 평가하기
+
+아래 예시는 7월에 저장한 조사 결과를 8월 8일 이전까지의 검토 기록으로 평가한다.
+환경과 기간은 실제 데이터에 맞게 바꾼다. 조회 기간은 최대 90일이며 기본 100건,
+최대 500건을 읽는다. `selection.truncated`가 참이면 조회 기간을 나눈다.
+
+```sh
+docker compose exec agent-worker python /app/tools/evaluate_investigation_history.py \
+  --environment dev --cluster dev-krca --namespace online-boutique \
+  --since 2026-07-01T00:00:00Z --until 2026-08-01T00:00:00Z \
+  --as-of 2026-08-08T00:00:00Z --cohort experiment
+```
+
+실험은 `experiment`, 실제 장애는 `real`로 구분한다. 실험 표시가 빠진 데이터가 섞이지
+않았는지 먼저 확인한다. 서비스 순위는 운영자가 확인한 서비스명과 비교한다.
+공동 1위 두 곳 중 한 곳만 정답이면 1위 적중으로 세지 않는다.
+원인 평가는 별도로 집계하므로 서비스 순위가 맞아도 원인이 확인됐다는 의미는 아니다.
+검토자는 `confirmed_cause`에 등록 코드(예: `exhaustion` 또는 `family:exhaustion`)를
+기록하거나, 미등록 가설이면 `title:` 뒤에 제목을 적는다. 자유 서술은 예측과 일치해도
+`unscorable`로 분류해 채점과 보정에서 제외한다. 원본 장애나 라벨 객체가 없는 행도
+이력에서 제외한다. 조회 한도를 적용한 뒤 제외하므로 실제 표본은 요청한 건수보다 적을 수 있다.
+
+다른 분석 결과와 비교하려면 워커 안에서 읽을 수 있는 JSON 파일을 `--comparisons`로
+지정한다. 분석 방법별로 장애 ID를 키로 두고 `input_as_of`와 `result`를 제공한다.
+비교 대상에는 당시 볼 수 있었던 정보만 사용한다. 도구는 신고한 입력 시각이 조사 저장
+시각보다 늦거나 검토 시각 이후인 사례를 제외한다. 실제 입력 내용까지 검증하지는 않는다.
+소요 시간과 비용은 측정값이 있는 사례만 집계한다.
+
+### 추가 조사를 별도 워커에서 실행하기
+
+알림이 몰릴 때는 보고서를 생성하는 워커와 후속 조사를 실행하는 워커를 분리할 수 있다.
+위의 설정 파일과 Prometheus 주소를 준비한 뒤 같은 `.env`에 다음 값을 설정한다.
+
+```dotenv
+ACTIVE_INVESTIGATION_ASYNC=true
+COMPOSE_PROFILES=async-investigation
+INVESTIGATION_WORKER_POLL_SECONDS=2
+```
+
+두 설정을 함께 적용해야 한다. 프로필을 켜지 않으면 새 보고서의 조사 요청은 저장되지만
+소비자가 실행되지 않는다. 다음은 조사 워커 두 개를 띄우고 큐 상태를 확인하는 예다.
+
+```sh
+docker compose up -d --build --scale investigation-worker=2
+docker compose exec investigation-worker python /app/tools/run_investigation_worker.py --stats
+```
+
+비동기 모드에서는 새 SLI 보고서와 조사 요청을 같은 트랜잭션에서 저장한다.
+기존 보고서는 소급 조사하지 않는다. 워커는 등록 대기 중인 요청을 한 번에 최대 10개씩
+큐에 전달한다. 큐는 심각도를 기준으로 처리하며 5분 이상 대기한 작업을 우선한다.
+기본 동시 처리 한도는 전체 4건, 같은 범위의 알림 진입 서비스마다 1건이다.
+실패한 작업은 15초, 30초 후에 재시도하며 첫 시도를 포함해 최대 3회 실행한다.
+작업 점유 기한은 180초다. 기한이 지나면 다른 워커가 다시 실행할 수 있어 외부 조회가
+중복될 수 있다. `--stats`는 큐에 전달된 작업을 집계한다.
+
 ### 서비스 순위와 조사 순서
 
 기존 근거 선별과 SLI 순위 계산은 그대로 실행된다. 추가 조사 설정 JSON 최상위에
@@ -247,6 +302,76 @@ Neo4j를 쓰던 이전 구성에서 올릴 때는 `docker compose up --detach --
 관측 항목과 과거 사례를 조회한다. 동점이거나 후보를 신뢰할 수 없으면 주문 API로 돌아간다.
 선택한 서비스가 설정에 없으면 건너뛴다. 기본값은 진입점 조사이며 한 번에 한 서비스를 조사한다.
 Viewer의 추가 조사 패널에서 알림 진입점과 실제 조사 대상을 확인할 수 있다.
+
+여러 서비스를 함께 조사하려면 같은 JSON 최상위에 `"multi_service": {"enabled": true}`를
+추가한다. 기본 조사 대상과 알림 진입점을 우선 포함하고, 조회가 허용된 SLI 상위 후보까지
+최대 세 서비스에 조회 기회 8회를 나눠 배정한다. 각 서비스는 자기 관측값과 과거 사례를 쓴다.
+결제 오류가 주문 오류보다 먼저 시작됐고 주문이 결제를 호출했다면 결제 쪽을 먼저 살펴볼 수 있다.
+시작 시각 차이가 허용 오차 안에 있으면 시간만으로 전파 방향을 정하지 않는다.
+추가 조사 순위와 전파 후보는 원래 보고서의 판정을 바꾸지 않는다.
+
+### 조회 비용과 신뢰도 보정
+
+다음은 조사 설정 JSON에 넣을 수 있는 예시다. 두 기능 모두 기본적으로 꺼져 있다.
+
+```json
+{
+  "investigation": {
+    "priority": {
+      "enabled": true,
+      "default_cost": 1,
+      "costs": {"place-order:deep_span_p95_ms_increase": 3},
+      "max_total_cost": 8,
+      "max_exploration_probes": 1
+    },
+    "calibration": {
+      "enabled": false,
+      "lookback_days": 90,
+      "limit": 500,
+      "minimum_cases": 30,
+      "required_accuracy": 0.9
+    }
+  }
+}
+```
+
+우선순위는 조회 한 번으로 가설을 얼마나 잘 구분할 수 있을지 추정한 뒤 설정한 비용으로 나눠
+계산한다. 예시에서 span 조회 하나는 일반 조회 세 번과 같은 예산을 쓴다. 이 값은 상대 비용으로,
+실제 청구액이나 HTTP 요청 수와 다르다. 여러 서비스가 예산을 똑같이 나눠 쓰며 한 서비스에서
+남은 예산은 다른 서비스로 넘기지 않는다. 조회 순서를 정할 때 쓰는 확률은 가정이며 원인을
+확정하는 근거로 쓰지 않는다.
+
+보정을 켜면 조사 시작 전에 검토를 마친 같은 환경·클러스터·네임스페이스·서비스의 실제 장애를
+참조한다. 같은 신뢰 단계에서 비교 가능한 사례가 최소 30건이고, 정답률의 95% 윌슨 신뢰구간
+상한도 목표치에 못 미칠 때만 `suspected`로 낮춘다. 이력으로 신뢰 단계를 높이지 않는다.
+
+### 로그와 트레이스 직접 조회
+
+[설정 예시](../../config/examples/deep-probes.json)의 `deep_probes`를 기존 조사 JSON에
+추가하고 `enabled`를 켠다. 조회 대상 서비스와 환경은 기존 설정과 일치해야 한다.
+`.env`에 필요한 주소만 `RCA_DEEP_LOKI_URL`, `RCA_DEEP_TEMPO_URL`로 지정한다.
+워커는 `tenant`를 `X-Scope-OrgID`로 보낸다. 이 헤더는 테넌트를 구분한다.
+별도 인증이 필요하면 인증을 처리하는 내부 프록시를 사용한다. URL에 자격 증명을 넣지 않는다.
+
+- Loki 스트림에는 `cluster_id`, `namespace`, `environment`, `service` 라벨이 필요하다.
+  JSON 로그의 `path`와 `outcome`(`ok`, `error`), `exception`, `frame`을 허용 목록과 대조한다.
+  로그 건수는 요청당 로그가 여러 개일 때 실제 요청 수와 다를 수 있다.
+- Tempo는 리소스의 `k8s.cluster.name`, `k8s.namespace.name`, `deployment.environment.name`,
+  `service.name`을 확인하고 등록한 span 이름별 지연 시간을 비교한다.
+- 조사 구간은 30초부터 1시간까지다. 직전의 같은 길이 구간을 기준으로 삼는다.
+  조사 결과에는 별칭과 집계값을 남긴다. 조회 한도에 걸려 자료가 불완전하면 정상으로 간주하지 않는다.
+
+### 배포와 함수 변경 대조
+
+[코드 대조 예시](../../config/examples/code-correlation.json)의 `code_correlation`을
+기존 설정에 추가한다. `enabled`를 켜고 관측 대상 별칭과 파일, 함수 이름을 연결한다.
+`.env`의 `KRCA_CHECKOUT_GIT_DIR`에 두 배포 커밋을 모두 보유한 로컬 저장소 루트를 지정한 뒤
+`docker compose -f compose.yaml -f compose.code-correlation.yaml up -d --build`로 시작한다.
+두 워커에 해당 저장소가 읽기 전용으로 연결된다.
+
+`lookback_seconds`는 조사 시작 전 배포를 얼마나 거슬러 찾을지 정한다.
+기본값은 0초, 예시는 30분, 상한은 24시간이다. 관측 구간은 늘어나지 않는다.
+배포 전후 SHA와 변경 줄이 관측된 함수에 겹쳐도 해당 배포를 장애 원인으로 확정하지 않는다.
 
 ### 미등록 원인 조사
 

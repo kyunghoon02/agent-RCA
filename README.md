@@ -121,6 +121,8 @@ further investigation.
 | Operator question | Where to look |
 | --- | --- |
 | Which call took the most time? | [Sampled request paths](discovery/README.md) show how much latency each hop contributed. |
+| Where did errors start? | [Cross-service investigation](platform/standalone/README.md#서비스-순위와-조사-순서) compares onset times along the call path and shows possible propagation. |
+| Did a recent deployment touch the affected function? | [Deployment correlation](platform/standalone/README.md#배포와-함수-변경-대조) links observations to changed lines in a local Git checkout. A match alone cannot establish cause. |
 | How many requests were affected? | [Feature SLOs](config/examples/slo-checkout.md) track failed requests and error budget consumption. |
 | Has this happened before? | [Incident Memory](knowledge/README.md) combines keyword and vector search with optional local embeddings. |
 | Did the fix work? | [Recovery checks](platform/standalone/README.md#복구-조치-후-sli-확인) compare post-action metrics and check that traffic is still flowing. |

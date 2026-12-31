@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+from datetime import timedelta
 from inspect import Parameter, signature
 from pathlib import Path
 from typing import Any, Callable, Mapping
@@ -59,6 +60,57 @@ def _optional_lookup(lookup, default, /, *args, **kwargs):
         return default
 
 
+def _priority_settings(settings):
+    from .probe_priority import ProbePriority
+
+    priority = settings.get("priority")
+    if not isinstance(priority, dict) or priority.get("enabled") is not True:
+        return None
+    try:
+        ProbePriority((), (), priority)
+    except ValueError:
+        _LOGGER.warning("Invalid investigation priority configuration", exc_info=True)
+        # An invalid estimate must never allow spending past an explicit cap.
+        if priority.get("max_total_cost") is not None:
+            return {"enabled": True, "max_total_cost": 0}
+        return None
+    return priority
+
+
+def _calibrate_result(settings, labels: dict | None, identity, start, connect, result):
+    from .incident_replay import MAX_LIMIT, MAX_PERIOD
+    from .investigation_calibration import (
+        DowngradePolicy, HistoryScope, ReviewedInvestigation,
+        _cohort_matches, calibrate_finding, load_history,
+    )
+
+    if not _cohort_matches(labels, "real") or not result.get("findings"):
+        return result
+    days = settings.get("lookback_days", MAX_PERIOD.days)
+    limit = settings.get("limit", MAX_LIMIT)
+    minimum = settings.get("minimum_cases", 30)
+    accuracy = settings.get("required_accuracy", 0.9)
+    if type(days) is not int or type(limit) is not int or type(minimum) is not int:
+        raise ValueError("calibration lookback_days, limit and minimum_cases must be integers")
+    if type(accuracy) not in (int, float):
+        raise ValueError("calibration required_accuracy must be numeric")
+    policy = DowngradePolicy(enabled=True, minimum_cases=minimum, required_accuracy=accuracy)
+    scope = HistoryScope(
+        environment=identity["environment"], cluster=identity["cluster_id"],
+        namespace=identity["namespace"], service=identity["service"], cohort="real",
+        since=start - timedelta(days=days), until=start, as_of=start, limit=limit,
+    )
+    history, _ = load_history(connect, scope)
+    current = ReviewedInvestigation(
+        identity["incident_id"], scope.environment, scope.cluster, scope.namespace,
+        scope.service, scope.cohort, start, result,
+    )
+    return {**result, "findings": [
+        calibrate_finding(finding, current, history, policy)
+        for finding in result["findings"]
+    ]}
+
+
 def investigation_from_environment(
     environment: Mapping[str, str],
     connect: Callable,
@@ -100,7 +152,11 @@ def _investigate(
     assessment = report.get("sli_assessment")
     if not assessment or incident["status"] != "REPORTED":
         return
-    labels = incident["alert"]["labels"]
+    alert = incident.get("alert")
+    labels = alert.get("labels") if isinstance(alert, Mapping) else None
+    calibration_labels = labels if isinstance(labels, dict) else None
+    if not isinstance(labels, Mapping):
+        labels = {}
     source = incident.get("source_entity") or {}
     scope_sources = {
         "environment": (
@@ -163,43 +219,115 @@ def _investigate(
     if history.get(incident_id) is not None:
         return
     identity = dict(incident_id=incident_id, service=service, symptom=symptom, **scope)
-    prior_keys = _optional_lookup(history.prior_keys, [], **identity, before=start)
-    prior_proposals = []
-    if hasattr(history, "prior_proposals"):
-        prior_proposals = _optional_lookup(history.prior_proposals, [], **identity, before=start)
-
     if probe_factory is None:
         from .investigation_probes import build_probes
 
         probe_factory = build_probes
-    probes = probe_factory(
-        config, service=service, start=start, end=end, prometheus_url=prometheus_url
-    )
     if signal_hint_factory is None:
         from . import investigation_probes
 
         signal_hint_factory = getattr(investigation_probes, "signal_hints", None)
-    signal_hints = {}
-    if signal_hint_factory is not None:
-        signal_hints = _optional_lookup(signal_hint_factory, {}, config, service, list(probes))
     if investigator is None:
         from .active_investigation import investigate
 
         investigator = investigate
-    planner = None
-    if model_enabled:
-        if planner_factory is None:
-            from .active_investigation import make_planner_from_environment
+    if model_enabled and planner_factory is None:
+        from .active_investigation import make_planner_from_environment
 
-            planner_factory = make_planner_from_environment
-        planner = planner_factory()
+        planner_factory = make_planner_from_environment
     # Older investigators still accept the original runtime arguments.
     parameters = signature(investigator).parameters
     accepts_kwargs = any(param.kind == Parameter.VAR_KEYWORD for param in parameters.values())
-    hints = dict(signal_hints=signal_hints, prior_proposals=prior_proposals)
-    result = investigator(
-        service=service, start=start, end=end, probes=probes,
-        prior_keys=prior_keys, planner=planner,
-        **{key: value for key, value in hints.items() if accepts_kwargs or key in parameters},
-    )
+
+    def accepts(name):
+        return accepts_kwargs or name in parameters
+
+    settings = config.get("investigation")
+    settings = settings if isinstance(settings, Mapping) else {}
+    priority = _priority_settings(settings)
+    calibration = settings.get("calibration")
+    correlation = config.get("code_correlation")
+    correlate = isinstance(correlation, Mapping) and correlation.get("enabled") is True
+    deep = config.get("deep_probes")
+
+    def run(target, budget=None, cost_shares=1):
+        target_identity = {**identity, "service": target}
+        prior_keys = _optional_lookup(history.prior_keys, [], **target_identity, before=start)
+        prior_proposals = []
+        if hasattr(history, "prior_proposals"):
+            prior_proposals = _optional_lookup(
+                history.prior_proposals, [], **target_identity, before=start
+            )
+        probes = probe_factory(
+            config, service=target, start=start, end=end, prometheus_url=prometheus_url
+        )
+        deep_keys = set()
+        if isinstance(deep, Mapping) and deep.get("enabled") is True:
+            from .deep_probes import build_deep_probes
+
+            extra = _optional_lookup(build_deep_probes, {}, config, service=target, start=start, end=end)
+            deep_keys = extra.keys() - probes.keys()
+            probes = {**probes, **{key: callback for key, callback in extra.items() if key in deep_keys}}
+        hints = dict(prior_proposals=prior_proposals, signal_hints={})
+        if priority is not None:
+            hints["priority_config"] = priority
+            if priority.get("max_total_cost") is not None:
+                if cost_shares > 1:
+                    hints["priority_cost_shares"] = cost_shares
+                if not accepts("priority_config") or (
+                    cost_shares > 1 and not accepts("priority_cost_shares")
+                ):
+                    budget = 0
+        if budget is not None:
+            if accepts("max_probes"):
+                hints["max_probes"] = budget
+            else:
+                ordered = dict.fromkeys([key for key in prior_keys if key in probes] + sorted(probes))
+                probes = {key: probes[key] for key in list(ordered)[:budget]}
+        if signal_hint_factory is not None:
+            hints["signal_hints"] = _optional_lookup(
+                signal_hint_factory, {}, config, target, [key for key in probes if key not in deep_keys]
+            )
+        if deep_keys:
+            from .deep_probes import _SIGNALS
+
+            public_signals = {signal for signals in _SIGNALS.values() for signal in signals}
+            hints["signal_hints"] = {
+                **hints["signal_hints"],
+                **{key: signal for key in probes if key in deep_keys
+                   and (signal := key.partition(":")[2]) in public_signals},
+            }
+        result = investigator(
+            service=target, start=start, end=end, probes=probes,
+            prior_keys=prior_keys, planner=planner_factory() if model_enabled else None,
+            **{key: value for key, value in hints.items() if accepts(key)},
+        )
+        if isinstance(calibration, Mapping) and calibration.get("enabled") is True:
+            result = _optional_lookup(
+                _calibrate_result, result, calibration, calibration_labels, target_identity, start, connect, result
+            )
+        if correlate:
+            from .code_correlation import correlate_code
+
+            correlations = _optional_lookup(
+                correlate_code, [], config, connect=connect, service=target,
+                start=start, end=end, observations=result.get("observations", []),
+            )
+            result = {**result, "code_correlations": correlations}
+        return result
+
+    multi_service = config.get("multi_service")
+    if isinstance(multi_service, Mapping) and multi_service.get("enabled") is True:
+        from .cross_service_investigation import run_cross_service, select_targets
+
+        targets = select_targets(
+            assessment, report.get("fault_localization"), scope, services, service, entrypoint
+        )
+        result = run_cross_service(
+            assessment, targets, service,
+            lambda target, budget: run(target, budget, len(targets)),
+            include_correlations=correlate,
+        )
+    else:
+        result = run(service)
     history.save(**identity, result={**result, "selection": selection})

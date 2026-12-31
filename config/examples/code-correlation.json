@@ -1,0 +1,24 @@
+{
+  "cluster_id": "dev-krca",
+  "namespace": "online-boutique",
+  "environment": "dev",
+  "code_correlation": {
+    "enabled": false,
+    "lookback_seconds": 1800,
+    "services": {
+      "checkoutservice": {
+        "cluster_id": "dev-krca",
+        "namespace": "online-boutique",
+        "environment": "dev",
+        "repository_env": "KRCA_CHECKOUT_GIT_DIR",
+        "functions": [
+          {
+            "file": "checkout/orders.py",
+            "function": "OrderService.place_order",
+            "subjects": ["place-order", "checkout.place_order"]
+          }
+        ]
+      }
+    }
+  }
+}

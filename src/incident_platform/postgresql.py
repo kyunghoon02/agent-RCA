@@ -396,8 +396,14 @@ def apply_migrations(
 class PostgreSQLIncidentRepository:
     """Transaction-safe PostgreSQL implementation of IncidentRepository."""
 
-    def __init__(self, connection_factory: ConnectionFactory) -> None:
+    def __init__(
+        self,
+        connection_factory: ConnectionFactory,
+        *,
+        investigation_outbox: bool = False,
+    ) -> None:
         self._connection_factory = connection_factory
+        self._investigation_outbox = investigation_outbox
 
     def create_or_get_by_deduplication_key(
         self,
@@ -788,7 +794,7 @@ class PostgreSQLIncidentRepository:
         incident_id = candidate["incident_id"]
         with _connection(self._connection_factory) as connection:
             with connection.cursor() as cursor:
-                self._locked_incident(cursor, incident_id)
+                incident = self._locked_incident(cursor, incident_id)
                 cursor.execute(
                     """
                     SELECT incident_id, document FROM context_packages
@@ -835,6 +841,22 @@ class PostgreSQLIncidentRepository:
                     ),
                 )
                 if cursor.fetchone() is not None:
+                    if self._investigation_outbox and candidate.get("sli_assessment"):
+                        # Capture the worker input in the report transaction.
+                        # The queue retains this snapshot through relay
+                        # acknowledgement and retries.
+                        snapshot = {
+                            **incident,
+                            "status": "REPORTED",
+                            "updated_at": candidate["generated_at"],
+                        }
+                        cursor.execute(
+                            """
+                            INSERT INTO investigation_outbox (report_id, incident)
+                            VALUES (%s, %s::jsonb)
+                            """,
+                            (candidate["report_id"], _json(snapshot)),
+                        )
                     return
                 cursor.execute(
                     """

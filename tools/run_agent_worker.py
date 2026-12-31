@@ -146,6 +146,7 @@ class AgentWorkerRuntimeConfig:
     skip_related_sli_model: bool = False
     incident_memory_enabled: bool = False
     knowledge_retrieval: str = "lexical"
+    investigation_async: bool = False
 
     def __post_init__(self) -> None:
         validate_claim_request(
@@ -283,6 +284,7 @@ class AgentWorkerRuntimeConfig:
             knowledge_retrieval=os.environ.get(
                 "AGENT_RCA_KNOWLEDGE_RETRIEVAL", "lexical"
             ),
+            investigation_async=_boolean_environment("ACTIVE_INVESTIGATION_ASYNC"),
         )
 
 
@@ -356,6 +358,18 @@ class AgentWorker:
             "circuit_open": circuit_open,
             "consecutive_failures": self._consecutive_failures,
         }
+
+    @staticmethod
+    def _run_investigation(follow_up, run: AgentRCAServiceRun, incident_id: str) -> None:
+        if follow_up is None:
+            return
+        try:
+            follow_up(run.incident, run.report)
+        except Exception as error:
+            logger.warning(
+                "Active investigation failed for %s (%s)",
+                incident_id, type(error).__name__,
+            )
 
     def process_one(self) -> Mapping[str, object]:
         started = perf_counter()
@@ -504,6 +518,11 @@ class AgentWorker:
             if related is not None
             else {}
         )
+        follow_up = (
+            self._investigation
+            if not self._config.investigation_async and run.report.get("sli_assessment")
+            else None
+        )
         try:
             self._work.complete(
                 claim,
@@ -526,14 +545,7 @@ class AgentWorker:
                 "reaped": reaped,
             }
         completion_ms = (perf_counter() - completion_started) * 1000
-        if self._investigation is not None and run.report.get("sli_assessment"):
-            try:
-                self._investigation(run.incident, run.report)
-            except Exception as error:
-                logger.warning(
-                    "Active investigation failed for %s (%s)",
-                    claim.incident_id, type(error).__name__,
-                )
+        self._run_investigation(follow_up, run, claim.incident_id)
         # A deterministic report may have no audit; its model usage is then zero.
         audit = run.audit or {"agent_run_id": None, "model": None, "usage": {}}
         usage = audit["usage"]
@@ -833,7 +845,9 @@ def build_worker(
     # The worker polls every few seconds; keep one connection across polls.
     connection_factory = ReusableConnectionFactory(connect)
     atexit.register(connection_factory.close)
-    incident_repository = PostgreSQLIncidentRepository(connection_factory)
+    incident_repository = PostgreSQLIncidentRepository(
+        connection_factory, investigation_outbox=config.investigation_async
+    )
     work_repository = PostgreSQLIncidentAnalysisWorkRepository(connection_factory)
     service = SLIAwareRCAService(
         incident_repository,
@@ -860,8 +874,10 @@ def build_worker(
     investigation = investigation_from_environment(
         os.environ, _postgres_connection_factory(config, statement_timeout_ms=20_000)
     )
+    if config.investigation_async and investigation is None:
+        raise ValueError("Async investigation requires ACTIVE_INVESTIGATION_CONFIG and PROMETHEUS_URL")
     return AgentWorker(
-        config, work_repository, service, investigation=investigation
+        config, work_repository, service, investigation=investigation,
     ), queue_telemetry
 
 
