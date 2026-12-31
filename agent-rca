@@ -1,0 +1,3 @@
+#!/bin/sh
+root=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd) || exit 1
+exec "${AGENT_RCA_PYTHON:-python3}" "$root/tools/agent_rca_cli.py" "$@"

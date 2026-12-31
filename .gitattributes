@@ -1,2 +1,3 @@
 *.patch -whitespace
 platform/standalone/initdb/* text eol=lf
+/agent-rca text eol=lf
