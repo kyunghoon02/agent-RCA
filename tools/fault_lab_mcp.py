@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import json
 import sys
+from collections import Counter, defaultdict
 from pathlib import Path
 
 if __package__:
@@ -50,7 +51,21 @@ def project_request(request, where):
     }
     if "duration_ms" in request:
         projected["duration_ms"] = measurement(request["duration_ms"], f"{where}.duration_ms")
-    for span in spans:
+    if type(request.get("cache_hit")) is bool:
+        projected["cache_hit"] = request["cache_hit"]
+    raw_ids = [
+        span.get("span_id") if isinstance(span, dict) else None for span in spans
+    ]
+    counts = Counter(value for value in raw_ids if isinstance(value, str) and value)
+    aliases = {
+        value: f"span-{index}"
+        for index, value in enumerate(raw_ids, 1)
+        if isinstance(value, str) and value and counts[value] == 1
+    }
+    has_topology = False
+    malformed_timing = False
+    children = defaultdict(list)
+    for span, raw_id in zip(spans, raw_ids):
         if not isinstance(span, dict) or type(span.get("error")) is not bool:
             raise ValueError(f"{where}.spans: each span must supply a boolean error")
         public_span = {
@@ -62,7 +77,36 @@ def project_request(request, where):
             public_span["self_ms"] = measurement(span["self_ms"], f"{where}.spans.self_ms")
             if public_span["self_ms"] > public_span["duration_ms"]:
                 raise ValueError(f"{where}.spans.self_ms: cannot exceed duration_ms")
+        if type(span.get("cache_hit")) is bool:
+            public_span["cache_hit"] = span["cache_hit"]
+        has_topology |= any(key in span for key in ("span_id", "parent_span_id", "start_ms"))
+        span_id = aliases.get(raw_id) if isinstance(raw_id, str) else None
+        if span_id is not None:
+            public_span["span_id"] = span_id
+            parent = span.get("parent_span_id")
+            if parent == "" or ("parent_span_id" in span and parent is None):
+                public_span["parent_span_id"] = ""
+                children[""].append(span_id)
+            elif isinstance(parent, str) and parent in aliases:
+                public_parent = aliases[parent]
+                public_span["parent_span_id"] = public_parent
+                children[public_parent].append(span_id)
+        if "start_ms" in span:
+            try:
+                public_span["start_ms"] = measurement(span["start_ms"], f"{where}.spans.start_ms")
+            except ValueError:
+                malformed_timing = True
         projected["spans"].append(public_span)
+    if has_topology or request.get("topology_complete") is True:
+        # Every unique span must be reachable from a single explicit root.
+        # Disconnected spans include cycles and links to missing parents.
+        reachable = list(children[""])
+        for span_id in reachable:
+            reachable.extend(children[span_id])
+        if len(children[""]) != 1 or len(reachable) != len(spans) or malformed_timing:
+            projected["topology_complete"] = False
+    if request.get("topology_complete") is False:
+        projected["topology_complete"] = False
     return projected
 
 
