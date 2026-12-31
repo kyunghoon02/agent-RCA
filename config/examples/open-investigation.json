@@ -5,7 +5,7 @@
   "discovery": {"enabled": true},
   "open_signals": {
     "checkoutservice": {
-      "cache_hit_ratio": {"kind": "metric", "alias": "cache_hit_ratio"},
+      "cache_hit_ratio": {"kind": "metric", "alias": "cache_hit_ratio", "aggregation": "min"},
       "cache_expirations": {"kind": "metric", "alias": "cache_expirations"},
       "service_request_rate": {"kind": "metric", "alias": "request_rate"},
       "db_reads": {"kind": "metric", "alias": "db_reads"},
