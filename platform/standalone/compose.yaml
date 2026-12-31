@@ -9,6 +9,10 @@ x-postgres: &postgres
   POSTGRES_USERNAME: agent_rca
   POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
 
+x-deep-probes: &deep-probes
+  RCA_DEEP_LOKI_URL: ${RCA_DEEP_LOKI_URL:-}
+  RCA_DEEP_TEMPO_URL: ${RCA_DEEP_TEMPO_URL:-}
+
 x-hardening: &hardening
   read_only: true
   tmpfs:
@@ -109,7 +113,7 @@ services:
     <<: *runtime
     entrypoint: ["python", "/app/tools/run_agent_worker.py"]
     environment:
-      <<: *postgres
+      <<: [*postgres, *deep-probes]
       AGENT_WORKER_ID: standalone-agent-worker
       ACTIVE_INVESTIGATION_ASYNC: ${ACTIVE_INVESTIGATION_ASYNC:-false}
       ACTIVE_INVESTIGATION_CONFIG: ${ACTIVE_INVESTIGATION_CONFIG:+/run/agent-rca/investigation.json}
@@ -149,7 +153,7 @@ services:
     entrypoint: ["python", "/app/tools/run_investigation_worker.py"]
     stop_grace_period: 180s
     environment:
-      <<: *postgres
+      <<: [*postgres, *deep-probes]
       ACTIVE_INVESTIGATION_CONFIG: ${ACTIVE_INVESTIGATION_CONFIG:+/run/agent-rca/investigation.json}
       ACTIVE_INVESTIGATION_MODEL_ENABLED: ${ACTIVE_INVESTIGATION_MODEL_ENABLED:-false}
       INVESTIGATION_WORKER_POLL_SECONDS: ${INVESTIGATION_WORKER_POLL_SECONDS:-2}
