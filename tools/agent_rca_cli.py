@@ -18,6 +18,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from types import SimpleNamespace
 from urllib.error import HTTPError
 from urllib.parse import urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
@@ -122,6 +123,48 @@ def change_integration(project, target, options=None):
     except ValueError as error:
         # Setup helpers use ValueError for diagnostics safe to show to the operator.
         raise CheckError(str(error)) from None
+
+
+def investigation_options(command, *, init_command=False):
+    if init_command:
+        command.add_argument("--investigation", action="store_true",
+                             help="Opt in to active investigation setup.")
+    command.add_argument("--investigation-service" if init_command else "--service",
+                         dest="investigation_service")
+    command.add_argument("--investigation-catalog" if init_command else "--catalog",
+                         dest="investigation_catalog", type=Path)
+    command.add_argument("--investigation-discovery" if init_command else "--discovery",
+                         dest="investigation_discovery", action=argparse.BooleanOptionalAction,
+                         default=None)
+    command.add_argument("--investigation-memory-mode" if init_command else "--memory-mode",
+                         dest="investigation_memory_mode", choices=("off", "shadow", "guided"), default=None)
+    consent = command.add_mutually_exclusive_group()
+    consent.add_argument("--yes", "--approve", action="store_true", help="Approve the generated investigation overlay.")
+    if not init_command:
+        consent.add_argument("--preview", "--dry-run", action="store_true",
+                             help="Preview settings without writing files.")
+
+
+def investigation_plan(args, config, adapter):
+    try:
+        return integration("investigation").plan(
+            config, adapter, service=args.investigation_service, catalog=args.investigation_catalog,
+            discovery=args.investigation_discovery, memory_mode=args.investigation_memory_mode or "off",
+        )
+    except ValueError as error:
+        raise CheckError(str(error)) from None
+
+
+def show_investigation_preview(preview):
+    print(json.dumps(preview, indent=2), file=sys.stderr)
+
+
+def init_investigation_plan(args):
+    adapter = SimpleNamespace(
+        cluster_id=args.cluster, namespace=args.namespace,
+        profiles=[SimpleNamespace(alerting_api=SimpleNamespace(service=args.service))],
+    )
+    return investigation_plan(args, {"environment": args.environment}, adapter)
 
 
 def model_option(value):
@@ -274,6 +317,26 @@ def interactive_init(args):
     args.model = model_option(ask("RCA 모델 (anthropic/off, Anthropic은 ANTHROPIC_API_KEY 환경 변수 필요)",
                                   args.model))
     args.embedding = interactive_embedding()
+    if integration("investigation", required=False):
+        print("활성 조사는 Prometheus의 범위가 지정된 조사 지표를 읽습니다. "
+              "agent-rca instrument plan --app-dir PATH로 계측 계획을 확인할 수 있습니다.", file=sys.stderr)
+        if not args.investigation:
+            args.investigation = ask("활성 조사를 설정할까요? (y/N)", "n").lower() == "y"
+        if args.investigation:
+            if args.investigation_catalog is None:
+                catalog = ask("조사 카탈로그 JSON 경로 (선택)")
+                args.investigation_catalog = Path(catalog) if catalog else None
+            if args.investigation_discovery is None:
+                discovery = ask("허용 목록의 Prometheus 조사 신호를 탐색할까요? (y/N/카탈로그 기본값)")
+                if discovery:
+                    if discovery.lower() not in {"y", "n"}:
+                        raise CheckError("Use y or n for investigation signal discovery.")
+                    args.investigation_discovery = discovery.lower() == "y"
+            if args.investigation_memory_mode is None:
+                args.investigation_memory_mode = ask("조사 메모리 (off/shadow/guided)", "off")
+            args.investigation_plan = init_investigation_plan(args)
+            show_investigation_preview({"file": integration("investigation").OVERLAY,
+                                        "settings": args.investigation_plan})
     git = args.integrations.get("git")
     otel = args.integrations.get("otel")
     print(
@@ -342,6 +405,11 @@ def init(args, project):
     }
     validate_ports(env)
     env.update({key: secrets.token_hex(32) for key in CREDENTIALS})
+    investigation_settings = getattr(args, "investigation_plan", None)
+    if args.investigation and investigation_settings is None:
+        investigation_settings = init_investigation_plan(args)
+        show_investigation_preview({"file": integration("investigation").OVERLAY,
+                                    "settings": investigation_settings})
     try:
         project.mkdir(mode=0o700, parents=True)
     except FileExistsError:
@@ -361,11 +429,24 @@ def init(args, project):
             raise CheckError("Service or operation name does not fit the runtime adapter schema.") from None
         for target, options in args.integrations.items():
             change_integration(project, target, options)
+        if investigation_settings:
+            try:
+                integration("investigation").configure(project, investigation_settings)
+            except ValueError as error:
+                raise CheckError(str(error)) from None
     except BaseException:
         shutil.rmtree(project)
         raise
     result = {"status": "initialized", "files": ["adapter.yaml", "project.json", ".env"]}
     details = []
+    if investigation_settings:
+        setup = integration("investigation")
+        result["files"].append(setup.OVERLAY)
+        details.append(f"Active investigation configured. {setup.INSTRUMENT_HINT}")
+    else:
+        setup = integration("investigation", required=False)
+        if setup:
+            details.append(f"Run agent-rca connect investigation --preview. {setup.INSTRUMENT_HINT}")
     if args.model == "anthropic":
         details.append("Set ANTHROPIC_API_KEY in the process environment before starting.")
     if args.embedding != "keyword":
@@ -571,6 +652,9 @@ def compose_command(project, values):
         setup = integration(target, required=False)
         if setup:
             files.extend(setup.compose_files(project))
+    investigation = integration("investigation", required=False)
+    if investigation:
+        files.extend(investigation.compose_files(project))
     interpolation = {
         key for path in files
         for key in re.findall(r"\$\{([A-Z_0-9]+)", path.read_text(encoding="utf-8"))
@@ -580,6 +664,7 @@ def compose_command(project, values):
         "DOCKER_TLS_VERIFY", "DOCKER_CERT_PATH",
         "AGENT_RCA_PROMETHEUS_READ_TOKEN", "AGENT_RCA_VIEWER_READ_TOKEN",
         "OPENAI_API_KEY", "AGENT_RCA_KEEP_PGVECTOR",
+        "AGENT_RCA_INVESTIGATION_PAYLOAD",
     }
     env = {key: value for key, value in os.environ.items()
            if key.upper() not in blocked and not key.upper().startswith("COMPOSE_")}
@@ -660,6 +745,9 @@ def doctor(project, config, adapter):
                            else "No observed edges. Check trace ingestion and discovery scope."})
         except CheckError as error:
             checks.append({"check": "viewer_graph", "status": "warning", "detail": str(error)})
+    investigation = integration("investigation", required=False)
+    if investigation:
+        checks.extend(investigation.diagnostics(project, config, adapter, command is not None))
     failed = any(item["status"] == "error" for item in checks)
     return {"status": "blocked" if failed else "ready", "checks": checks, "profiles": profiles}, command
 
@@ -696,6 +784,9 @@ def runtime_env(project, config, adapter):
     otel = integration("otel", required=False)
     if otel:
         values.update(otel.compose_env(project))
+    investigation = integration("investigation", required=False)
+    if investigation:
+        values.update(investigation.runtime_env(project, config, adapter))
     return values
 
 
@@ -720,10 +811,32 @@ def connection_lock(project):
         lock.rmdir()
 
 
-def update_connection(args, project, config):
+def update_connection(args, project, config, adapter):
     target = args.target
     connect = args.command == "connect"
-    if target in INTEGRATIONS:
+    if target == "investigation":
+        setup = integration(target)
+        try:
+            if connect:
+                settings = investigation_plan(args, config, adapter)
+                preview = setup.preview(project, settings)
+                if not args.yes:
+                    if args.preview or args.json or not (sys.stdin.isatty() and sys.stdout.isatty()):
+                        return {"status": "preview", "preview": preview,
+                                "detail": "Run connect investigation with the same options and --yes to apply."}, 0
+                    show_investigation_preview(preview)
+                    if ask("이 조사 설정을 적용할까요? (y/N)", "n").lower() != "y":
+                        return {"status": "cancelled", "preview": preview}, 0
+                else:
+                    show_investigation_preview(preview)
+                setup.configure(project, settings)
+                detail = f"Run agent-rca doctor to check signals. {setup.INSTRUMENT_HINT}"
+            else:
+                setup.disconnect(project)
+                detail = "Run agent-rca start to apply the current settings."
+        except ValueError as error:
+            raise CheckError(str(error)) from None
+    elif target in INTEGRATIONS:
         options = {field: getattr(args, field) for field in INTEGRATIONS[target]} if connect else None
         detail = change_integration(project, target, options)
     elif target == "model":
@@ -768,6 +881,11 @@ def connection_status(project, config):
     for target in INTEGRATIONS:
         setup = integration(target, required=False)
         result[target] = setup.status(project) if setup else "unavailable"
+    investigation = integration("investigation", required=False)
+    try:
+        result["investigation"] = investigation.status(project) if investigation else "unavailable"
+    except ValueError as error:
+        raise CheckError(str(error)) from None
     return result
 
 
@@ -822,7 +940,7 @@ def execute(args):
         with connection_lock(project):
             config, adapter = load_project(project)
             if args.command in {"connect", "disconnect"}:
-                return update_connection(args, project, config)
+                return update_connection(args, project, config, adapter)
             if args.command == "sync-vectors":
                 return sync_vectors(project, config, adapter)
             return start_or_doctor(args, project, config, adapter)
@@ -867,6 +985,7 @@ def parser():
             mode.add_argument("--interactive", action="store_true")
             mode.add_argument("--non-interactive", action="store_true")
             command.add_argument("--config", type=Path, help="YAML file for non-interactive setup")
+            investigation_options(command, init_command=True)
             command.add_argument("--model", choices=MODELS, default=argparse.SUPPRESS)
             command.add_argument("--embedding", choices=EMBEDDING_OPTIONS, default=argparse.SUPPRESS,
                                  help=f"Knowledge search defaults to keyword. {OPENAI_EMBEDDING_NOTICE}")
@@ -877,7 +996,7 @@ def parser():
             command.add_argument("--dry-run", action="store_true")
         if verb in {"connect", "disconnect"}:
             targets = command.add_subparsers(dest="target", required=True)
-            for target in (*INTEGRATIONS, "prometheus", "model", "embedding"):
+            for target in (*INTEGRATIONS, "prometheus", "model", "embedding", "investigation"):
                 target_parser = targets.add_parser(target)
                 target_parser.add_argument("--project-dir", type=Path, default=argparse.SUPPRESS)
                 target_parser.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
@@ -892,10 +1011,27 @@ def parser():
                 elif target == "prometheus":
                     target_parser.add_argument("--url", "--prometheus-url", required=True)
                     target_parser.add_argument("--runtime-prometheus-url")
+                elif target == "investigation":
+                    investigation_options(target_parser)
+    instrumentation = instrumentation_module()
+    if instrumentation:
+        instrumentation.register(commands)
     return cli
 
 
+def instrumentation_module():
+    try:
+        import tools.rca_instrumentation as instrumentation
+    except ModuleNotFoundError as error:
+        if error.name != "tools.rca_instrumentation":
+            raise
+        return None
+    return instrumentation
+
+
 def print_init_completion(args):
+    print("활성 조사 설정은 agent-rca connect investigation --preview로, "
+          "계측 계획은 agent-rca instrument plan --app-dir PATH로 확인하세요.")
     print(f"프로젝트 초기화를 완료했습니다. {str(args.project_dir)!r}")
     print("adapter.yaml에서 서비스·작업에 맞는 Prometheus 지표와 알림 매핑을 확인하고 필요한 항목을 수정하세요.")
     if "git" in args.integrations:
@@ -918,7 +1054,7 @@ def print_init_completion(args):
 
 def print_connection_status(result):
     labels = {"prometheus": "Prometheus", "model": "RCA 모델", "embedding": "지식 검색",
-              "git": "Git", "otel": "OpenTelemetry"}
+              "git": "Git", "otel": "OpenTelemetry", "investigation": "활성 조사"}
     states = {
         "configured": "설정됨",
         "disconnected": "연결 안 함",
@@ -935,11 +1071,20 @@ def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     args = parser().parse_args(argv)
     try:
+        if args.command == "instrument":
+            return instrumentation_module().handle(args)
         if args.command == "init":
             if args.config and not args.non_interactive:
                 raise CheckError("Use --config with --non-interactive.")
             if argv == ["init"] and sys.stdin.isatty() and sys.stdout.isatty():
                 args.interactive = True
+            if args.investigation and not (args.interactive or args.yes):
+                raise CheckError("Use --investigation --yes to approve noninteractive investigation setup.")
+            if not (args.interactive or args.investigation) and any(option is not None for option in (
+                args.investigation_service, args.investigation_catalog, args.investigation_discovery,
+                args.investigation_memory_mode,
+            )):
+                raise CheckError("Use --investigation --yes to apply investigation options during init.")
         result, code = execute(args)
     except (EOFError, KeyboardInterrupt):
         result, code = {"status": "cancelled", "detail": "작업을 취소했습니다."}, 130
@@ -960,6 +1105,8 @@ def main(argv=None):
         print(result["status"])
         if "detail" in result:
             print(result["detail"])
+        if "preview" in result:
+            print(json.dumps(result["preview"], indent=2))
         for check in result.get("checks", []):
             print(f'{check["status"]} {check["check"]} - {check["detail"]}')
         for profile in result.get("profiles", []):
