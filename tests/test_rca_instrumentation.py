@@ -1,7 +1,7 @@
 ﻿"""Test the instrumentation workflow without starting apps or installers."""
 
 import argparse
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 import io
 import json
 from pathlib import Path
@@ -10,6 +10,7 @@ import unittest
 from unittest.mock import patch
 
 from tools import rca_instrumentation as instrument
+from tools import rca_otel_setup as otel
 
 
 class InstrumentationTest(unittest.TestCase):
@@ -135,6 +136,76 @@ class InstrumentationTest(unittest.TestCase):
             self.assertEqual(globals_["main"](), 7)
         self.assertEqual(run.call_args.args[0], ["node", "--require", str(preload), "app.js", "with spaces"])
         self.assertEqual(run.call_args.kwargs["env"]["OTEL_EXPORTER_OTLP_HEADERS"], "private-header")
+
+    def test_project_otel_is_loaded_only_on_opt_in_launch(self):
+        options = ("--app-dir", str(self.app), "--runtime", "node", "--otel")
+        with patch.object(Path, "read_text", side_effect=AssertionError("settings read during generation")), \
+                patch("subprocess.call", side_effect=AssertionError("application started")):
+            self.assertEqual(self.run_cli("plan", *options)[0], 0)
+            code, applied = self.run_cli("apply", *options, "--approve")
+        self.assertEqual(code, 0)
+        self.assertIn("--use-project-otel", " ".join(applied["instructions"]))
+        self.assertIn("ci --offline --ignore-scripts", " ".join(applied["instructions"]))
+
+        launcher = self.managed / "launch.py"
+        preload = self.root / "register.js"
+        preload.touch()
+        namespace = {"__file__": str(launcher), "__name__": "fixture"}
+        exec(compile(launcher.read_bytes(), str(launcher), "exec"), namespace)
+        argv = [str(launcher), "--use-project-otel", "--", "node", "app.js", "two words"]
+        env = {"RCA_NODE_REGISTER": str(preload)}
+        stderr = io.StringIO()
+        with patch("sys.argv", argv), patch.dict("os.environ", env, clear=True), \
+                patch("subprocess.call", return_value=7) as run, redirect_stderr(stderr):
+            self.assertEqual(namespace["main"](), 2)
+            run.assert_not_called()
+            directory = self.project / otel.DIRECTORY
+            directory.mkdir()
+            (directory / otel.GUIDE).touch()
+            (directory / otel.OVERRIDE).write_text(otel.IMAGES, encoding="utf-8")
+            settings = directory / otel.STATE
+
+            def write_settings(token):
+                settings.write_text(json.dumps({
+                    "token": token, "language": "node", "service": "checkout", "environment": "local",
+                }), encoding="utf-8")
+
+            write_settings("invalid-private-token")
+            self.assertEqual(namespace["main"](), 2)
+            run.assert_not_called()
+            token = "ab" * 32
+            write_settings(token)
+            for conflict in (
+                {"OTEL_EXPORTER_OTLP_ENDPOINT": "https://remote.example"},
+                {"OTEL_EXPORTER_OTLP_TRACES_ENDPOINT": otel.ENDPOINT + "?redirect=https://remote.example"},
+                {"OTEL_EXPORTER_OTLP_LOGS_ENDPOINT": "https://remote.example"},
+                {"OTEL_EXPORTER_OTLP_HEADERS": "Authorization=private-header"},
+                {"OTEL_EXPORTER_OTLP_TRACES_HEADERS": "Authorization=private-header"},
+                {"OTEL_CONFIG_FILE": "external-config.yaml"},
+            ):
+                with self.subTest(variable=next(iter(conflict))), patch.dict("os.environ", conflict):
+                    self.assertEqual(namespace["main"](), 2)
+                    run.assert_not_called()
+            self.assertEqual(namespace["main"](), 7)
+            self.assertEqual(run.call_args.args[0], [
+                "node", "--require", str(preload), "app.js", "two words",
+            ])
+            child = run.call_args.kwargs["env"]
+            self.assertEqual(child["OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"], otel.ENDPOINT)
+            self.assertEqual(child["OTEL_EXPORTER_OTLP_TRACES_PROTOCOL"], "http/protobuf")
+            self.assertEqual(child["OTEL_EXPORTER_OTLP_TRACES_HEADERS"], "Authorization=Bearer%20" + token)
+            self.assertEqual(child["OTEL_SERVICE_NAME"], "checkout")
+            self.assertEqual(child["OTEL_METRICS_EXPORTER"], "none")
+            self.assertEqual(child["OTEL_LOGS_EXPORTER"], "none")
+            self.assertEqual(child["NO_PROXY"], "127.0.0.1")
+        for private in (token, "invalid-private-token", "private-header"):
+            self.assertNotIn(private, stderr.getvalue())
+            self.assertNotIn(private, json.dumps(applied))
+            for path in self.managed.iterdir():
+                self.assertNotIn(private, path.read_text(encoding="utf-8"))
+        original = settings.read_bytes()
+        self.assertEqual(self.run_cli("remove", "--approve")[0], 0)
+        self.assertEqual(settings.read_bytes(), original)
 
 
 if __name__ == "__main__":

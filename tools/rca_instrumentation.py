@@ -2,12 +2,14 @@
 
 import argparse
 import hashlib
+import inspect
 import json
-import os
 from pathlib import Path
 import shutil
 import stat
 import tempfile
+
+from tools import rca_otel_setup as otel_setup
 
 
 MANAGED = "instrumentation"
@@ -35,13 +37,34 @@ ENV_GUIDE = {
         "# DOTNET_STARTUP_HOOKS=/absolute/path/to/startup-hook"
     ),
 }
+INSTALL_GUIDE = {
+    "python": (
+        "별도의 전용 가상 환경을 준비하세요. python -m venv <private-venv>",
+        "<private-python> -m pip --isolated install --no-index --only-binary=:all: "
+        "--find-links <reviewed-wheelhouse> --require-hashes -r <reviewed-lock-file>",
+        "잠금 파일에 앱 의존성과 opentelemetry-distro, "
+        "opentelemetry-exporter-otlp-proto-http 및 필요한 계측 패키지 버전과 해시를 포함하세요. "
+        "RCA_PYTHON_INSTRUMENT와 실행 명령의 Python에 전용 환경의 절대 경로를 사용하세요.",
+    ),
+    "node": (
+        "앱 디렉터리 밖의 전용 폴더에 검토한 package.json과 package-lock.json을 준비하세요. "
+        "잠금 파일에 @opentelemetry/api 및 @opentelemetry/auto-instrumentations-node를 포함하세요.",
+        "npm --prefix <private-dir> --cache <private-cache> ci --offline --ignore-scripts --no-audit --no-fund",
+        "전용 npm 캐시를 검토한 패키지로 미리 채우고 RCA_NODE_REGISTER에 "
+        "전용 설치에서 해석한 register 파일의 절대 경로를 지정하세요.",
+    ),
+}
 LAUNCHER = '''"""Run only when ready to start an instrumented application."""
+import json
 import os
 from pathlib import Path
+import re
+import stat
 import subprocess
 import sys
 
 RUNTIME = {runtime!r}
+{validation}
 
 
 def fail():
@@ -49,11 +72,71 @@ def fail():
     return 2
 
 
+def project_otel(env, command):
+    if RUNTIME == "java":
+        java_options = ("JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS")
+        if (any(arg.startswith(("-Dotel.", "-Dhttp.proxy", "@")) for arg in command[1:])
+                or any(env.get(name) for name in java_options)
+                or env.get("OTEL_JAVAAGENT_CONFIGURATION_FILE")):
+            raise ValueError
+    project = Path(__file__).absolute().parent.parent
+    settings_path = project / DIRECTORY / STATE
+    for path in reversed((settings_path, *settings_path.parents)):
+        info = path.lstat()
+        if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+            raise ValueError
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > 4096:
+        raise ValueError
+    settings = _read(project)
+    if settings is None or settings["language"] not in (RUNTIME, "generic"):
+        raise ValueError
+
+    # Validate inherited configuration before adding the project credential.
+    base = ENDPOINT.removesuffix("/v1/traces")
+    prefix = "OTEL_EXPORTER_OTLP"
+    for name, value in env.items():
+        if not value:
+            continue
+        if name.startswith(prefix) and name.endswith("_ENDPOINT"):
+            allowed = (base, base + "/") if name == prefix + "_ENDPOINT" else (ENDPOINT,)
+            if value not in allowed:
+                raise ValueError
+        if name.startswith(prefix) and name.endswith("_HEADERS"):
+            raise ValueError
+        if name in ("OTEL_CONFIG_FILE", "OTEL_EXPERIMENTAL_CONFIG_FILE"):
+            raise ValueError
+
+    env.update(
+        OTEL_SERVICE_NAME=settings["service"],
+        OTEL_EXPORTER_OTLP_ENDPOINT=base,
+        OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=ENDPOINT,
+        OTEL_EXPORTER_OTLP_PROTOCOL="http/protobuf",
+        OTEL_EXPORTER_OTLP_TRACES_PROTOCOL="http/protobuf",
+        OTEL_EXPORTER_OTLP_TRACES_HEADERS="Authorization=Bearer%20" + settings["token"],
+        OTEL_TRACES_EXPORTER="otlp",
+        OTEL_METRICS_EXPORTER="none",
+        OTEL_LOGS_EXPORTER="none",
+    )
+    for name in ("NO_PROXY", "no_proxy"):
+        env[name] = ",".join(filter(None, (env.get(name), "127.0.0.1")))
+
+
 def main():
     command = sys.argv[1:]
+    use_project_otel = command[:1] == ["--use-project-otel"]
+    if use_project_otel:
+        if command[1:2] != ["--"]:
+            return fail()
+        command = command[1:]
     if command[:1] == ["--"]:
         command = command[1:]
     env = os.environ.copy()
+    if command and use_project_otel:
+        try:
+            project_otel(env, command)
+        except (OSError, ValueError, RecursionError):
+            print("프로젝트 OTLP 설정과 상속된 OTEL 환경을 확인하세요.", file=sys.stderr)
+            return 2
     endpoint = env.get("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT") or env.get("OTEL_EXPORTER_OTLP_ENDPOINT")
     if not command or not endpoint or not env.get("OTEL_SERVICE_NAME"):
         return fail()
@@ -179,6 +262,20 @@ def discover(app):
     return detected
 
 
+def launcher_source(runtime):
+    # Bundle the setup validator so the generated launcher stays standalone.
+    constants = ("DIRECTORY", "STATE", "OVERRIDE", "GUIDE", "IGNORE", "IGNORE_RULE",
+                 "IMAGES", "ENDPOINT")
+    validation = [f"{name} = {getattr(otel_setup, name)!r}" for name in constants]
+    validation.extend((
+        f"NAME = re.compile({otel_setup.NAME.pattern!r})",
+        f"SETUP = {tuple(otel_setup.SETUP)!r}",
+        inspect.getsource(otel_setup._name),
+        inspect.getsource(otel_setup._read),
+    ))
+    return LAUNCHER.format(runtime=runtime, validation="\n".join(validation))
+
+
 def make_plan(args, project):
     app = checked_path(args.app_dir)
     if project == app or app.is_relative_to(project / MANAGED):
@@ -200,7 +297,7 @@ def make_plan(args, project):
     if args.otel and runtime in MANUAL:
         instructions.append(MANUAL[runtime])
     elif args.otel:
-        files["launch.py"] = LAUNCHER.format(runtime=runtime)
+        files["launch.py"] = launcher_source(runtime)
         files["otel.env.example"] = (
             "# 기존 OTLP 설정을 실행 프로세스의 환경에 설정하세요.\n"
             "# OTEL_SERVICE_NAME=my-service\n"
@@ -214,6 +311,11 @@ def make_plan(args, project):
             "기존 OTLP 설정을 환경에 주입한 뒤 관리 경로의 "
             f"python launch.py -- {command} <기존 인수>를 실행하세요."
         )
+        instructions.append(
+            f"프로젝트 OTLP 설정을 사용하려면 python launch.py --use-project-otel -- {command} <기존 인수>를 실행하세요. "
+            "기존 OTLP 헤더 환경 변수는 실행 전에 비우세요."
+        )
+        instructions.extend(INSTALL_GUIDE.get(runtime, ()))
         if source:
             files["opentelemetry-javaagent.jar"] = source
     if args.postgres:
