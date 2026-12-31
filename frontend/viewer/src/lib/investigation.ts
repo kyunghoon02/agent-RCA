@@ -21,11 +21,36 @@ export interface InvestigationObservation {
   baseline: string | number | boolean | null;
 }
 
+export interface CodeOverlap {
+  file: string;
+  function: string;
+  before_sha: string;
+  after_sha: string;
+  changed_lines: { old: [number, number] | null; new: [number, number] | null }[];
+  evidence_ids: string[];
+}
+
+export interface CrossServiceInvestigation {
+  services: {
+    service: string;
+    original_rank: number | null;
+    rank: number | null;
+    onset: string | null;
+    role: string;
+    findings: InvestigationFinding[];
+    observations: InvestigationObservation[];
+    code_correlations: CodeOverlap[];
+  }[];
+  relations: { source: string; target: string; reason: string }[];
+}
+
 export interface InvestigationResponse {
   incident_id: string;
   investigation: {
     findings: InvestigationFinding[];
     observations: InvestigationObservation[];
+    cross_service?: CrossServiceInvestigation;
+    code_correlations?: CodeOverlap[];
     selection?: {
       service: string;
       entrypoint: string;

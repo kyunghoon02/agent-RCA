@@ -198,6 +198,71 @@ class IncidentViewerHTTPAPITests(unittest.TestCase):
         })
         self.assertNotIn("investigation", decode(self.request(path)))
 
+    def test_investigation_projects_scoped_cross_service_and_code_evidence(self) -> None:
+        cart = {"service": "cart", "evidence_id": "ev-cart", "subject": "Cart.get"}
+        checkout = {"service": "checkout", "evidence_id": "ev-checkout"}
+        overlap = {
+            "file": "cart/service.py", "function": "Cart.get",
+            "before_sha": "a" * 40, "after_sha": "b" * 40,
+            "changed_lines": [{"old": [3, 4], "new": [3, 5]}],
+            "evidence_ids": ["ev-cart"],
+        }
+        stored_overlap = dict(
+            overlap, service="cart", evidence_ids=["ev-checkout", "ev-cart"],
+            changed_lines=[dict(overlap["changed_lines"][0], raw_diff="private")],
+            raw_diff="private", repository="C:/private",
+        )
+        relation = {"source": "cart", "target": "checkout", "reason": "Cart error rate rose first."}
+        self.api = IncidentViewerHTTPAPI(
+            self.service,
+            ViewerHTTPConfig(bearer_token=TOKEN),
+            investigation_reader=lambda _: {
+                "selection": {"service": "cart", "entrypoint": "checkout", "reason": "unique_leader"},
+                "observations": [cart, checkout],
+                "code_correlations": [stored_overlap, dict(stored_overlap, file="../secret.py")],
+                "cross_service": {
+                    "services": [
+                        {
+                            "service": "cart", "original_rank": 2, "rank": 1,
+                            "onset": "2026-01-01T00:00:00Z", "role": "upstream",
+                            "observations": [cart, checkout],
+                            "findings": [{
+                                "role": "direct", "support_ids": ["ev-cart", "ev-checkout"],
+                                "counter_ids": ["ev-checkout"], "private": True,
+                            }],
+                            "code_correlations": [stored_overlap, dict(stored_overlap, service="checkout")],
+                            "private": True,
+                        },
+                        {
+                            "service": "checkout", "original_rank": 1, "rank": 1,
+                            "role": "independent", "observations": [checkout],
+                            "code_correlations": [stored_overlap],
+                        },
+                    ],
+                    "relations": [dict(relation, private=True), dict(relation, target="hidden")],
+                    "private": True,
+                },
+            },
+        )
+        response = self.request("/api/v1/incidents/inc-viewerhttp01/investigation")
+        self.assertEqual(response.status, 200)
+        result = decode(response)["investigation"]
+        self.assertEqual(result["code_correlations"], [overlap])
+        cross = result["cross_service"]
+        self.assertEqual(cross["relations"], [relation])
+        cart_result, checkout_result = cross["services"]
+        self.assertEqual(
+            (cart_result["original_rank"], cart_result["rank"], cart_result["role"]),
+            (2, 1, "upstream"),
+        )
+        self.assertEqual(cart_result["onset"], "2026-01-01T00:00:00Z")
+        self.assertEqual([item["evidence_id"] for item in cart_result["observations"]], ["ev-cart"])
+        self.assertEqual(cart_result["findings"][0]["support_ids"], ["ev-cart"])
+        self.assertEqual(cart_result["findings"][0]["counter_ids"], [])
+        self.assertEqual(cart_result["code_correlations"], [overlap])
+        self.assertEqual(checkout_result["code_correlations"], [])
+        self.assertNotIn("private", str(result))
+
     def test_investigation_omits_missing_or_invalid_selection(self) -> None:
         for result in (
             {},
