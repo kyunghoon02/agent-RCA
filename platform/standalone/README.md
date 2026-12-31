@@ -111,6 +111,20 @@ docker compose -f compose.yaml -f compose.discovery.yaml exec discovery-api \
 표본이 느린 요청에 치우치므로 전체 사용자 영향은
 [기능별 SLO와 영향 요청 집계](../../config/examples/slo-checkout.md)를 사용한다.
 
+### 호출 경로 데이터 보존
+
+저장소 루트에서 전용 데이터베이스 연결 변수 `DISCOVERY_RETENTION_DSN`을 설정한다.
+다음 명령은 지정한 범위에서 30일이 지난 중복 체크포인트를 최대 100건까지 미리 확인한다.
+
+```bash
+PYTHONPATH=src python tools/manage_retention.py --environment lab --cluster-id lab \
+  --namespace shop --retention-days 30 --limit 100
+```
+
+요청별 지연 분석 상세 데이터를 점검하려면 `--prune-critical-paths`를 추가한다.
+별도로 보존할 배치는 `--protect-batch-id UUID`로 지정한다. 대상과 보존 범위를 확인한 뒤
+같은 명령에 `--apply`를 붙여야 실제로 삭제된다.
+
 ## 지표와 Alert 준비
 
 요일과 시간대에 따라 부하가 크게 달라지면 어댑터의 `sli`에 `seasonal_weeks: 5`를
@@ -365,6 +379,13 @@ docker compose exec agent-worker python tools/recommend_recovery.py "$INCIDENT_I
 
 ## 팀용 MCP 연결
 
+팀원마다 조회할 서비스나 도구가 다르면 [권한 정책 설정](../../mcp/SCOPED_HTTP.md)을 따른다.
+`MCP_HTTP_AUTH_MODE=policy`에서는 토큰마다 환경·클러스터·네임스페이스와 허용할 서비스·도구를 지정한다.
+환경과 클러스터 정보가 없는 장애 기록도 있으므로 접근 범위별로 전용 Viewer를 분리해야 한다.
+호출 관계는 양쪽 서비스가 모두 허용될 때만 표시한다. 정책 변경과 토큰 폐기는 MCP를 재시작하면 적용된다.
+
+### 동일한 권한으로 공유할 때
+
 같은 장애 기록을 읽어도 되는 팀에서만 공유한다. 팀원별 토큰은 개별 폐기를 위한 것이며
 모두 같은 Viewer 권한을 갖는다. 검색 범위를 지정하는 인자는 접근 권한을 제한하지 않는다.
 
@@ -386,6 +407,29 @@ docker compose -f compose.yaml -f compose.mcp-remote.yaml up -d --build --force-
 지우고 위 명령으로 서비스를 다시 생성한다.
 
 ## 운영자 검토를 후보 순위에 반영하기
+
+### 기존 장애로 순위 다시 평가하기
+
+데이터베이스 연결 환경 변수를 설정하고 저장소 루트에서 실행한다.
+아래 예시는 실험 데이터만 있는 범위를 운영자가 확인한 경우다.
+`--cohort`는 데이터의 성격을 직접 명시하는 값이므로 운영 장애가 섞인 구간은 따로 나눈다.
+
+```bash
+PYTHONPATH=src python tools/replay_incidents.py --cluster lab --namespace shop \
+  --cohort experiment --since 2026-12-01T00:00:00Z --until 2026-12-08T00:00:00Z --limit 100
+```
+
+한 번에 최대 90일, 500건까지 조회한다. 당시 저장한 관측값으로 현재 순위를 다시 계산해
+기존 보고서와 비교한다. 모델 호출이나 보고서 수정은 없다. 철회하지 않은 최신 피드백은
+채점에만 쓴다. 단독 1위가 없는 사례는 판단을 유보하므로 적중률과 함께 평가 건수도 확인한다.
+
+### 연관 알림의 모델 호출 줄이기
+
+기본값은 각 알림을 따로 분석한다. `AGENT_RCA_SKIP_RELATED_SLI_MODEL=true`를 켜면
+같은 경로에서 15초 이내에 시작된 오류율과 p95 지연 알림 한 쌍이 그룹 조건을 만족하고
+첫 분석이 성공했을 때 두 번째 모델 호출을 생략할 수 있다. 두 알림의 근거와 보고서는 각각 남는다.
+
+### 피드백 설정
 
 원인을 확인한 운영자는 보고서 ID와 실제 원인 서비스를 기록한다. 아래는 예시다.
 
