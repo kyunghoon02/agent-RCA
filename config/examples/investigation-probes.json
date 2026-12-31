@@ -6,12 +6,11 @@
     "checkoutservice": [
       {"kind": "function", "subject": "place-order", "signal": "duration_ms"},
       {"kind": "sql", "subject": "fp-9f1c78d2", "signal": "lock_conflict", "origin": "orders-db"},
-      {"kind": "sql", "subject": "fp-9f1c78d2", "signal": "duration_ms", "origin": "orders-db"},
+      {"kind": "sql", "subject": "fp-9f1c78d2", "signal": "duration_ms", "origin": "client-timer"},
       {"kind": "sql", "subject": "fp-9f1c78d2", "signal": "error_rate", "origin": "orders-db"},
       {"kind": "pool", "subject": "orders-pool", "signal": "utilization", "origin": "pool-instrumentation"},
-      {"kind": "pool", "subject": "orders-pool", "signal": "wait_ms", "origin": "pool-instrumentation"},
+      {"kind": "pool", "subject": "orders-pool", "signal": "wait_ms", "origin": "client-timer"},
       {"kind": "pool", "subject": "orders-pool", "signal": "queue_depth", "origin": "pool-instrumentation"},
-      {"kind": "lock", "subject": "order-write-lock", "signal": "lock_wait_ms"},
       {"kind": "dependency", "subject": "paymentservice", "signal": "latency_ms"}
     ]
   }

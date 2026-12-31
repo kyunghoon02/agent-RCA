@@ -9,6 +9,7 @@ from pathlib import Path
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
+from incident_platform.active_investigation import investigate
 from incident_platform.investigation_probes import build_probes
 
 
@@ -38,6 +39,13 @@ class InvestigationProbeTests(unittest.TestCase):
                 levels = ("0.3", "0.8", "0.6") if incident else ("0.1", "0.2", "0.15")
                 if entry["signal"] == "lock_conflict":
                     levels = ("0", "1", "0") if incident else ("0", "0", "0")
+                if test.mode == "concurrent_incident" and incident:
+                    levels = {
+                        "duration_ms": ("8", "45", "20"),
+                        "utilization": ("0.8", "1", "0.9"),
+                        "wait_ms": ("0", "25", "4"),
+                        "queue_depth": ("0", "6", "2"),
+                    }.get(entry["signal"], levels)
                 series = {
                     "metric": {
                         **{k: test.config[k] for k in ("cluster_id", "namespace", "environment")},
@@ -105,7 +113,7 @@ class InvestigationProbeTests(unittest.TestCase):
 
     def test_scoped_read_with_separate_baseline_and_cached_result(self):
         probes = self.build()
-        self.assertEqual(len(probes), 9)
+        self.assertEqual(len(probes), 8)
         self.assertEqual(self.calls, [])
         probe = probes["orders-pool:utilization"]
         [record] = probe()
@@ -137,6 +145,33 @@ class InvestigationProbeTests(unittest.TestCase):
         self.assertEqual(incident["end"], [self.end.isoformat()])
         self.assertEqual(baseline["start"], [(self.start - timedelta(seconds=150)).isoformat()])
         self.assertEqual(baseline["end"], [(self.start - timedelta(seconds=90)).isoformat()])
+
+    def test_example_confirms_direct_findings_within_default_budget(self):
+        self.mode = "concurrent_incident"
+        targets = {("fp-9f1c78d2", "contention"), ("orders-pool", "exhaustion")}
+
+        def investigate_example():
+            probes = self.build()
+            result = investigate(
+                service="checkoutservice", start=self.start, end=self.end, probes=probes,
+            )
+            self.assertEqual(result["stop_reason"], "probes_exhausted")
+            self.assertEqual(result["rounds"], len(probes))
+            self.assertCountEqual(result["probe_keys"], probes)
+            return {
+                (finding["subject"], finding["family"]): finding["level"]
+                for finding in result["findings"] if finding["role"] == "direct"
+            }
+
+        independent = investigate_example()
+        self.assertEqual({key for key, level in independent.items() if level == "confirmed"}, targets)
+
+        # Keep the incident samples identical while modeling a single producer per subject.
+        for entry in self.config["services"]["checkoutservice"]:
+            if entry.get("origin") == "client-timer":
+                entry["origin"] = {"sql": "orders-db", "pool": "pool-instrumentation"}[entry["kind"]]
+        same_origin = investigate_example()
+        self.assertEqual({key: same_origin[key] for key in targets}, dict.fromkeys(targets, "suspected"))
 
     def test_rejects_incomplete_or_invalid_reads(self):
         for mode in ("multiple", "gap", "invalid", "nonfinite", "stale", "scope",
