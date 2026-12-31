@@ -29,17 +29,23 @@ class InvestigationProbeTests(unittest.TestCase):
                 parameters = parse_qs(address.query)
                 test.calls.append((address.path, parameters))
                 first = datetime.fromisoformat(parameters["start"][0]).timestamp()
-                level = "0.8" if first >= test.start.timestamp() else "0.2"
+                incident = first >= test.start.timestamp()
+                query = parameters["query"][0]
+                entry = next(
+                    entry for entry in test.config["services"]["checkoutservice"]
+                    if all(f'{key}="{entry[key]}"' in query for key in ("subject", "signal"))
+                )
+                levels = ("0.3", "0.8", "0.6") if incident else ("0.1", "0.2", "0.15")
+                if entry["signal"] == "lock_conflict":
+                    levels = ("0", "1", "0") if incident else ("0", "0", "0")
                 series = {
                     "metric": {
                         **{k: test.config[k] for k in ("cluster_id", "namespace", "environment")},
                         "service": "checkoutservice",
-                        "kind": "pool",
-                        "subject": "orders-pool",
-                        "signal": "utilization",
+                        **entry,
                         "sensitive_returned_label": "SELECT secret FROM users",
                     },
-                    "values": [[first + offset, level] for offset in (0, 30, 60)],
+                    "values": [[first + offset, level] for offset, level in zip((0, 30, 60), levels)],
                 }
                 result = [series]
                 payload = {"status": "success", "data": {"resultType": "matrix", "result": result}}
@@ -55,6 +61,16 @@ class InvestigationProbeTests(unittest.TestCase):
                     series["values"][-1][0] -= 60
                 if test.mode == "scope":
                     series["metric"]["namespace"] = "other"
+                if test.mode == "missing_origin":
+                    series["metric"].pop("origin")
+                if test.mode == "wrong_origin":
+                    series["metric"]["origin"] = "forged"
+                if test.mode == "baseline_origin" and not incident:
+                    series["metric"]["origin"] = "forged"
+                if test.mode == "unconfigured_origin":
+                    series["metric"]["origin"] = entry["kind"]
+                if test.mode == "invalid_binary":
+                    series["values"][0][1] = "0.5"
                 if test.mode == "mismatch" and first < test.start.timestamp():
                     series["metric"]["instance"] = "replacement"
                 if test.mode == "warning":
@@ -89,15 +105,15 @@ class InvestigationProbeTests(unittest.TestCase):
 
     def test_scoped_read_with_separate_baseline_and_cached_result(self):
         probes = self.build()
-        self.assertEqual(len(probes), 5)
+        self.assertEqual(len(probes), 9)
         self.assertEqual(self.calls, [])
         probe = probes["orders-pool:utilization"]
         [record] = probe()
         self.assertEqual(set(record), {
             "evidence_id", "service", "subject", "signal", "source", "at", "value", "baseline"
         })
-        self.assertEqual(record["source"], "prometheus:pool")
-        self.assertEqual(record["at"], self.end.isoformat())
+        self.assertEqual(record["source"], "prometheus:pool-instrumentation")
+        self.assertEqual(record["at"], (self.start + timedelta(seconds=30)).isoformat())
         self.assertEqual((record["value"], record["baseline"]), (0.8, 0.2))
         self.assertNotIn("SELECT", repr(record))
         self.assertNotIn(self.url, repr(record))
@@ -111,20 +127,52 @@ class InvestigationProbeTests(unittest.TestCase):
         for key, value in {
             "cluster_id": "dev-krca", "namespace": "online-boutique", "environment": "dev",
             "service": "checkoutservice", "kind": "pool", "subject": "orders-pool",
-            "signal": "utilization",
+            "signal": "utilization", "origin": "pool-instrumentation",
         }.items():
             self.assertIn(f'{key}="{value}"', query)
         self.assertIn("time() - timestamp(", query)
         self.assertIn("<= 60", query)
         self.assertEqual(incident["step"], ["30s"])
-        self.assertLess(datetime.fromisoformat(baseline["end"][0]), self.start)
+        self.assertEqual(incident["start"], [self.start.isoformat()])
+        self.assertEqual(incident["end"], [self.end.isoformat()])
+        self.assertEqual(baseline["start"], [(self.start - timedelta(seconds=150)).isoformat()])
+        self.assertEqual(baseline["end"], [(self.start - timedelta(seconds=90)).isoformat()])
 
     def test_rejects_incomplete_or_invalid_reads(self):
         for mode in ("multiple", "gap", "invalid", "nonfinite", "stale", "scope",
-                     "mismatch", "warning", "oversize"):
+                     "mismatch", "warning", "oversize", "missing_origin", "wrong_origin",
+                     "baseline_origin"):
             with self.subTest(mode=mode):
                 self.mode = mode
                 self.assertEqual(self.build()["orders-pool:utilization"](), [])
+
+    def test_unconfigured_origins_share_one_source_across_kinds(self):
+        self.mode = "unconfigured_origin"
+        for entry in self.config["services"]["checkoutservice"]:
+            entry.pop("origin", None)
+        probes = self.build()
+        for key in ("orders-pool:utilization", "fp-9f1c78d2:lock_conflict"):
+            with self.subTest(key=key):
+                [record] = probes[key]()
+                self.assertEqual(record["source"], "prometheus")
+        for _, parameters in self.calls:
+            self.assertNotIn("origin=", parameters["query"][0])
+
+    def test_lock_conflict_accepts_binary_values_for_sql_and_lock(self):
+        entries = self.config["services"]["checkoutservice"]
+        for kind in ("sql", "lock"):
+            with self.subTest(kind=kind):
+                conflict_entry = next(entry for entry in entries if entry["signal"] == "lock_conflict")
+                conflict_entry["kind"] = kind
+                self.mode = "normal"
+                probes = self.build()
+                [record] = probes["fp-9f1c78d2:lock_conflict"]()
+                [pool_record] = probes["orders-pool:utilization"]()
+                self.assertEqual(record["source"], "prometheus:orders-db")
+                self.assertNotEqual(record["source"], pool_record["source"])
+                self.assertEqual((record["value"], record["baseline"]), (1, 0))
+                self.mode = "invalid_binary"
+                self.assertEqual(self.build()["fp-9f1c78d2:lock_conflict"](), [])
 
     def test_deadline_prevents_additional_reads(self):
         probe = self.build()["orders-pool:utilization"]
@@ -140,6 +188,8 @@ class InvestigationProbeTests(unittest.TestCase):
             {"subject": 'name",environment="prod'},
             {"expression": "up"},
             {"signal": "utilization"},
+            {"origin": 'db",service="other'},
+            {"origin": None},
         ):
             with self.subTest(mutation=mutation):
                 entries[0] = dict(original, **mutation)
