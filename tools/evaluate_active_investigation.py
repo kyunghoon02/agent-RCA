@@ -2,6 +2,7 @@
 """Collect blind observations, run the investigator, and score fixed labels."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 import json
@@ -9,7 +10,7 @@ from pathlib import Path
 import sqlite3
 import sys
 from tempfile import TemporaryDirectory
-from threading import BoundedSemaphore
+from threading import BoundedSemaphore, Condition, Event
 from time import perf_counter
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -20,6 +21,7 @@ AT = (START + timedelta(minutes=2)).isoformat()
 SERVICE = "service-a"
 TIMEOUT = 0.05
 HYPOTHESIS_LEVELS = {"highly_likely", "likely", "suspected"}
+LEGACY_NORMAL_CONTROLS = {"run-02", "run-04"}
 
 
 def _pool_samples(inject):
@@ -38,6 +40,66 @@ def _pool_samples(inject):
         raise RuntimeError("Pool acquisition did not match experiment conditions")
     return [
         ("utilization", "capacity-monitor", float(occupied), 0.25),
+        ("wait_ms", "request-monitor", elapsed_ms, 1.0),
+        ("timeout_rate", "request-monitor", float(not acquired), 0.0),
+    ]
+
+
+def _threaded_pool_samples(inject):
+    capacity = Condition()
+    holder_ready = Event()
+    release_holder = Event()
+    occupied = 0
+    queue_depth = 0
+
+    def hold_capacity():
+        nonlocal occupied
+        with capacity:
+            occupied += 1
+        holder_ready.set()
+        release_holder.wait()
+        with capacity:
+            occupied -= 1
+            capacity.notify()
+
+    def request():
+        nonlocal occupied, queue_depth
+        with capacity:
+            start = perf_counter()
+            utilization = float(occupied)
+            if occupied:
+                queue_depth += 1
+                try:
+                    observed_depth = queue_depth
+                    acquired = capacity.wait_for(lambda: occupied == 0, timeout=TIMEOUT)
+                finally:
+                    queue_depth -= 1
+            else:
+                observed_depth = queue_depth
+                acquired = True
+            if acquired:
+                occupied += 1
+            elapsed_ms = (perf_counter() - start) * 1000
+            if acquired:
+                occupied -= 1
+                capacity.notify()
+            return utilization, observed_depth, elapsed_ms, acquired
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        holder = executor.submit(hold_capacity) if inject else None
+        try:
+            if holder is not None and not holder_ready.wait(timeout=5):
+                raise RuntimeError("Pool holder did not acquire capacity")
+            utilization, observed_depth, elapsed_ms, acquired = executor.submit(request).result()
+        finally:
+            release_holder.set()
+        if holder is not None:
+            holder.result()
+    if acquired == inject or observed_depth != int(inject):
+        raise RuntimeError("Threaded pool acquisition did not match experiment conditions")
+    return [
+        ("utilization", "capacity-monitor", utilization, 0.25),
+        ("queue_depth", "capacity-monitor", observed_depth, 0.0),
         ("wait_ms", "request-monitor", elapsed_ms, 1.0),
         ("timeout_rate", "request-monitor", float(not acquired), 0.0),
     ]
@@ -68,14 +130,11 @@ def _sql_samples(inject):
             owner.close()
     if busy != inject or rows != int(not inject) or (busy and elapsed_ms < TIMEOUT * 500):
         raise RuntimeError("SQLite write did not match experiment conditions")
-    samples = [
+    return [
         ("latency_ms", "request-monitor", elapsed_ms, 5.0),
         ("error_rate", "request-monitor", float(busy), 0.0),
+        ("lock_conflict", "sqlite", int(busy), 0),
     ]
-    if busy:
-        # SQLite returned SQLITE_BUSY after its configured lock-wait budget.
-        samples.append(("lock_wait_ms", "sqlite", TIMEOUT * 1000, 0.0))
-    return samples
 
 
 def _observations(samples):
@@ -121,6 +180,19 @@ def collect_cases():
             ("change", "change-monitor", 1.0, 0.0, "component-b"),
             ("change", "change-monitor", 1.0, 0.0, "component-c"),
         ])),
+        ("run-09", "extended_local", _observations(_threaded_pool_samples(True))),
+        ("run-10", "extended_local", _observations(_threaded_pool_samples(False))),
+        ("run-11", "extended_synthetic", _observations([
+            ("lock_conflict", "sqlite", 0, 0),
+            ("latency_ms", "request-monitor", 120.0, 5.0),
+            ("error_rate", "request-monitor", 0.4, 0.01),
+        ])),
+        ("run-12", "extended_synthetic", _observations([
+            ("utilization", "capacity-monitor", 0.95, 0.25),
+            ("queue_depth", "capacity-monitor", 0.01, 0.0),
+            ("wait_ms", "request-monitor", 1.01, 1.0),
+            ("timeout_rate", "request-monitor", 0.0, 0.0),
+        ])),
     ]
 
 
@@ -153,6 +225,7 @@ def _score_case(case_id, provenance, label, findings):
         "provenance": provenance,
         "label": label["label"],
         "expected_causes": label["causes"],
+        "normal_control": label.get("normal_control", case_id in LEGACY_NORMAL_CONTROLS),
         "findings": findings,
         "expected": len(expected),
         "confirmed": len(confirmed),
@@ -166,11 +239,15 @@ def _summarize(rows):
     correct = sum(row["correct_confirmed"] for row in rows)
     confirmed = sum(row["confirmed"] for row in rows)
     expected = sum(row["expected"] for row in rows)
+    normal_controls = [row for row in rows if row["normal_control"]]
     return {
         "cases": len(rows),
         "confirmed_precision": _ratio(correct, confirmed),
         "confirmed_coverage": _ratio(correct, expected),
         "false_confirmation_cases": _ratio(sum(row["false_confirmed"] > 0 for row in rows), len(rows)),
+        "normal_false_confirmation_cases": _ratio(
+            sum(row["false_confirmed"] > 0 for row in normal_controls), len(normal_controls),
+        ),
         "false_confirmed_findings": confirmed - correct,
         "abstention_cases": _ratio(sum(row["confirmed"] == 0 for row in rows), len(rows)),
         "hypothesis_hits_without_matching_confirmation": _ratio(
@@ -200,7 +277,7 @@ def evaluate(investigator=None, *, truth_path=TRUTH):
     return {
         "summary": {
             provenance: _summarize([row for row in results if row["provenance"] == provenance])
-            for provenance in ("local", "synthetic")
+            for provenance in ("local", "synthetic", "extended_local", "extended_synthetic")
         },
         "cases": results,
     }
