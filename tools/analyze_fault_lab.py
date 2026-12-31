@@ -147,8 +147,10 @@ class ReviewedMemory:
 
     def rank(self, rows):
         supported = [row for row in rows if row["ranking"]["status"] == "supported"]
-        if not supported:
-            return grouped_services(rows, lambda row: row["rank"]), 0
+        counts = Counter(row["rank"] for row in supported)
+        tied = [row for row in supported if counts[row["rank"]] >= 2]
+        if not tied:
+            return grouped_services(rows, lambda row: row["rank"]), 0, [], []
 
         symptoms = {
             row["service"]: {
@@ -156,11 +158,11 @@ class ReviewedMemory:
                 for signal in row["ranking"]["adjustments"]
                 if signal["reason"].endswith("_request_difference")
             }
-            for row in supported
+            for row in tied
         }
         query_terms = sorted(set().union(*symptoms.values()))
         scope = PastIncidentScope(
-            "", self.cluster, self.namespace, tuple(row["service"] for row in supported),
+            "", self.cluster, self.namespace, tuple(sorted(symptoms)),
             self.cutoff, self.cutoff,
         )
         try:
@@ -172,14 +174,22 @@ class ReviewedMemory:
                 raise error.__cause__ from None
             raise
         historical = set()
+        retrieved = set()
         for document in documents:
             service = document.metadata["past_incident"]["service"]
+            retrieved.add(service)
             words = set(re.findall(r"\b\w+\b", document.content.casefold()))
             if words & symptoms.get(service, set()):
                 historical.add(service)
-        return grouped_services(
-            rows, lambda row: (row["rank"], row["service"] not in historical),
-        ), 1
+        matched_ranks = {row["rank"] for row in tied if row["service"] in historical}
+        # Split only the supported candidates in each affected rank. Other
+        # candidates stay in their original rank group.
+        demoted = {
+            row["service"] for row in tied
+            if row["rank"] in matched_ranks and row["service"] not in historical
+        }
+        ranked = grouped_services(rows, lambda row: (row["rank"], row["service"] in demoted))
+        return ranked, 1, sorted(retrieved), sorted(historical)
 
 
 def predict(case_id, requests, threshold, memory=None):
@@ -196,8 +206,12 @@ def predict(case_id, requests, threshold, memory=None):
 
     if memory is not None:
         start = perf_counter()
-        ranked, lookups = memory.rank(differential_rows(requests, threshold))
-        yield prediction(case_id, "agent_rca_memory", ranked, start, lookups)
+        ranked, lookups, retrieved, matched = memory.rank(differential_rows(requests, threshold))
+        yield {
+            **prediction(case_id, "agent_rca_memory", ranked, start, lookups),
+            "history_retrieved_services": retrieved,
+            "history_matched_services": matched,
+        }
 
 
 def prediction(case_id, method, ranked, start, lookups):
@@ -220,7 +234,8 @@ def main(argv=None):
             "Normal cases produce empty ranks. Associations never confirm a cause. "
             "Memory only breaks ties among supported services using up to 10 approved "
             "same-scope lexical results. Supply a separate frozen pre-evaluation corpus "
-            "with no evaluation examples, including renamed copies. Set "
+            "with no evaluation examples, including renamed copies, and record each "
+            "past incident with its actual service name in the service field. Set "
             "FAULT_LAB_HISTORY_DSN to its DSN and supply all three history options. "
             "Elapsed time includes inference and lookup, excluding input/output. "
             "External calls count logical database searches. No models are called "

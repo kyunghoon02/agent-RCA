@@ -40,10 +40,23 @@ HISTORY = (
      "An oversized document occupied the preview worker.", "Limited document size."),
 )
 
+# Repeat the same two incidents and outcomes for every service.
+RELATED_HISTORY = tuple(
+    (service, title, cause, action)
+    for service in ("app", "db", "cache", "network")
+    for title, cause, action in (
+        ("Request error", "A configuration rollout rejected valid requests.",
+         "Restored the previous configuration."),
+        ("Request latency", "A scheduled workload contended for processing capacity.",
+         "Rescheduled the competing workload."),
+    )
+)
+HISTORY_PROFILES = {"irrelevant": HISTORY, "related": RELATED_HISTORY}
 
-def seed_history(connect):
+
+def seed_history(connect, profile):
     repository = PostgreSQLIncidentMemoryRepository(connect)
-    for index, (service, title, cause, action) in enumerate(HISTORY, 1):
+    for index, (service, title, cause, action) in enumerate(HISTORY_PROFILES[profile], 1):
         repository.record({
             "schema_version": "1.0.0",
             "incident_id": f"inc-comparison-history-{index:04d}",
@@ -86,7 +99,7 @@ def wait_for_database(connect, connection_error):
 
 
 @contextmanager
-def frozen_history():
+def frozen_history(profile):
     import psycopg
     from psycopg import sql
     from psycopg.conninfo import make_conninfo
@@ -133,7 +146,7 @@ def frozen_history():
             wait_for_database(connect, psycopg.OperationalError)
             apply_migrations(connect)
             apply_vector_migrations(connect)
-            seed_history(connect)
+            seed_history(connect, profile)
             with connect() as connection:
                 connection.execute(sql.SQL("CREATE ROLE comparison_reader LOGIN PASSWORD {}").format(
                     sql.Literal(reader_password),
@@ -168,7 +181,31 @@ def publish(source, destination):
         shutil.copyfileobj(content, output)
 
 
-def compare(cases, truth, output_dir, threshold):
+def history_measurements(predictions):
+    lookups = 0
+    retrieved = {}
+    matched = {}
+    with predictions.open(encoding="utf-8") as source:
+        for line in source:
+            row = json.loads(line)
+            if row["method"] != "agent_rca_memory":
+                continue
+            lookups += row["external_calls"]
+            for counts, field in (
+                (retrieved, "history_retrieved_services"),
+                (matched, "history_matched_services"),
+            ):
+                for service in row[field]:
+                    counts[service] = counts.get(service, 0) + 1
+    return {
+        "lookup_count": lookups,
+        "retrieved_cases_by_service": retrieved,
+        "matched_cases_by_service": matched,
+    }
+
+
+def compare(cases, truth, output_dir, threshold, history_profile="irrelevant"):
+    history = HISTORY_PROFILES[history_profile]
     if cases.resolve() == truth.resolve() or (
         cases.exists() and truth.exists() and cases.samefile(truth)
     ):
@@ -188,7 +225,7 @@ def compare(cases, truth, output_dir, threshold):
     threshold_args = ["--latency-threshold-ms", str(threshold)]
     with tempfile.TemporaryDirectory(dir=output_dir) as stage:
         staged = Path(stage)
-        with frozen_history() as dsn:
+        with frozen_history(history_profile) as dsn:
             run_tool("analyze_fault_lab.py", [
                 cases, *threshold_args, "--history-cluster", CLUSTER,
                 "--history-namespace", NAMESPACE, "--history-cutoff", CUTOFF,
@@ -202,12 +239,20 @@ def compare(cases, truth, output_dir, threshold):
         ], staged / scores.name, env)
         report = json.loads((staged / scores.name).read_text(encoding="utf-8"))
         report["comparison"] = {
+            "conditions": {
+                "methods": METHODS,
+                "latency_threshold_ms": threshold,
+                "memory_eligibility": "at least two supported candidates sharing an original rank",
+            },
             "history": {
+                "profile": history_profile,
                 "source": "fixed synthetic examples independent of the evaluation inputs",
-                "record_count": len(HISTORY),
+                "record_count": len(history),
+                "services": sorted({record[0] for record in history}),
                 "cutoff": CUTOFF,
                 "image": IMAGE,
                 "retrieval": "approved same-scope lexical Incident Memory lookup",
+                **history_measurements(staged / predictions.name),
             },
             "denominators": {
                 "top1_exact_and_top3": "answered faulty cases",
@@ -243,11 +288,12 @@ def main(argv=None):
     parser.add_argument("--truth", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--latency-threshold-ms", type=float, default=150.0)
+    parser.add_argument("--history-profile", choices=HISTORY_PROFILES, default="irrelevant")
     args = parser.parse_args(argv)
     if not math.isfinite(args.latency_threshold_ms) or args.latency_threshold_ms < 0:
         parser.error("--latency-threshold-ms must be finite and nonnegative")
     try:
-        compare(args.cases, args.truth, args.output_dir, args.latency_threshold_ms)
+        compare(args.cases, args.truth, args.output_dir, args.latency_threshold_ms, args.history_profile)
     except (ImportError, OSError, RuntimeError, ValueError) as error:
         parser.exit(1, f"{parser.prog}: {error}\n")
     return 0
