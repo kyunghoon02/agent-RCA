@@ -275,6 +275,9 @@ class TempoRequestWireTests(unittest.TestCase):
         ), {("ok", 100): PER_OUTCOME, ("ok", 400): PER_OUTCOME})
         for row in batch["requests"]:
             self.assertEqual(row["route"], "order")
+            self.assertIs(row["topology_complete"], True)
+            orders_span, inventory_span = row["spans"]
+            self.assertEqual(inventory_span["parent_span_id"], orders_span["span_id"])
             self.assertEqual([span["self_ms"] for span in row["spans"]],
                              [70, row["duration_ms"] - 70])
 
@@ -295,7 +298,28 @@ class TempoRequestWireTests(unittest.TestCase):
         self.assertEqual(inventory["ranking"]["adjustments"], [
             {"reason": "latency_request_difference", "points": 3},
         ])
-        self.assertEqual(orders["ranking"]["adjustments"], [])
+        inventory_propagation = inventory["differential"]["propagation"]
+        orders_propagation = orders["differential"]["propagation"]
+        self.assertIs(inventory_propagation["causality_verified"], False)
+        self.assertIs(orders_propagation["causality_verified"], False)
+        self.assertEqual(orders_propagation["status"], "possible_relay")
+        self.assertEqual(orders_propagation["latency"]["status"], "possible_relay")
+        self.assertEqual(orders_propagation["latency"]["downstream"], "inventory")
+        self.assertEqual(inventory_propagation["latency"], {
+            "status": "estimated",
+            "routes": [{
+                "status": "estimated",
+                "samples": PER_OUTCOME,
+                "median_savings_lower_ms": 0,
+                "median_savings_upper_ms": 300,
+                "median_adjusted_duration_lower_ms": 100,
+                "median_adjusted_duration_upper_ms": 400,
+                "possibly_below_threshold": PER_OUTCOME,
+            }],
+        })
+        self.assertEqual(orders["ranking"]["adjustments"], [
+            {"reason": "possible_propagation", "points": -2},
+        ])
         payload = json.dumps(saved)
         for raw_value in (*trace_ids, ROUTE, "GET /orders/{id}", "reserve", "traceId",
                           "spanId", '"requests"', '"spans"'):
