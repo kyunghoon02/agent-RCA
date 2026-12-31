@@ -417,7 +417,10 @@ def digest(path):
 
 
 def managed_name(name):
-    return name in ALLOWED or (name.startswith(BUNDLE + "/") and safe_name(name))
+    if name in ALLOWED:
+        return True
+    prefix = BUNDLE + "/"
+    return name.startswith(prefix) and safe_name(name[len(prefix):])
 
 
 safe_name = bundle.safe_name

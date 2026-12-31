@@ -73,6 +73,8 @@ class InstrumentationTest(unittest.TestCase):
         for runtime, entry, contents, app_command in cases:
             with self.subTest(runtime=runtime):
                 extra = [(entry.replace("__init__.py", "sitecustomize.py"), "")]
+                if runtime == "python":
+                    extra.append(("/".join(["d"] * 32), "maximum depth fixture"))
                 options = self.offline_options(runtime, entry, contents,
                                                extra if runtime == "python" else ())
                 code, plan = self.run_cli("plan", *options)
@@ -98,13 +100,25 @@ class InstrumentationTest(unittest.TestCase):
                 self.assertEqual(self.run_cli("remove", "--approve")[1]["status"], "removed")
                 self.assertFalse(self.managed.exists())
 
+    def test_maximum_offline_name_length_matches_generated_launcher(self):
+        launcher = instrument.launcher_source("python", bundle.PYTHON_ENTRY)
+        namespace = {"__name__": "fixture"}
+        exec(compile(launcher, "launch.py", "exec"), namespace)
+        for length, allowed in ((119, True), (120, False)):
+            name = "a" * 120 + "/" + "b" * length
+            with self.subTest(length=len(name)):
+                self.assertEqual(bundle.safe_name(name), allowed)
+                self.assertEqual(instrument.managed_name("offline/" + name), allowed)
+                self.assertEqual(namespace["managed_name"]("offline/" + name), allowed)
+
     def test_offline_bundle_rejects_wrong_hash_and_unsafe_entries(self):
         options = self.offline_options("python", bundle.PYTHON_ENTRY, "")
         self.assertEqual(self.run_cli("apply", *options[:-1], "0" * 64, "--approve")[0], 1)
         link = zipfile.ZipInfo("dependency.py")
         link.create_system = 3
         link.external_attr = (stat.S_IFLNK | 0o777) << 16
-        for entry in ("../escape", "/absolute", "C:/absolute", "NUL.txt", link):
+        for entry in ("../escape", "/absolute", "C:/absolute", "NUL.txt",
+                      "/".join(["a" * 120] * 2), "/".join(["d"] * 33), link):
             with self.subTest(entry=entry):
                 options = self.offline_options("python", bundle.PYTHON_ENTRY, "",
                                                [(entry, "/outside")])

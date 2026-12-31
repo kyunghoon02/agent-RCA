@@ -19,6 +19,7 @@ NODE_PACKAGE = "node_modules/@opentelemetry/auto-instrumentations-node/"
 
 
 def safe_name(name):
+    """Validate a path relative to the root of the bundle."""
     parts = name.split("/")
     return (
         len(name) <= 240 and len(parts) <= 32
