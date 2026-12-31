@@ -3,18 +3,19 @@
 from __future__ import annotations
 
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from math import isfinite, sqrt
 from statistics import mean
 from typing import Iterable
 
+from .hypothesis_gate import _RULES
 from .incident_replay import EXPERIMENT_LABELS, ReplayScope
 from .postgresql import ConnectionFactory, _connection, _decode_document
 
 CAUSAL_ROLES = ("direct", "upstream")
 LEVELS = ("confirmed", "highly_likely", "likely", "suspected")
-TARGETS = {"confirmed_service": "subject", "confirmed_cause": "title"}
+TARGETS = ("confirmed_service", "confirmed_cause")
 
 
 @dataclass(frozen=True)
@@ -147,6 +148,105 @@ def _text(value: object) -> str | None:
     return value.strip() if isinstance(value, str) and value.strip() else None
 
 
+def _objects(value: object) -> Iterable[dict]:
+    if isinstance(value, list):
+        return (item for item in value if isinstance(item, dict))
+    return ()
+
+
+def _service_predictions(result: dict, stored_service: str | None) -> list[tuple]:
+    if "cross_service" in result:
+        cross_service = result["cross_service"]
+        if not isinstance(cross_service, dict):
+            return []
+        ranks = {}
+        for row in _objects(cross_service.get("services")):
+            name = _text(row.get("service"))
+            rank = row.get("rank")
+            if name and type(rank) is int and rank > 0:
+                ranks[name] = min(rank, ranks.get(name, rank))
+        # A possible origin and the strength of a local finding do not
+        # establish that the service caused the incident.
+        return [(name, rank, None) for name, rank in ranks.items()]
+
+    observations = {
+        (row.get("evidence_id"), row.get("service"), row.get("subject"))
+        for row in _objects(result.get("observations"))
+        if all(_text(row.get(key)) for key in ("evidence_id", "service", "subject"))
+    }
+    predictions = {}
+    explicit_service = _text(result.get("service"))
+    for finding in _ranked(result):
+        explicit_name = _text(finding.get("service")) or explicit_service
+        name = explicit_name or _text(stored_service)
+        if name is None:
+            continue
+        support_ids = finding.get("support_ids")
+        subject = _text(finding.get("subject"))
+        supported = isinstance(support_ids, list) and any(
+            isinstance(evidence_id, str) and (evidence_id, name, subject) in observations
+            for evidence_id in support_ids
+        )
+        if not explicit_name and not supported:
+            continue
+        level = finding["level"]
+        if level == "confirmed" and not supported:
+            level = None
+        rank = LEVELS.index(finding["level"])
+        previous = predictions.get(name)
+        if previous is None or (previous[1] is None and supported and rank == previous[0]):
+            predictions[name] = (rank, level)
+    best_ranks = sorted(rank for rank, _ in predictions.values())
+    return [(name, best_ranks.index(rank) + 1, level)
+            for name, (rank, level) in predictions.items()]
+
+
+def _cause_identity(finding: dict) -> tuple[str, str] | None:
+    family = _text(finding.get("family"))
+    if family in _RULES:
+        return "family", family
+    title = _text(finding.get("title"))
+    return ("title", title) if title and family in (None, "open") else None
+
+
+def _cause_truth(value: str, identities: Iterable[tuple[str, str]]) -> tuple[str, str] | None:
+    kind, _, label = value.partition(":")
+    label = label.strip()
+    if kind == "family":
+        return ("family", label) if label in _RULES else None
+    if kind == "title":
+        return ("title", label) if label else None
+    if value in _RULES:
+        return "family", value
+    # Legacy memory may contain prose or an exact title. Only a match can
+    # establish that an untyped review used the same title vocabulary.
+    return ("title", value) if ("title", value) in identities else None
+
+
+def _cause_predictions(result: dict, truth: str) -> tuple[str | None, list[tuple]]:
+    predictions = {}
+    for finding in _ranked(result):
+        identity = _cause_identity(finding)
+        if identity:
+            predictions.setdefault(identity, finding["level"])
+    reviewed = _cause_truth(truth, predictions)
+    if reviewed is None:
+        return None, []
+    kind, label = reviewed
+    comparable = [(name, level) for (candidate_kind, name), level in predictions.items()
+                  if candidate_kind == kind]
+    return label, [(name, rank, level) for rank, (name, level) in enumerate(comparable, 1)]
+
+
+def _rank_hit(ranking: list[tuple], truth: str, cutoff: int) -> bool:
+    for name, rank, _ in ranking:
+        if name == truth:
+            tied = sum(other_rank == rank for _, other_rank, _ in ranking)
+            through_rank = sum(other_rank <= rank for _, other_rank, _ in ranking)
+            return max(rank + tied - 1, through_rank) <= cutoff
+    return False
+
+
 def _interval(correct: int, count: int) -> list[float] | None:
     """Two-sided 95% Wilson interval."""
     if not count:
@@ -176,39 +276,41 @@ def _seconds(start: datetime | None, end: datetime | None) -> float | None:
     return (end - start).total_seconds() if start and end and start <= end else None
 
 
-def _metrics(rows: list[tuple[ReviewedInvestigation, dict]]) -> dict:
+def _metrics(rows: list[tuple[ReviewedInvestigation, dict]], *, stored: bool = True) -> dict:
     stats = {}
-    for target, key in TARGETS.items():
-        reviewed = covered = top1 = top3 = false_confirmations = confirmed_cases = 0
+    for target in TARGETS:
+        reviewed = unscorable = covered = top1 = top3 = false_confirmations = confirmed_cases = 0
         counts = {level: Counter() for level in LEVELS}
         for case, result in rows:
             truth = _text(getattr(case, target))
             if truth is None:
                 continue
             reviewed += 1
-            ranking = []
-            seen = set()
-            wrong_confirmation = has_confirmation = False
-            for finding in _ranked(result):
-                name = _text(finding.get(key))
-                if name is None or name in seen:
+            if target == "confirmed_service":
+                ranking = _service_predictions(result, case.service if stored else None)
+            else:
+                truth, ranking = _cause_predictions(result, truth)
+                if truth is None:
+                    unscorable += 1
                     continue
-                seen.add(name)
-                ranking.append(name)
-                level = finding["level"]
+            wrong_confirmation = has_confirmation = False
+            for name, _, level in ranking:
+                if level is None:
+                    continue
                 counts[level]["n"] += 1
                 counts[level]["correct"] += name == truth
                 has_confirmation |= level == "confirmed"
                 wrong_confirmation |= level == "confirmed" and name != truth
             covered += bool(ranking)
-            top1 += truth in ranking[:1]
-            top3 += truth in ranking[:3]
+            top1 += _rank_hit(ranking, truth, 1)
+            top3 += _rank_hit(ranking, truth, 3)
             confirmed_cases += has_confirmation
             false_confirmations += wrong_confirmation
         stats[target] = {
-            "reviewed": reviewed, "unreviewed": len(rows) - reviewed,
-            "coverage": _accuracy(covered, reviewed),
-            "top1": _accuracy(top1, reviewed), "top3": _accuracy(top3, reviewed),
+            "reviewed": reviewed, "unreviewed": len(rows) - reviewed, "unscorable": unscorable,
+            "coverage": _accuracy(covered, reviewed - unscorable),
+            "top1": _accuracy(top1, reviewed - unscorable),
+            "top3": _accuracy(top3, reviewed - unscorable),
             "false_confirmation": _accuracy(false_confirmations, confirmed_cases),
             "levels": {level: _accuracy(count["correct"], count["n"])
                        for level, count in counts.items()},
@@ -275,13 +377,22 @@ def evaluate_history(
                         or any(review and cutoff >= review for review in review_times)):
                     rejected["invalid_input_cutoff"] += 1
                     continue
+                external_result = entry["result"]
+                cause = _text(case.confirmed_cause)
+                if cause:
+                    truth = _cause_truth(cause, (
+                        _cause_identity(candidate)
+                        for snapshot in (result, external_result) for candidate in _ranked(snapshot)
+                    ))
+                    if truth:
+                        case = replace(case, confirmed_cause=":".join(truth))
                 matched_stored.append((case, result))
-                matched_external.append((case, entry["result"]))
+                matched_external.append((case, external_result))
             report["comparisons"][method] = {
                 "paired_cases": len(matched_stored), "rejected": dict(rejected),
                 "incident_ids": [case.incident_id for case, _ in matched_stored],
                 "stored": _metrics(matched_stored) if matched_stored else None,
-                "external": _metrics(matched_external) if matched_external else None,
+                "external": _metrics(matched_external, stored=False) if matched_external else None,
             }
         reports.append(report)
     return reports
@@ -308,8 +419,9 @@ def calibrate_finding(
     as the decision cutoff and load history with an as_of at or before that cutoff.
     """
     level = finding.get("level")
+    cause_identity = _cause_identity(finding)
     if (not policy.enabled or current.cohort != "real" or finding.get("role") not in CAUSAL_ROLES
-            or not _text(finding.get("title")) or level not in LEVELS[:-1]):
+            or cause_identity is None or level not in LEVELS[:-1]):
         return finding
     identity = (current.environment, current.cluster, current.namespace, current.service, current.cohort)
     outcomes = {}
@@ -322,12 +434,14 @@ def calibrate_finding(
             or not _text(case.confirmed_cause)
         ):
             continue
-        prediction = next(
-            (candidate for candidate in _ranked(case.result)
-             if candidate["level"] == level and _text(candidate.get("title"))), None,
-        )
+        ranked = [(candidate["level"], _cause_identity(candidate)) for candidate in _ranked(case.result)]
+        truth = _cause_truth(_text(case.confirmed_cause), (key for _, key in ranked))
+        if truth is None or truth[0] != cause_identity[0]:
+            continue
+        prediction = next((key for certainty, key in ranked
+                           if certainty == level and key and key[0] == truth[0]), None)
         if prediction is not None:
-            correct = _text(prediction["title"]) == _text(case.confirmed_cause)
+            correct = prediction == truth
             if case.incident_id in outcomes and outcomes[case.incident_id] != correct:
                 raise ValueError("conflicting calibration outcomes for incident")
             outcomes[case.incident_id] = correct
