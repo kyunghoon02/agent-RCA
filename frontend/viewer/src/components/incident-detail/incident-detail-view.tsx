@@ -263,9 +263,11 @@ export function IncidentDetailView({ incidentId }: { incidentId: string }) {
         </TabsContent>
       </Tabs>
 
-      {investigation.data?.incident_id === incidentId && investigation.data.investigation && (
+      {investigation.data?.incident_id === incidentId &&
+        (investigation.data.investigation || (complete && investigation.data.status)) && (
         <InvestigationPanel
           result={investigation.data.investigation}
+          status={investigation.data.status}
           evidenceIds={data.evidence.map((item) => item.evidence_id)}
           onFocusEvidence={focusEvidence}
           stale={investigation.isStale}

@@ -6,6 +6,7 @@ from typing import Mapping
 
 from .errors import ContractViolation
 from .evidence import parse_time
+from .investigation_status import probe_summary
 from .sli import RANKED_HOP_STATUSES
 
 _LOGGER = logging.getLogger(__name__)
@@ -138,7 +139,7 @@ def run_cross_service(assessment, targets, primary, run, *, include_correlations
         onset_groups[onset] = group
 
     rows = []
-    for service, (original_rank, _, _) in targets.items():
+    for service, (original_rank, _, signal) in targets.items():
         result = results[service] or {}
         onset = onsets[service]
         findings = result.get("findings", [])
@@ -157,6 +158,10 @@ def run_cross_service(assessment, targets, primary, run, *, include_correlations
             "service": service, "original_rank": original_rank,
             "onset": onset.isoformat() if onset else None, "role": role,
             "findings": findings, "observations": result.get("observations", []),
+            "probe_summary": probe_summary(
+                results[service],
+                signal.get("status") if signal.get("kind") == assessment["sli_kind"] else None,
+            ),
         }
         if include_correlations:
             row["code_correlations"] = result.get("code_correlations", [])
