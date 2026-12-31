@@ -9,6 +9,7 @@ from datetime import datetime, timedelta
 from typing import Any, Callable
 from uuid import UUID
 
+from .critical_paths import parse_critical_paths
 from .postgresql import ConnectionFactory, _connection
 
 MAX_ITEMS = 1000
@@ -100,6 +101,8 @@ def parse_batch(value: Any, *, declared: bool = False) -> DiscoveryBatch:
         if declared
         else ("apis", "edges")
     )
+    if not declared and isinstance(value, dict) and "critical_paths" in value:
+        fields = (*fields, "critical_paths")
     _fields(value, (*common, *fields))
     scope = DiscoveryScope(*(value[field] for field in SCOPE_FIELDS))
     batch_id = UUID(bounded_text(value["batch_id"], 36))
@@ -142,10 +145,15 @@ def parse_batch(value: Any, *, declared: bool = False) -> DiscoveryBatch:
         if traces > count:
             raise ValueError("trace_count exceeds count")
         edges[identity] = (count, traces)
-    return DiscoveryBatch(scope, batch_id, observed_at, "observed", {
+    body = {
         "apis": [[*key, count] for key, count in sorted(apis.items())],
         "edges": [[*key, *counts] for key, counts in sorted(edges.items())],
-    })
+    }
+    if "critical_paths" in value:
+        paths = parse_critical_paths(value["critical_paths"], apis.keys())
+        if paths:
+            body["critical_paths"] = paths
+    return DiscoveryBatch(scope, batch_id, observed_at, "observed", body)
 
 
 class DiscoveryRepository:

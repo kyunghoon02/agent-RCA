@@ -10,6 +10,7 @@ import logging
 import os
 import threading
 
+from incident_platform.critical_paths import DEFAULT_QUERY_PATHS, query_critical_paths
 from incident_platform.discovery import (
     BatchConflict,
     DiscoveryRepository,
@@ -20,8 +21,7 @@ from incident_platform.discovery import (
 )
 from incident_platform.postgresql import apply_migrations
 
-# Fits 1000 APIs and 1000 edges at maximum lengths, including JSON-escaped
-# non-BMP characters in each API key.
+# Fits maximum-size batches, including JSON-escaped non-BMP API keys.
 MAX_BODY_BYTES = 10 * 1024 * 1024
 LOG = logging.getLogger(__name__)
 
@@ -159,13 +159,26 @@ def main():
     diff = commands.add_parser("diff")
     diff.add_argument("start", type=utc_time)
     diff.add_argument("end", type=utc_time)
+    paths = commands.add_parser("critical-paths", help="summarize sampled critical path timings")
+    paths.add_argument("start", type=utc_time)
+    paths.add_argument("end", type=utc_time)
+    paths.add_argument("--service")
+    paths.add_argument("--limit", type=int, default=DEFAULT_QUERY_PATHS)
     args = parser.parse_args()
-    repository = DiscoveryRepository(connection_factory())
+    connect = connection_factory()
+    repository = DiscoveryRepository(connect)
     scope = scope_from_environment()
     if args.command == "as-of":
         result = repository.graph(scope, args.timestamp)
-    else:
+    elif args.command == "diff":
         result = repository.diff(scope, args.start, args.end)
+    else:
+        try:
+            result = query_critical_paths(
+                connect, scope, args.start, args.end, service=args.service, limit=args.limit,
+            )
+        except ValueError as exc:
+            parser.error(str(exc))
     print(json.dumps(result, default=lambda value: value.isoformat(), indent=2))
 
 
