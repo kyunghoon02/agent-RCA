@@ -1,9 +1,9 @@
 import json
 import unittest
 
-import test_request_samples
 from incident_platform.request_samples import MAX_HTTP_REQUESTS, collect_request_batch
 from incident_platform.request_segments import compare_segments
+from tests import test_request_samples
 
 
 def sample(version, *, route="internal-route", outcome="ok", duration=100, **segments):
