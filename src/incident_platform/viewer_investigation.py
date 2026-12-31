@@ -7,6 +7,9 @@ from math import isfinite
 from sys import float_info
 from typing import Any
 
+from .errors import ContractViolation
+from .evidence import parse_time
+from .hypothesis_gate import _RULES, _SIGNALS
 from .investigation_status import aggregate_status, investigation_status, probe_summary
 
 
@@ -29,6 +32,11 @@ _COLLECTION_STATUSES = (
 )
 _MAX_COMPARISON_ROUTES = 16
 _MAX_COMPARISON_SERVICES = 16
+_IDENTIFIER = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.:/@+<>-]{0,254}")
+_SEGMENT_CATEGORIES = {
+    "version": (), "region": (), "datastore_instance": (), "external_dependency": (),
+    "cache_hit": ("hit", "miss"), "db_call_count": ("0", "1", "2-3", "4-7", "8+"),
+}
 
 
 def _rows(result: Mapping, field: str) -> list[Mapping]:
@@ -90,34 +98,74 @@ def _line_span(value: Any) -> list[int] | None:
     return None
 
 
+def _scoped_ids(row: Mapping, evidence_ids: set[str], field: str = "evidence_ids") -> list[str]:
+    values = row.get(field)
+    return list(dict.fromkeys(
+        key for key in values[:32] if isinstance(key, str) and key in evidence_ids
+    )) if isinstance(values, list) else []
+
+
+def _revision_overlap(row: Mapping, ids: list[str]) -> dict | None:
+    kind, changed_at = row.get("revision_kind"), _text(row.get("changed_at"))
+    # The first ID is the revision event; the rest are matching observations.
+    if (
+        kind not in ("feature_flag", "config") or len(ids) < 2
+        or ids[0] != row["evidence_ids"][0] or not 1 <= len(changed_at) <= 40
+    ):
+        return None
+    try:
+        changed_at = parse_time(changed_at, "revision change").isoformat()
+    except (ContractViolation, OverflowError):
+        return None
+    return {
+        "assessment": "revision-observation-overlap", "revision_kind": kind,
+        "changed_at": changed_at, "evidence_ids": ids,
+    }
+
+
 def _code_overlaps(result: Mapping, service: str, evidence_ids: set[str]) -> list[dict]:
     overlaps = []
     for row in _rows(result, "code_correlations")[:32]:
+        if not service or row.get("service", service) != service:
+            continue
+        ids = _scoped_ids(row, evidence_ids)
+        if row.get("assessment") == "revision-observation-overlap":
+            if row.get("service") == service and (revision := _revision_overlap(row, ids)):
+                overlaps.append(revision)
+            continue
         file, function, before_sha, after_sha = (
             _text(row.get(key)) for key in ("file", "function", "before_sha", "after_sha")
         )
         if (
-            not service or row.get("service", service) != service
-            or len(file) > 255 or not re.fullmatch(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*", file)
+            len(file) > 255 or not re.fullmatch(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*", file)
             or {".", "..", ".git"}.intersection(file.lower().split("/"))
-            or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.:/@+<>-]{0,254}", function)
+            or not _IDENTIFIER.fullmatch(function)
             or not all(re.fullmatch(r"(?:[a-fA-F0-9]{40}|[a-fA-F0-9]{64})", sha)
                        for sha in (before_sha, after_sha))
         ):
             continue
-        ids = list(dict.fromkeys(
-            key for key in _text_list(row.get("evidence_ids")) if key in evidence_ids
-        ))[:32]
         lines = [
             {side: _line_span(change.get(side)) for side in ("old", "new")}
             for change in _rows(row, "changed_lines")[:16]
         ]
         lines = [span for span in lines if span["old"] or span["new"]]
         if ids and lines:
-            overlaps.append({
+            overlap = {
                 "file": file, "function": function, "before_sha": before_sha,
                 "after_sha": after_sha, "changed_lines": lines, "evidence_ids": ids,
-            })
+            }
+            # Match kinds have no per-kind evidence mapping in storage.
+            # Keep them only when every referenced observation survived scoping.
+            matches = row.get("runtime_matches")
+            if isinstance(matches, list) and len(matches) <= 2 and ids == row["evidence_ids"]:
+                kinds = [kind for kind in ("trace-operation", "stack-frame") if kind in matches]
+                if kinds:
+                    overlap["runtime_matches"] = kinds
+            if row.get("hypothesis") == "n-plus-one-loop":
+                sql_ids = _scoped_ids(row, set(ids), "sql_evidence_ids")
+                if sql_ids:
+                    overlap.update(hypothesis="n-plus-one-loop", sql_evidence_ids=sql_ids)
+            overlaps.append(overlap)
     return overlaps
 
 
@@ -201,7 +249,71 @@ def _comparison_route(value: Any) -> dict | None:
     return projected
 
 
-def _differential(value: Any) -> dict:
+def _number(value: Any, minimum: float, maximum: float) -> bool:
+    return type(value) in (int, float) and minimum <= value <= maximum
+
+
+def _latency_estimate(row: Mapping) -> dict | None:
+    status = row.get("status")
+    if status == "insufficient":
+        return {"status": status}
+    samples, below = row.get("samples"), row.get("possibly_below_threshold")
+    if status != "estimated" or not _rank(samples) or not _count(below) or below > samples:
+        return None
+    estimate = {"status": status, "samples": samples, "possibly_below_threshold": below}
+    for metric in ("median_savings", "median_adjusted_duration"):
+        lower, upper = f"{metric}_lower_ms", f"{metric}_upper_ms"
+        if not _number(row.get(upper), 0, 1e15) or not _number(row.get(lower), 0, row[upper]):
+            return None
+        estimate.update({lower: row[lower], upper: row[upper]})
+    return estimate
+
+
+def _request_propagation(value: Any, peers: set[str]) -> dict | None:
+    if not isinstance(value, Mapping) or value.get("causality_verified") is not False:
+        return None
+    projected = {}
+    for cohort, statuses in (
+        ("error", ("possible_origin", "possible_common_dependency")),
+        ("latency", ("estimated", "possible_cache_miss")),
+    ):
+        row = value.get(cohort)
+        if not isinstance(row, Mapping):
+            continue
+        status = row.get("status")
+        if status not in (*statuses, "insufficient", "ambiguous", "possible_relay"):
+            continue
+        evidence = {"status": status}
+        if status == "possible_relay":
+            downstream = _text(row.get("downstream"))
+            if downstream not in peers:
+                continue
+            evidence["downstream"] = downstream
+        elif status == "possible_common_dependency":
+            upstream = row.get("upstream")
+            if not isinstance(upstream, list) or len(upstream) > _MAX_COMPARISON_SERVICES:
+                continue
+            scoped = list(dict.fromkeys(
+                name for name in upstream if isinstance(name, str) and name in peers
+            ))
+            if len(scoped) < 2:
+                continue
+            evidence["upstream"] = scoped
+        if cohort == "latency" and isinstance(row.get("routes"), list):
+            evidence["routes"] = [
+                estimate for route in row["routes"][:_MAX_COMPARISON_ROUTES]
+                if isinstance(route, Mapping) and (estimate := _latency_estimate(route)) is not None
+            ]
+        projected[cohort] = evidence
+    if not projected:
+        return None
+    status = projected.get("error", {}).get("status", "insufficient")
+    if status == "insufficient":
+        status = projected.get("latency", {}).get("status", "insufficient")
+    return {"status": status, **projected, "causality_verified": False}
+
+
+def _differential(value: Any, peers: set[str]) -> dict:
     if not isinstance(value, Mapping):
         return {}
     projected = {}
@@ -226,7 +338,41 @@ def _differential(value: Any) -> dict:
             "status": status, "eligible_routes": eligible,
             "route_count": len(routes), "routes": summaries,
         }
+    propagation = _request_propagation(value.get("propagation"), peers)
+    if propagation is not None:
+        projected["propagation"] = propagation
     return projected
+
+
+def _segment(row: Mapping) -> dict | None:
+    dimension, category = _text(row.get("dimension")), _text(row.get("category"))
+    route, cohort = row.get("route_index"), row.get("cohort")
+    if (
+        row.get("status") != "hypothesis" or not _rank(route) or route > 12
+        or cohort not in ("error", "slow") or dimension not in _SEGMENT_CATEGORIES
+    ):
+        return None
+    choices = _SEGMENT_CATEGORIES[dimension]
+    if (choices and category not in choices) or (
+        not choices and not re.fullmatch(r"group-(?:[1-9]|1[0-6])", category)
+    ):
+        return None
+    projected = {
+        "status": "hypothesis", "route_index": route, "cohort": cohort,
+        "dimension": dimension, "category": category,
+    }
+    for arm in ("control", "affected"):
+        counts = [f"{arm}_{kind}" for kind in ("exposed", "observed", "requests")]
+        exposed, observed, requests = (row.get(key) for key in counts)
+        if not all(_count(count) for count in (exposed, observed, requests)):
+            return None
+        if not (exposed <= observed <= requests <= 16 and observed >= 5):
+            return None
+        projected.update(zip(counts, (exposed, observed, requests)))
+    delta, p_value, adjusted = (row.get(key) for key in ("delta", "p_value", "adjusted_p_value"))
+    if not _number(delta, -1, 1) or not _number(adjusted, 0, 1) or not _number(p_value, 0, adjusted):
+        return None
+    return {**projected, "delta": delta, "p_value": p_value, "adjusted_p_value": adjusted}
 
 
 def _collection_summary(value: Any) -> dict | None:
@@ -238,11 +384,104 @@ def _collection_summary(value: Any) -> dict | None:
         summary["http_requests"] = http_requests
     if type(cost) in (int, float) and 0 <= cost <= float_info.max:
         summary["cost"] = cost
+    baseline = value.get("route_baseline_status")
+    if baseline in ("resolved", "unavailable"):
+        summary["route_baseline_status"] = baseline
+    if isinstance(value.get("segments"), list):
+        summary["segments"] = [
+            segment for row in value["segments"][:16]
+            if isinstance(row, Mapping) and (segment := _segment(row)) is not None
+        ]
     return summary
+
+
+def _hypothesis(value: Any, subjects: set[str]) -> tuple[str, str] | None:
+    if isinstance(value, Mapping):
+        subject, family = (_text(value.get(key)) for key in ("subject", "family"))
+        if subject in subjects and _IDENTIFIER.fullmatch(subject) and family in _RULES:
+            return subject, family
+    return None
+
+
+def _model_crosscheck(result: Mapping, observations: list[dict], ids: set[str]) -> dict | None:
+    value = result.get("model_crosscheck")
+    if not isinstance(value, Mapping):
+        return None
+    decision, status = (_text(value.get(key)) for key in ("decision", "status"))
+    if (
+        (decision == "hold" and status != "unresolved")
+        or (decision == "use_model" and status != "resolved")
+        or (decision == "keep_engine" and status not in ("agreement", "resolved", "unavailable"))
+        or decision not in ("hold", "use_model", "keep_engine")
+    ):
+        return None
+    subjects_by_id = {
+        row["evidence_id"]: row["subject"] for row in observations if row["evidence_id"] in ids
+    }
+    subjects = set(subjects_by_id.values())
+    # The validated model-selected probe can return no observation.
+    model_subjects = set(subjects)
+    stored_model = value.get("model_hypothesis")
+    if not isinstance(stored_model, Mapping):
+        return None
+    for step in _rows(result, "steps")[:32]:
+        if step.get("method") == "model" and step.get("family") == stored_model.get("family"):
+            model_subjects.add(_text(step.get("key")).partition(":")[0])
+    model = _hypothesis(stored_model, model_subjects)
+    engine, groups = value.get("engine_hypotheses"), value.get("candidate_groups")
+    if (
+        model is None or not isinstance(engine, list) or len(engine) > 32
+        or not isinstance(groups, list) or len(groups) > 32
+    ):
+        return None
+    engine = [_hypothesis(row, subjects) for row in engine]
+    if None in engine:
+        return None
+    candidates = {model, *engine}
+    seen = set()
+    projected_groups = []
+    for group in groups:
+        if not isinstance(group, list) or not 1 <= len(group) <= 32:
+            return None
+        members = [_hypothesis(row, model_subjects) for row in group]
+        if not set(members) <= candidates or seen.intersection(members) or len(set(members)) != len(members):
+            return None
+        seen.update(members)
+        projected_groups.append([dict(zip(("subject", "family"), member)) for member in members])
+    checks = []
+    stored_checks = value.get("checks")
+    if isinstance(stored_checks, list):
+        candidate_subjects = {candidate[0] for candidate in candidates}
+        for key in stored_checks[:4]:
+            subject, _, signal = _text(key).partition(":")
+            if subject in candidate_subjects and signal in _SIGNALS:
+                checks.append(key)
+    projected = {
+        "decision": decision, "status": status,
+        "model_hypothesis": dict(zip(("subject", "family"), model)),
+        "engine_hypotheses": [dict(zip(("subject", "family"), member)) for member in engine],
+        "candidate_groups": projected_groups, "checks": checks,
+    }
+    for field in ("supporting_evidence", "counter_evidence"):
+        projected[field] = []
+        for row in _rows(value, field)[:32]:
+            hypothesis = _hypothesis(row, subjects)
+            if hypothesis not in candidates:
+                continue
+            subject, family = hypothesis
+            references = [
+                key for key in _scoped_ids(row, ids) if subjects_by_id[key] == subject
+            ]
+            if references:
+                projected[field].append({
+                    "subject": subject, "family": family, "evidence_ids": references,
+                })
+    return projected
 
 
 def _cross_service(result: Mapping) -> dict | None:
     services = {}
+    comparisons = {}
     for row in _rows(result, "services"):
         service = _text(row.get("service"))
         if not service.strip() or service in services:
@@ -274,15 +513,21 @@ def _cross_service(result: Mapping) -> dict | None:
             "code_correlations": _code_overlaps(row, service, ids),
             "status": investigation_status(summary, evidence),
         }
+        crosscheck = _model_crosscheck(row, evidence["observations"], ids)
+        if crosscheck is not None:
+            services[service]["model_crosscheck"] = crosscheck
         if len(services) <= _MAX_COMPARISON_SERVICES:
             ranking = _ranking(row.get("ranking"))
             if ranking is not None:
                 services[service]["ranking"] = ranking
-            differential = _differential(row.get("differential"))
-            if differential:
-                services[service]["differential"] = differential
+            comparisons[service] = row.get("differential")
     if not services:
         return None
+    comparison_services = set(comparisons)
+    for service, comparison in comparisons.items():
+        differential = _differential(comparison, comparison_services - {service})
+        if differential:
+            services[service]["differential"] = differential
     relations = []
     for row in _rows(result, "relations"):
         source, target, reason = (_text(row.get(key)) for key in ("source", "target", "reason"))
@@ -321,6 +566,9 @@ def investigation_payload(incident_id: str, result: dict | None) -> dict:
         overlaps = _code_overlaps(result, service, ids)
         if overlaps:
             investigation["code_correlations"] = overlaps
+        crosscheck = _model_crosscheck(result, observations, ids) if service else None
+        if crosscheck is not None:
+            investigation["model_crosscheck"] = crosscheck
 
         cross_service = result.get("cross_service")
         if isinstance(cross_service, Mapping):

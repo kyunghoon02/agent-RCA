@@ -172,6 +172,14 @@ def run_cross_service(assessment, targets, primary, run, *, include_correlations
         }
         if include_correlations:
             row["code_correlations"] = result.get("code_correlations", [])
+        if "model_crosscheck" in result:
+            row["model_crosscheck"] = result["model_crosscheck"]
+            row["steps"] = [
+                {field: step.get(field) for field in ("method", "family", "key")}
+                for step in result.get("steps", ())
+                if isinstance(step, Mapping)
+                and step.get("method") == "model" and step.get("family") != "open"
+            ]
         rows.append((priority, row))
 
     ranked = []
