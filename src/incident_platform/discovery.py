@@ -9,9 +9,11 @@ from datetime import datetime, timedelta
 from typing import Any, Callable
 from uuid import UUID
 
+from .critical_paths import PRUNED_BODY_SHA256, normalized_body_sha256, parse_critical_paths
 from .postgresql import ConnectionFactory, _connection
 
 MAX_ITEMS = 1000
+CHECKPOINT_BATCHES = 256
 STALE_AFTER = timedelta(hours=1)
 SCOPE_FIELDS = ("environment", "cluster_id", "namespace")
 API_FIELDS = ("service", "operation")
@@ -99,6 +101,8 @@ def parse_batch(value: Any, *, declared: bool = False) -> DiscoveryBatch:
         if declared
         else ("apis", "edges")
     )
+    if not declared and isinstance(value, dict) and "critical_paths" in value:
+        fields = (*fields, "critical_paths")
     _fields(value, (*common, *fields))
     scope = DiscoveryScope(*(value[field] for field in SCOPE_FIELDS))
     batch_id = UUID(bounded_text(value["batch_id"], 36))
@@ -141,10 +145,15 @@ def parse_batch(value: Any, *, declared: bool = False) -> DiscoveryBatch:
         if traces > count:
             raise ValueError("trace_count exceeds count")
         edges[identity] = (count, traces)
-    return DiscoveryBatch(scope, batch_id, observed_at, "observed", {
+    body = {
         "apis": [[*key, count] for key, count in sorted(apis.items())],
         "edges": [[*key, *counts] for key, counts in sorted(edges.items())],
-    })
+    }
+    if "critical_paths" in value:
+        paths = parse_critical_paths(value["critical_paths"], apis.keys())
+        if paths:
+            body["critical_paths"] = paths
+    return DiscoveryBatch(scope, batch_id, observed_at, "observed", body)
 
 
 class DiscoveryRepository:
@@ -153,8 +162,11 @@ class DiscoveryRepository:
 
     def ingest(self, batch: DiscoveryBatch) -> bool:
         """Insert one event atomically. Return False for an identical retry."""
+        if PRUNED_BODY_SHA256 in batch.body:
+            raise ValueError("reserved discovery batch body field")
         key = (*batch.scope.values, batch.batch_id)
         with _connection(self._connect) as connection, connection.cursor() as cursor:
+            self._lock_scope(cursor, batch.scope)
             cursor.execute(
                 """INSERT INTO discovery_batches (
                        environment, cluster_id, namespace, batch_id, observed_at, kind, body
@@ -163,26 +175,138 @@ class DiscoveryRepository:
                 (*key, batch.observed_at, batch.kind, json.dumps(batch.body)),
             )
             if cursor.fetchone() is not None:
+                self._checkpoint(cursor, batch.scope, batch)
                 return True
             cursor.execute(
                 """SELECT observed_at, kind, body FROM discovery_batches
                    WHERE (environment, cluster_id, namespace, batch_id) = (%s,%s,%s,%s)""",
                 key,
             )
-            if cursor.fetchone() != (batch.observed_at, batch.kind, batch.body):
+            observed_at, kind, body = cursor.fetchone()
+            if PRUNED_BODY_SHA256 in body:
+                body_matches = body[PRUNED_BODY_SHA256] == normalized_body_sha256(batch.body)
+            else:
+                body_matches = body == batch.body
+            if (observed_at, kind) != (batch.observed_at, batch.kind) or not body_matches:
                 raise BatchConflict("batch ID already used for different content")
             return False
 
-    def graph(self, scope: DiscoveryScope, as_of: datetime) -> dict:
+    def backfill_checkpoints(self, scope: DiscoveryScope) -> None:
+        """Build checkpoints for a scope already populated before the migration."""
         with _connection(self._connect) as connection, connection.cursor() as cursor:
-            return _graph(self._events(cursor, scope, as_of), as_of)
+            self._lock_scope(cursor, scope)
+            self._checkpoint(cursor, scope)
+
+    @staticmethod
+    def _lock_scope(cursor, scope: DiscoveryScope) -> None:
+        # Hold the lock until both the raw event and checkpoints commit.
+        cursor.execute(
+            "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+            (json.dumps(("discovery", *scope.values)),),
+        )
+
+    @staticmethod
+    def _checkpoint(cursor, discovery_scope: DiscoveryScope, batch: DiscoveryBatch | None = None) -> None:
+        scope = discovery_scope.values
+        if batch is not None:
+            cursor.execute(
+                """DELETE FROM discovery_checkpoints
+                   WHERE (environment, cluster_id, namespace) = (%s,%s,%s)
+                     AND (observed_at, kind, batch_id) >= (%s,%s,%s)""",
+                (*scope, batch.observed_at, batch.kind, batch.batch_id),
+            )
+        cursor.execute(
+            """SELECT observed_at, kind, batch_id FROM discovery_checkpoints
+               WHERE (environment, cluster_id, namespace) = (%s,%s,%s)
+               ORDER BY observed_at DESC, kind DESC, batch_id DESC LIMIT 1""",
+            scope,
+        )
+        boundary = cursor.fetchone() or ()
+        state = None
+        while True:
+            after = "AND (observed_at, kind, batch_id) > (%s,%s,%s)" if boundary else ""
+            cursor.execute(
+                f"""SELECT observed_at, kind, batch_id FROM discovery_batches
+                    WHERE (environment, cluster_id, namespace) = (%s,%s,%s)
+                    {after}
+                    ORDER BY observed_at, kind, batch_id
+                    OFFSET %s LIMIT 1""",
+                (*scope, *boundary, CHECKPOINT_BATCHES - 1),
+            )
+            next_boundary = cursor.fetchone()
+            if next_boundary is None:
+                return
+            if state is None:
+                if boundary:
+                    cursor.execute(
+                        """SELECT state FROM discovery_checkpoints
+                           WHERE (environment, cluster_id, namespace, observed_at, kind, batch_id)
+                                 = (%s,%s,%s,%s,%s,%s)""",
+                        (*scope, *boundary),
+                    )
+                    state = _decode_state(cursor.fetchone()[0], boundary[0])
+                else:
+                    state = _GraphState()
+            cursor.execute(
+                f"""SELECT observed_at, kind, body FROM discovery_batches
+                    WHERE (environment, cluster_id, namespace) = (%s,%s,%s)
+                    {after} AND (observed_at, kind, batch_id) <= (%s,%s,%s)
+                    ORDER BY observed_at, kind, batch_id""",
+                (*scope, *boundary, *next_boundary),
+            )
+            for event in cursor.fetchall():
+                state.apply(*event)
+            cursor.execute(
+                """INSERT INTO discovery_checkpoints (
+                       environment, cluster_id, namespace, observed_at, kind, batch_id, state
+                   ) VALUES (%s,%s,%s,%s,%s,%s,%s::jsonb)""",
+                (*scope, *next_boundary, state.encode()),
+            )
+            boundary = next_boundary
+
+    def graph(self, scope: DiscoveryScope, as_of: datetime) -> dict:
+        return self._graphs(scope, (as_of,))[0]
 
     def diff(self, scope: DiscoveryScope, start: datetime, end: datetime) -> dict:
         if start > end:
             raise ValueError("diff start must precede end")
+        return graph_diff(*self._graphs(scope, (start, end)))
+
+    def _graphs(self, scope: DiscoveryScope, times: tuple[datetime, ...]) -> list[dict]:
+        # One statement gives both endpoints and their checkpoint/tail pairs the same snapshot.
         with _connection(self._connect) as connection, connection.cursor() as cursor:
-            events = self._events(cursor, scope, end)
-        return graph_diff(_graph(events, start), _graph(events, end))
+            cursor.execute(
+                """SELECT endpoint, replay.observed_at, replay.kind, replay.body, replay.is_checkpoint
+                   FROM unnest(%s::timestamptz[]) WITH ORDINALITY AS requested(as_of, endpoint)
+                   LEFT JOIN LATERAL (
+                       SELECT observed_at, kind, batch_id, state FROM discovery_checkpoints
+                       WHERE (environment, cluster_id, namespace) = (%s,%s,%s)
+                         AND observed_at <= requested.as_of
+                       ORDER BY observed_at DESC, kind DESC, batch_id DESC LIMIT 1
+                   ) AS checkpoint ON true
+                   CROSS JOIN LATERAL (
+                       SELECT checkpoint.observed_at, checkpoint.kind, checkpoint.batch_id,
+                              checkpoint.state AS body, true AS is_checkpoint
+                       WHERE checkpoint.batch_id IS NOT NULL
+                       UNION ALL
+                       SELECT observed_at, kind, batch_id, body, false FROM discovery_batches
+                       WHERE (environment, cluster_id, namespace) = (%s,%s,%s)
+                         AND observed_at <= requested.as_of
+                         AND (observed_at, kind, batch_id) >
+                             (COALESCE(checkpoint.observed_at, '-infinity'),
+                              COALESCE(checkpoint.kind, ''),
+                              COALESCE(checkpoint.batch_id, '00000000-0000-0000-0000-000000000000'))
+                   ) AS replay
+                   ORDER BY endpoint, replay.observed_at, replay.kind, replay.batch_id""",
+                (list(times), *scope.values, *scope.values),
+            )
+            states = [_GraphState() for _ in times]
+            for endpoint, at, kind, body, is_checkpoint in cursor.fetchall():
+                if is_checkpoint:
+                    states[endpoint - 1] = _decode_state(body, at)
+                else:
+                    states[endpoint - 1].apply(at, kind, body)
+        return [state.graph(at) for state, at in zip(states, times)]
 
     @staticmethod
     def _events(cursor, scope: DiscoveryScope, end: datetime, start=None) -> list:
@@ -265,11 +389,18 @@ def _observe(item: dict, at: datetime, count: int) -> None:
     item["count"] += count
 
 
-def _graph(events: list, as_of: datetime) -> dict:
-    apis, edges, declarations, authoritative_routes = {}, {}, {}, {}
-    for at, kind, body in events:
-        if at > as_of:
-            break
+class _GraphState:
+    """Unfinalized reducer state at a precise position in the event ordering."""
+
+    def __init__(self) -> None:
+        self.apis = {}
+        self.edges = {}
+        self.declarations = {}
+        self.authoritative_routes = {}
+
+    def apply(self, at: datetime, kind: str, body: dict) -> None:
+        apis, edges = self.apis, self.edges
+        declarations, authoritative_routes = self.declarations, self.authoritative_routes
         if kind == "observed":
             for service, operation, count in body["apis"]:
                 item = _identity_record(apis, (service, operation), API_FIELDS)
@@ -278,7 +409,7 @@ def _graph(events: list, as_of: datetime) -> dict:
                 item = _identity_record(edges, tuple(key), EDGE_FIELDS)
                 _observe(item, at, count)
                 item["trace_count"] = item.get("trace_count", 0) + traces
-            continue
+            return
 
         service, source, version = (body[name] for name in ("service", "source", "version"))
         operations = set(body["operations"])
@@ -304,24 +435,68 @@ def _graph(events: list, as_of: datetime) -> dict:
             if (item["state"] == "RETIRED" and body["complete"]) or not item["history"]:
                 _transition(item, "UNOBSERVED", at)
 
-    for (service, operation), item in apis.items():
-        _expire(item, as_of)
-        item["registered_in"] = [
-            {"source": source, "version": version}
-            for (source, version), operations in sorted(declarations.get(service, {}).items())
-            if operation in operations
-        ]
-        routes = authoritative_routes.get(service)
-        item["unregistered"] = (
-            not item["registered_in"] if routes is None else operation not in routes
-        )
-        item["unobserved"] = item["state"] == "UNOBSERVED"
-    for item in edges.values():
-        _expire(item, as_of)
-    return {
-        "as_of": as_of, "apis": [apis[key] for key in sorted(apis)],
-        "edges": [edges[key] for key in sorted(edges)],
-    }
+    def encode(self) -> str:
+        return json.dumps([
+            list(self.apis.values()),
+            list(self.edges.values()),
+            [
+                (service, source, version, sorted(operations))
+                for service, values in self.declarations.items()
+                for (source, version), operations in values.items()
+            ],
+            {service: sorted(operations) for service, operations in self.authoritative_routes.items()},
+        ], default=datetime.isoformat)
+
+    def graph(self, as_of: datetime) -> dict:
+        apis, edges = self.apis, self.edges
+        declarations, authoritative_routes = self.declarations, self.authoritative_routes
+        for (service, operation), item in apis.items():
+            _expire(item, as_of)
+            item["registered_in"] = [
+                {"source": source, "version": version}
+                for (source, version), operations in sorted(declarations.get(service, {}).items())
+                if operation in operations
+            ]
+            routes = authoritative_routes.get(service)
+            item["unregistered"] = (
+                not item["registered_in"] if routes is None else operation not in routes
+            )
+            item["unobserved"] = item["state"] == "UNOBSERVED"
+        for item in edges.values():
+            _expire(item, as_of)
+        return {
+            "as_of": as_of, "apis": [apis[key] for key in sorted(apis)],
+            "edges": [edges[key] for key in sorted(edges)],
+        }
+
+
+def _decode_state(content: list, at: datetime) -> _GraphState:
+    def timestamp(value):
+        return datetime.fromisoformat(value).astimezone(at.tzinfo) if value is not None else None
+
+    state = _GraphState()
+    apis, edges, declarations, routes = content
+    for items, table, fields in ((apis, state.apis, API_FIELDS), (edges, state.edges, EDGE_FIELDS)):
+        for item in items:
+            item["first_observed_at"] = timestamp(item["first_observed_at"])
+            item["last_observed_at"] = timestamp(item["last_observed_at"])
+            for transition in item["history"]:
+                transition["since"] = timestamp(transition["since"])
+                transition["until"] = timestamp(transition["until"])
+            table[tuple(item[field] for field in fields)] = item
+    for service, source, version, operations in declarations:
+        state.declarations.setdefault(service, {})[source, version] = set(operations)
+    state.authoritative_routes = {service: set(operations) for service, operations in routes.items()}
+    return state
+
+
+def _graph(events: list, as_of: datetime) -> dict:
+    state = _GraphState()
+    for at, kind, body in events:
+        if at > as_of:
+            break
+        state.apply(at, kind, body)
+    return state.graph(as_of)
 
 
 def graph_diff(before: dict, after: dict) -> dict:

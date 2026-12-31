@@ -1,0 +1,14 @@
+{
+  "run-01": {"label": "bounded pool exhaustion", "causes": [["exhaustion", "component-a", "direct"]]},
+  "run-02": {"label": "healthy pool", "causes": []},
+  "run-03": {"label": "SQLite write lock", "causes": [["contention", "component-a", "direct"]]},
+  "run-04": {"label": "healthy SQLite", "causes": []},
+  "run-05": {"label": "unregistered response corruption", "causes": [["unregistered", "component-a", "direct"]]},
+  "run-06": {"label": "pool exhaustion with missing utilization", "causes": [["exhaustion", "component-a", "direct"]]},
+  "run-07": {"label": "conflicting sensors without verified fault", "causes": []},
+  "run-08": {"label": "unrelated concurrent changes during exhaustion", "causes": [["exhaustion", "component-a", "direct"]]},
+  "run-09": {"label": "threaded bounded pool exhaustion", "causes": [["exhaustion", "component-a", "direct"]]},
+  "run-10": {"label": "healthy threaded bounded pool", "causes": [], "normal_control": true},
+  "run-11": {"label": "non-lock request failure with elevated latency", "causes": [["unregistered", "component-a", "direct"]]},
+  "run-12": {"label": "healthy pool with high utilization and minimal queuing", "causes": [], "normal_control": true}
+}

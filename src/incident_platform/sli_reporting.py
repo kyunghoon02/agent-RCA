@@ -7,8 +7,10 @@ Evidence Gate are inherited unchanged.
 
 from __future__ import annotations
 
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+import logging
 from typing import Any, Dict, Mapping, Optional, Sequence, Tuple
 
 from .agent_rca import (
@@ -22,9 +24,11 @@ from .contracts import validate_contract
 from .deterministic import DeterministicRCAEngine
 from .errors import ContractViolation, InvalidTransition
 from .fault_localization import association_localization, incident_symptom
+from .feedback import PostgreSQLFeedbackRepository
+from .incident_groups import PostgreSQLIncidentGroups
 from .knowledge import BoundedKnowledgeRetriever, KnowledgeRetrievalRun
 from .proof_binding import bind_decision
-from .reporting import FastPathReportBuilder, reported_past_incidents
+from .reporting import FastPathReportBuilder, render_markdown, reported_past_incidents
 from .repository import IncidentRepository, context_evidence_ids
 from .service_changes import is_change_evidence
 from .sli import (
@@ -38,6 +42,9 @@ from .sli_duplicate import (
     SLIDuplicateGuard,
     candidate_from_evidence,
 )
+
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -157,6 +164,8 @@ class SLIAwareRCAService(AgentRCAService):
         *,
         policy: Optional[AgentRCAPolicy] = None,
         skip_related_sli_model: bool = False,
+        incident_groups: Optional[PostgreSQLIncidentGroups] = None,
+        feedback: Optional[PostgreSQLFeedbackRepository] = None,
     ) -> None:
         super().__init__(
             repository,
@@ -166,8 +175,12 @@ class SLIAwareRCAService(AgentRCAService):
             candidate_selector=SLIAwareEvidenceCandidateSelector(),
         )
         self._state = _RunState()
+        self._feedback = feedback
+        self._incident_groups = incident_groups if skip_related_sli_model else None
         self._duplicate_guard = (
-            SLIDuplicateGuard() if skip_related_sli_model and model_runner else None
+            SLIDuplicateGuard()
+            if skip_related_sli_model and model_runner and incident_groups is None
+            else None
         )
 
     def run(
@@ -193,30 +206,70 @@ class SLIAwareRCAService(AgentRCAService):
         guard = self._duplicate_guard
         candidate = (
             self._duplicate_candidate(incident_id, context_id, generated_at)
-            if guard is not None
+            if guard is not None or self._incident_groups is not None
             else None
         )
+        if self._incident_groups is not None and candidate is not None:
+            with ExitStack() as stack:
+                try:
+                    session = stack.enter_context(self._incident_groups.session(candidate))
+                    match = session.match()
+                except Exception as error:
+                    logger.warning("Incident group lookup unavailable (%s)", type(error).__name__)
+                else:
+                    run = (
+                        self._report_complement(incident_id, context_id, match.anchor_incident_id)
+                        if match is not None
+                        else self._run_model(incident_id, context_id, generated_at)
+                    )
+                    try:
+                        if match is not None:
+                            session.record_complement(match, context_id, run.report["report_id"])
+                        elif run.analysis_mode == "agent" and state.draft_accepted:
+                            session.record_anchor(
+                                context_id, run.report["report_id"], run.audit["agent_run_id"]
+                            )
+                    except Exception as error:
+                        logger.warning("Incident group write unavailable (%s)", type(error).__name__)
+                    return run
         if guard is not None and candidate is not None:
             related = guard.take_match(candidate)
             if related is not None:
-                try:
-                    return self._report_deterministically(
-                        incident_id,
-                        context_id,
-                        reason=(
-                            "Model analysis skipped for a complementary SLI alert "
-                            f"after an accepted model report for Incident {related}. "
-                            "The frozen contexts independently show the same entrypoint, "
-                            "leading dependency and overlapping regression signal."
-                        ),
-                        require_sli=True,
-                        related_model_incident_id=related,
-                    )
-                except InvalidTransition:
-                    raise
-                except Exception:
-                    super()._mark_failed_without_masking(incident_id)
-                    raise
+                return self._report_complement(incident_id, context_id, related)
+        run = self._run_model(incident_id, context_id, generated_at)
+        if (
+            guard is not None and candidate is not None
+            and run.analysis_mode == "agent" and state.draft_accepted
+        ):
+            guard.remember(candidate)
+        return run
+
+    def _report_complement(
+        self, incident_id: str, context_id: str, related: str
+    ) -> SLIAwareRCAServiceRun:
+        try:
+            return self._report_deterministically(
+                incident_id,
+                context_id,
+                reason=(
+                    "Model analysis skipped for a complementary SLI alert "
+                    f"after an accepted model report for Incident {related}. "
+                    "The frozen contexts independently show the same entrypoint, "
+                    "leading dependency and overlapping regression signal."
+                ),
+                require_sli=True,
+                related_model_incident_id=related,
+            )
+        except InvalidTransition:
+            raise
+        except Exception:
+            super()._mark_failed_without_masking(incident_id)
+            raise
+
+    def _run_model(
+        self, incident_id: str, context_id: str, generated_at: Optional[datetime]
+    ) -> SLIAwareRCAServiceRun:
+        state = self._state
         try:
             run = super().run(
                 incident_id, context_id=context_id, generated_at=generated_at
@@ -246,8 +299,6 @@ class SLIAwareRCAService(AgentRCAService):
                     pass
             super()._mark_failed_without_masking(incident_id)
             raise
-        if guard is not None and candidate is not None and state.draft_accepted:
-            guard.remember(candidate)
         return SLIAwareRCAServiceRun(
             knowledge=run.knowledge,
             audit=run.audit,
@@ -386,6 +437,10 @@ class SLIAwareRCAService(AgentRCAService):
             apply_sli_assessment(report, assessment, context)
             _realign_korean(report, korean)
             validate_contract("rca-report.schema.json", report)
+        if self._feedback is not None and report.get("fault_localization"):
+            incident = self._repository.get(context["incident_id"])
+            self._feedback.adjust(incident, context, report)
+            validate_contract("rca-report.schema.json", report)
         return report
 
     def _report_deterministically(
@@ -414,6 +469,10 @@ class SLIAwareRCAService(AgentRCAService):
             for item in self._repository.list_evidence(incident_id)
             if item["evidence_id"] in allowed
         )
+        if related_model_incident_id is not None and {
+            item["evidence_id"] for item in evidence
+        } != allowed:
+            raise ContractViolation("Complementary SLI Incident lost frozen Context Evidence")
         symptom, fault_localization = self._localize(incident, context, evidence)
         assessment = self._state.assessment
         if require_sli and assessment is None:
@@ -440,6 +499,10 @@ class SLIAwareRCAService(AgentRCAService):
             limitations=(reason,),
             past_incidents=self._past_incidents(incident, context, evidence),
         )
+        if self._feedback is not None and report.get("fault_localization"):
+            self._feedback.adjust(incident, context, report)
+            validate_contract("rca-report.schema.json", report)
+            markdown = render_markdown(report)
         self._repository.store_report(report, markdown)
         reported = self._repository.transition(
             incident_id,

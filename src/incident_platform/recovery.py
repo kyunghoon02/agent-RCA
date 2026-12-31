@@ -9,6 +9,7 @@ and no verdict says that the action caused what followed.
 from __future__ import annotations
 
 import copy
+import time
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, List, Mapping, Optional, Protocol, Sequence, Tuple
@@ -146,8 +147,20 @@ def check_period(
             timeout_seconds=config.collection.timeout_seconds / 2,
         )
 
+    deadline = time.monotonic() + config.collection.timeout_seconds
     before = provider.read_api(sli.source, request(baseline_start, boundary))
     after = provider.read_api(sli.source, request(start, end))
+    history = (
+        provider.read_seasonal_history(
+            sli,
+            request(baseline_start, boundary),
+            deadline,
+            # Both three-query reads and the final recent-traffic check.
+            reserved_queries=7,
+        )
+        if sli.policy.seasonal_weeks
+        else None
+    )
     # The comparison expects one timeline, so the baseline is moved up to the period.
     # Its samples keep their distances; the time between the two is never read.
     offset = start.timestamp() - boundary.timestamp()
@@ -177,6 +190,7 @@ def check_period(
             step_seconds=config.query_spec.step_seconds,
             policy=sli.policy,
             truncated=any(item.truncated for item in series),
+            seasonal_medians=history if kind == sli.sli_kind else None,
         )
         observed = [
             value
@@ -250,7 +264,7 @@ def _signal(
         reasons.append("NO_STABLE_PERIOD")
     else:
         status = "NORMAL"
-    return {
+    signal = {
         "kind": comparison["kind"],
         "unit": comparison["unit"],
         "status": status,
@@ -266,6 +280,9 @@ def _signal(
         "coverage": comparison["coverage"],
         "last_breach_at": last_breach,
     }
+    if "threshold_basis" in comparison:
+        signal["threshold_basis"] = comparison["threshold_basis"]
+    return signal
 
 
 def _verdict(signals: Sequence[Mapping[str, Any]]) -> Tuple[str, List[str]]:
@@ -512,7 +529,7 @@ class RecoveryVerifier:
         policy: Dict[str, Any] = asdict(self._policy)
         if sli is not None:
             policy["settle_seconds"] = settle_seconds(self._config, sli)
-            policy.update(asdict(sli.policy))
+            policy.update(sli.policy.snapshot())
         result = {
             "schema_version": "1.0.0",
             "action_id": claim.action_id,

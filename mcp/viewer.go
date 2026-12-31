@@ -42,6 +42,7 @@ type listQuery struct {
 // viewerClient performs the GET requests defined by viewer_http.py. Its errors
 // are safe to show: they never carry the origin or the bearer token.
 type viewerClient struct {
+	scope            *viewerScope
 	origin           string
 	token            string
 	http             *http.Client
@@ -105,6 +106,12 @@ func parseOrigin(raw string) (string, error) {
 }
 
 func (c *viewerClient) listIncidents(ctx context.Context, query listQuery) (string, error) {
+	if c.scope != nil {
+		if query.Cursor != "" || (query.Namespace != "" && query.Namespace != c.scope.namespace) {
+			return "", errScope
+		}
+		query.Namespace = c.scope.namespace
+	}
 	values := url.Values{}
 	for _, status := range query.Statuses {
 		values.Add("status", status)
@@ -128,7 +135,11 @@ func (c *viewerClient) listIncidents(ctx context.Context, query listQuery) (stri
 	if len(values) > 0 {
 		target += "?" + values.Encode()
 	}
-	return c.get(ctx, target)
+	document, err := c.get(ctx, target)
+	if c.scope != nil && err == nil {
+		return c.scope.incidentList(document)
+	}
+	return document, err
 }
 
 func (c *viewerClient) incident(ctx context.Context, id string) (string, error) {
@@ -143,10 +154,35 @@ func (c *viewerClient) getIncident(ctx context.Context, id, suffix string) (stri
 	if !incidentIDRegexp.MatchString(id) {
 		return "", errors.New("incident_id is malformed")
 	}
-	return c.get(ctx, incidentsPath+"/"+id+suffix)
+	target := incidentsPath + "/" + id
+	if c.scope == nil {
+		return c.get(ctx, target+suffix)
+	}
+	ctx, cancel := context.WithTimeout(ctx, requestTimeout)
+	defer cancel()
+	document, err := c.get(ctx, target)
+	if err != nil || !c.scope.ownsIncident(document, id) {
+		return "", errScope
+	}
+	if suffix == "" {
+		return document, nil
+	}
+	document, err = c.get(ctx, target+suffix)
+	if err != nil || !matchesIncidentID(document, id) {
+		return "", errScope
+	}
+	return document, nil
 }
 
 func (c *viewerClient) get(ctx context.Context, target string) (string, error) {
+	document, err := c.fetch(ctx, target)
+	if err != nil && c.scope != nil {
+		return "", errScope
+	}
+	return document, err
+}
+
+func (c *viewerClient) fetch(ctx context.Context, target string) (string, error) {
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, c.origin+target, nil)
 	if err != nil {
 		return "", errors.New("Viewer API request could not be created")
@@ -161,6 +197,9 @@ func (c *viewerClient) get(ctx context.Context, target string) (string, error) {
 	defer response.Body.Close()
 
 	if response.StatusCode != http.StatusOK {
+		if c.scope != nil {
+			return "", errScope
+		}
 		return "", c.statusError(response)
 	}
 	body, err := io.ReadAll(io.LimitReader(response.Body, c.maxResponseBytes+1))
@@ -169,6 +208,9 @@ func (c *viewerClient) get(ctx context.Context, target string) (string, error) {
 	}
 	if int64(len(body)) > c.maxResponseBytes {
 		return "", errors.New("Viewer API response exceeds the size limit")
+	}
+	if c.scope != nil && !uniqueJSONFields(json.NewDecoder(bytes.NewReader(body)), 0, 128, func(string, int) bool { return true }) {
+		return "", errScope
 	}
 	return normalizeJSON(body)
 }
@@ -193,7 +235,7 @@ func (c *viewerClient) statusError(response *http.Response) error {
 		return errors.New("Viewer API rejected the query" + c.invalidQueryDetail(response.Body))
 	case status == http.StatusUnauthorized:
 		return errors.New("Viewer API rejected the bearer token; check VIEWER_BEARER_TOKEN")
-	case status == http.StatusNotFound:
+	case status == http.StatusNotFound && strings.HasPrefix(response.Request.URL.Path, incidentsPath):
 		return errors.New("Incident was not found")
 	case status == http.StatusRequestEntityTooLarge:
 		return errors.New("Viewer API response exceeds the size limit")

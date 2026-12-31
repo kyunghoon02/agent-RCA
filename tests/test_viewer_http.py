@@ -25,9 +25,12 @@ class StaticViewerService:
         self.last_query = query
         return {"schema_version": "1.0.0", "items": [], "next_cursor": None}
 
-    def get_incident_detail(self, incident_id: str):
+    def require_incident(self, incident_id: str):
         if incident_id == "inc-notfound01":
             raise KeyError(incident_id)
+
+    def get_incident_detail(self, incident_id: str):
+        self.require_incident(incident_id)
         return {
             "schema_version": "1.0.0",
             "incident": {"incident_id": incident_id},
@@ -118,6 +121,101 @@ class IncidentViewerHTTPAPITests(unittest.TestCase):
         )
         self.assertEqual(work.status, HTTPStatus.OK)
         self.assertEqual(decode(work)["incident_id"], "inc-viewerhttp01")
+
+    def test_investigation_requires_authorized_existing_incident(self) -> None:
+        requested = []
+        self.api = IncidentViewerHTTPAPI(
+            self.service,
+            ViewerHTTPConfig(bearer_token=TOKEN),
+            investigation_reader=requested.append,
+        )
+        path = "/api/v1/incidents/inc-viewerhttp01/investigation"
+
+        self.assertEqual(self.request(path, authenticated=False).status, HTTPStatus.UNAUTHORIZED)
+        self.assertEqual(self.request(path, method="POST").status, HTTPStatus.METHOD_NOT_ALLOWED)
+        self.assertEqual(self.request(path, query_string="raw=true").status, HTTPStatus.BAD_REQUEST)
+        self.assertEqual(
+            self.request("/api/v1/incidents/inc-notfound01/investigation").status,
+            HTTPStatus.NOT_FOUND,
+        )
+        self.assertEqual(requested, [])
+        response = self.request(path)
+        self.assertEqual(response.status, HTTPStatus.OK)
+        self.assertIsNone(decode(response)["investigation"])
+        self.assertEqual(requested, ["inc-viewerhttp01"])
+
+    def test_investigation_exposes_only_public_fields(self) -> None:
+        finding = {
+            "family": "dependency",
+            "subject": "cart",
+            "level": "rejected",
+            "role": "upstream",
+            "support_ids": ["ev-1"],
+            "counter_ids": ["ev-2"],
+            "missing_signals": ["connection count"],
+            "explanation": "Connections stayed healthy.",
+        }
+        observation = {
+            "evidence_id": "ev-2",
+            "service": "cart",
+            "subject": "cache",
+            "signal": "error_rate",
+            "source": "metrics",
+            "at": "2026-01-01T00:00:00Z",
+            "value": 0,
+            "baseline": 0,
+        }
+        selection = {"service": "cart", "entrypoint": "checkout", "reason": "unique_leader"}
+        open_finding = dict(
+            finding, family="open", title="Cache connection pressure", level="likely",
+        )
+        self.api = IncidentViewerHTTPAPI(
+            self.service,
+            ViewerHTTPConfig(bearer_token=TOKEN),
+            investigation_reader=lambda _: {
+                "planner": {"private": True},
+                "rounds": [{"private": True}],
+                "proposals": [{"private": True}],
+                "selection": dict(selection, private=True),
+                "findings": [
+                    dict(finding, title="Private for non-open findings", private=True),
+                    dict(open_finding, level="confirmed", role="direct", private=True),
+                    dict(open_finding, level="highly_likely", private=True),
+                ],
+                "observations": [dict(observation, payload={"private": True})],
+            },
+        )
+        path = "/api/v1/incidents/inc-viewerhttp01"
+        response = self.request(f"{path}/investigation")
+        self.assertEqual(decode(response), {
+            "schema_version": "1.0.0",
+            "incident_id": "inc-viewerhttp01",
+            "investigation": {
+                "selection": selection,
+                "findings": [finding, open_finding, open_finding],
+                "observations": [observation],
+            },
+        })
+        self.assertNotIn("investigation", decode(self.request(path)))
+
+    def test_investigation_omits_missing_or_invalid_selection(self) -> None:
+        for result in (
+            {},
+            {"selection": ["cart", "checkout"]},
+            {"selection": {"service": "cart", "entrypoint": "checkout", "reason": "private"}},
+            {"selection": {"service": {}, "entrypoint": "checkout", "reason": "entrypoint"}},
+            {"selection": {"service": "cart", "entrypoint": " ", "reason": "entrypoint"}},
+        ):
+            with self.subTest(result=result):
+                self.api = IncidentViewerHTTPAPI(
+                    self.service,
+                    ViewerHTTPConfig(bearer_token=TOKEN),
+                    investigation_reader=lambda _: result,
+                )
+                response = self.request("/api/v1/incidents/inc-viewerhttp01/investigation")
+                self.assertEqual(decode(response)["investigation"], {
+                    "findings": [], "observations": [],
+                })
 
     def test_invalid_queries_methods_and_missing_incidents_are_bounded(self) -> None:
         unknown = self.request(

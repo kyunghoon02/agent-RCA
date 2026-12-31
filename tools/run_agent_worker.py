@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import atexit
 import json
+import logging
 import os
 import signal
 import threading
@@ -13,7 +14,7 @@ from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from time import perf_counter
-from typing import Callable, Mapping, Protocol, Sequence
+from typing import Any, Callable, Mapping, Protocol, Sequence
 
 from dotenv import load_dotenv
 
@@ -48,6 +49,9 @@ from incident_platform.postgresql import (
     WorkNotificationListener,
     apply_migrations,
 )
+from incident_platform.feedback import PostgreSQLFeedbackRepository
+from incident_platform.incident_groups import PostgreSQLIncidentGroups
+from incident_platform.investigation_runtime import investigation_from_environment
 from incident_platform.sli_reporting import SLIAwareRCAService
 from incident_platform.vector_knowledge import (
     PostgreSQLVectorKnowledgeIndex,
@@ -56,6 +60,7 @@ from incident_platform.vector_knowledge import (
 
 
 UTC = timezone.utc
+logger = logging.getLogger(__name__)
 ROOT = Path(__file__).resolve().parents[1]
 KNOWLEDGE_RETRIEVAL_METHODS = {
     "lexical": "entity-key+lexical",
@@ -330,11 +335,13 @@ class AgentWorker:
         agent_service: ClaimedAgentRCAService,
         *,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+        investigation: Callable[[Mapping[str, Any], Mapping[str, Any]], None] | None = None,
     ) -> None:
         self._config = config
         self._work = work_repository
         self._agent = agent_service
         self._clock = clock
+        self._investigation = investigation
         self._next_claim_at: datetime | None = None
         self._consecutive_failures = 0
         self._circuit_open_until: datetime | None = None
@@ -518,6 +525,15 @@ class AgentWorker:
                 **related_details,
                 "reaped": reaped,
             }
+        completion_ms = (perf_counter() - completion_started) * 1000
+        if self._investigation is not None and run.report.get("sli_assessment"):
+            try:
+                self._investigation(run.incident, run.report)
+            except Exception as error:
+                logger.warning(
+                    "Active investigation failed for %s (%s)",
+                    claim.incident_id, type(error).__name__,
+                )
         # A deterministic report may have no audit; its model usage is then zero.
         audit = run.audit or {"agent_run_id": None, "model": None, "usage": {}}
         usage = audit["usage"]
@@ -539,7 +555,7 @@ class AgentWorker:
             "total_tokens": usage.get("total_tokens", 0),
             "wall_time_ms": usage.get("wall_time_ms", 0),
             "analysis_elapsed_ms": analysis_ms,
-            "work_completion_elapsed_ms": (perf_counter() - completion_started) * 1000,
+            "work_completion_elapsed_ms": completion_ms,
             **related_details,
             "reaped": reaped,
         }
@@ -825,11 +841,28 @@ def build_worker(
         ClaudeMessagesRunner(config.model_name) if config.model_enabled else None,
         policy=config.policy(),
         skip_related_sli_model=config.skip_related_sli_model,
+        incident_groups=(
+            PostgreSQLIncidentGroups(
+                _postgres_connection_factory(config, statement_timeout_ms=20_000)
+            )
+            if config.skip_related_sli_model and config.model_enabled
+            else None
+        ),
+        feedback=(
+            PostgreSQLFeedbackRepository(connection_factory)
+            if os.environ.get("AGENT_RCA_FEEDBACK_ENABLED", "").strip() == "1"
+            else None
+        ),
     )
     queue_telemetry = PostgreSQLIncidentWorkQueueTelemetryRepository(
         connection_factory
     )
-    return AgentWorker(config, work_repository, service), queue_telemetry
+    investigation = investigation_from_environment(
+        os.environ, _postgres_connection_factory(config, statement_timeout_ms=20_000)
+    )
+    return AgentWorker(
+        config, work_repository, service, investigation=investigation
+    ), queue_telemetry
 
 
 def build_work_listener(

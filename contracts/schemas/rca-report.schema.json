@@ -327,6 +327,21 @@
             "type": "string"
           }
         },
+        "threshold_basis": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["source", "weeks_used", "local_threshold", "seasonal_threshold", "reason"],
+          "properties": {
+            "source": {"enum": ["weekly_seasonal", "local_fallback"]},
+            "weeks_used": {
+              "type": "array", "maxItems": 8, "uniqueItems": true,
+              "items": {"type": "integer", "minimum": 1, "maximum": 8}
+            },
+            "local_threshold": {"type": ["number", "null"]},
+            "seasonal_threshold": {"type": ["number", "null"]},
+            "reason": {"enum": ["INSUFFICIENT_SEASONAL_HISTORY", "LOCAL_COMPARISON_UNAVAILABLE", null]}
+          }
+        },
         "baseline_value": {
           "type": [
             "number",
@@ -383,6 +398,66 @@
             "null"
           ],
           "format": "date-time"
+        }
+      }
+    },
+    "sliPropagation": {
+      "description": "Partial SLI onset order over observed call edges. Independence and origins are hypotheses conditional on the collected topology and timing.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["onset_tolerance_seconds", "links", "services", "independent_origin_candidates", "causality_verified"],
+      "properties": {
+        "onset_tolerance_seconds": {"type": "number", "minimum": 0},
+        "causality_verified": {"const": false},
+        "independent_origin_candidates": {
+          "type": "array", "uniqueItems": true,
+          "items": {"type": "string", "minLength": 1}
+        },
+        "links": {
+          "type": "array",
+          "items": {
+            "type": "object", "additionalProperties": false,
+            "required": ["caller", "callee", "caller_minus_callee_seconds", "relation"],
+            "properties": {
+              "caller": {"$ref": "#/$defs/apiRef"},
+              "callee": {"$ref": "#/$defs/apiRef"},
+              "caller_minus_callee_seconds": {"type": ["number", "null"]},
+              "relation": {
+                "enum": [
+                  "CALLEE_BEFORE_CALLER", "CALLER_BEFORE_CALLEE",
+                  "WITHIN_ONSET_TOLERANCE", "MISSING_ONSET", "DIFFERENT_SLI_KINDS",
+                  "CYCLIC_OR_SAME_SERVICE", "CONFLICTING_ONSETS"
+                ]
+              }
+            }
+          }
+        },
+        "services": {
+          "type": "array",
+          "items": {
+            "type": "object", "additionalProperties": false,
+            "required": ["service", "role", "operations", "reason_codes"],
+            "properties": {
+              "service": {"type": "string", "minLength": 1},
+              "role": {"enum": ["POSSIBLE_ORIGIN", "POSSIBLE_RELAY", "UNRESOLVED"]},
+              "operations": {
+                "type": "array", "minItems": 1, "uniqueItems": true,
+                "items": {"type": "string", "minLength": 1}
+              },
+              "reason_codes": {
+                "type": "array", "minItems": 1, "uniqueItems": true,
+                "items": {
+                  "enum": [
+                    "ASSOCIATED_CALL_PATH_MISSING", "CALLER_BEFORE_CALLEE",
+                    "WITHIN_ONSET_TOLERANCE", "MISSING_ONSET", "DIFFERENT_SLI_KINDS",
+                    "CYCLIC_OR_SAME_SERVICE", "CONFLICTING_ONSETS",
+                    "MULTIPLE_OPERATIONS_SAME_SERVICE", "ASSOCIATED_CALLEE_FURTHER_DOWNSTREAM",
+                    "EARLIER_ONSETS_ALONG_CALL_PATH", "DOWNSTREAM_ONSET_ORDER_UNRESOLVED"
+                  ]
+                }
+              }
+            }
+          }
         }
       }
     },
@@ -550,6 +625,7 @@
         "causality_verified": {
           "const": false
         },
+        "propagation": {"$ref": "#/$defs/sliPropagation"},
         "incomplete_changes": {
           "description": "Declared metrics and log patterns that could not be compared, or only with incomplete data. Shown whether or not a root cause was proven.",
           "type": "array",

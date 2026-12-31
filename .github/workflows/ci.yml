@@ -52,13 +52,66 @@ jobs:
       - name: Install development dependencies
         run: make bootstrap-dev DEV_PYTHON=python
 
+      # The same Go release as the build image in mcp/Dockerfile.
+      - name: Set up Go
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version: "1.27.5"
+          cache-dependency-path: |
+            mcp/go.sum
+            discovery/go.sum
+
       - name: Validate documentation, contracts and PostgreSQL integration tests
         env:
-          POSTGRES_TEST_DSN: postgresql://viewer_test:ci-only-test-password@127.0.0.1:5432/viewer_test
+          POSTGRES_TEST_DSN: &postgres-test-dsn postgresql://viewer_test:ci-only-test-password@127.0.0.1:5432/viewer_test
         run: make validate-docs validate-core
+
+      - name: Build the MCP server for the wire tests
+        working-directory: mcp
+        run: CGO_ENABLED=0 go build -trimpath -o "${RUNNER_TEMP}/agent-rca-mcp" .
+
+      - name: Build the discovery collector for the wire tests
+        working-directory: discovery
+        run: CGO_ENABLED=0 go build -trimpath -o "${RUNNER_TEMP}/agent-rca-discovery" .
+
+      - name: Run MCP operations and monolith wire tests against PostgreSQL
+        shell: bash
+        env:
+          POSTGRES_TEST_DSN: *postgres-test-dsn
+          RUN_MCP_OPS_WIRE: "1"
+          MCP_TEST_BINARY: ${{ runner.temp }}/agent-rca-mcp
+          RUN_MONOLITH_WIRE: "1"
+          DISCOVERY_TEST_BINARY: ${{ runner.temp }}/agent-rca-discovery
+          PYTHONPATH: "src:."
+        run: |
+          for pattern in test_mcp_ops_wire.py test_monolith_wire.py; do
+            .venv/bin/python - "${pattern}" <<'PY'
+          import sys
+          import unittest
+
+          pattern = sys.argv[1]
+          suite = unittest.defaultTestLoader.discover("tests", pattern=pattern)
+          result = unittest.TextTestRunner(verbosity=2).run(suite)
+          if not result.testsRun or result.skipped:
+              sys.exit(f"::error::{pattern} must run at least one test without skips")
+          sys.exit(0 if result.wasSuccessful() else 1)
+          PY
+          done
 
       - name: Test alert rules with the pinned PromQL evaluator and isolated samples
         run: make validate-alert-rules
+
+      - name: Validate example alert rules with the pinned PromQL evaluator
+        run: |
+          image="$(.venv/bin/python -c 'import yaml; print(yaml.safe_load(open("platform/versions.yaml"))["observability"]["kube_prometheus_stack"]["promtool_image"])')"
+          promtool() {
+            docker run --rm --network=none --read-only --tmpfs /tmp --cap-drop=ALL \
+              --security-opt=no-new-privileges --user "$(id -u):$(id -g)" \
+              --volume "${GITHUB_WORKSPACE}/config/examples:/rules:ro" \
+              --entrypoint /bin/promtool "${image}" "$@"
+          }
+          promtool check rules /rules/discovery-alerts.yaml /rules/slo-checkout-alerts.yaml /rules/standalone-seasonal-alerts.yaml
+          promtool test rules /rules/discovery-alerts.test.yaml /rules/slo-checkout-alerts.test.yaml
 
   pgvector:
     name: PostgreSQL pgvector integration tests

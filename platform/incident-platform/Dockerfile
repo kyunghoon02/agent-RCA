@@ -29,7 +29,15 @@ COPY tools/run_discovery.py /app/tools/run_discovery.py
 COPY tools/import_discovery.py /app/tools/import_discovery.py
 COPY tools/manage_incident_memory.py /app/tools/manage_incident_memory.py
 COPY tools/manage_recovery_actions.py /app/tools/manage_recovery_actions.py
+COPY tools/manage_feedback.py /app/tools/manage_feedback.py
+COPY tools/check_change_risk.py /app/tools/check_change_risk.py
 COPY tools/sync_knowledge_vectors.py /app/tools/sync_knowledge_vectors.py
+COPY tools/manage_deployment_changes.py /app/tools/manage_deployment_changes.py
+COPY tools/incident_groups.py /app/tools/incident_groups.py
+COPY tools/recommend_recovery.py /app/tools/recommend_recovery.py
+COPY tools/manage_retention.py /app/tools/manage_retention.py
+COPY tools/check_slo_impact.py /app/tools/check_slo_impact.py
+COPY tools/replay_incidents.py /app/tools/replay_incidents.py
 
 COPY --from=hubble-cli /usr/bin/hubble /usr/local/bin/hubble
 RUN hubble version | grep -F 'hubble v1.20.1@'

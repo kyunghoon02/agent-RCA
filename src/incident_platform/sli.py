@@ -25,6 +25,7 @@ from .krca import (
     KRCADrilldownLocalizer,
     KRCADrilldownPolicy,
 )
+from .propagation import analyze_propagation
 from .repository import context_evidence_ids
 from .service_changes import (
     SERIES_LOST,
@@ -54,6 +55,9 @@ UNOBSERVED_REASONS: Mapping[str, str] = {
 TRAFFIC_LOST_RATIO = 0.5
 # The Alertmanager normalizer fixes the investigation baseline at 30 minutes.
 MAXIMUM_LOOKBACK_SECONDS = 1800
+SEASONAL_WEEK_SECONDS = 7 * 24 * 60 * 60
+MINIMUM_SEASONAL_WEEKS = 3
+MAXIMUM_SEASONAL_WEEKS = 8
 
 
 @dataclass(frozen=True)
@@ -74,6 +78,7 @@ class SLIAssessmentPolicy:
     association_significance_alpha: float = 0.05
     association_onset_tolerance_seconds: int = 30
     association_tie_margin: float = 0.05
+    seasonal_weeks: int = 0
 
     def __post_init__(self) -> None:
         if any(not math.isfinite(value) for value in asdict(self).values()):
@@ -104,6 +109,17 @@ class SLIAssessmentPolicy:
             raise ValueError("SLI association alpha must be between 0 and 1")
         if self.association_onset_tolerance_seconds < 0 or self.association_tie_margin < 0:
             raise ValueError("SLI association tolerances cannot be negative")
+        if type(self.seasonal_weeks) is not int or (
+            self.seasonal_weeks != 0
+            and not MINIMUM_SEASONAL_WEEKS <= self.seasonal_weeks <= MAXIMUM_SEASONAL_WEEKS
+        ):
+            raise ValueError("SLI seasonal weeks must be zero or between 3 and 8")
+
+    def snapshot(self) -> Dict[str, Any]:
+        values = asdict(self)
+        if not self.seasonal_weeks:
+            del values["seasonal_weeks"]
+        return values
 
     def regression_threshold(self, kind: str, baseline: float) -> float:
         if kind == "failure_rate":
@@ -145,6 +161,7 @@ def compare_sli(
     policy: SLIAssessmentPolicy,
     truncated: bool = False,
     available_until: Optional[float] = None,
+    seasonal_medians: Optional[Mapping[int, float]] = None,
 ) -> Dict[str, Any]:
     """Compare one API series with its own pre-incident baseline.
 
@@ -186,6 +203,18 @@ def compare_sli(
         "last_breach_at": None,
     }
     reasons: List[str] = result["reason_codes"]
+    if seasonal_medians is not None:
+        result["threshold_basis"] = {
+            "source": "local_fallback",
+            "weeks_used": sorted(seasonal_medians),
+            "local_threshold": None,
+            "seasonal_threshold": None,
+            "reason": (
+                "INSUFFICIENT_SEASONAL_HISTORY"
+                if len(seasonal_medians) < MINIMUM_SEASONAL_WEEKS
+                else "LOCAL_COMPARISON_UNAVAILABLE"
+            ),
+        }
     if truncated:
         reasons.append("TRUNCATED_SAMPLES")
     if not values:
@@ -203,6 +232,20 @@ def compare_sli(
 
     baseline = median(values[item] for item in baseline_times)
     threshold = policy.regression_threshold(kind, baseline)
+    if seasonal_medians is not None:
+        result["threshold_basis"]["local_threshold"] = round(threshold, 6)
+    if seasonal_medians is not None and len(seasonal_medians) >= MINIMUM_SEASONAL_WEEKS:
+        usual = median(seasonal_medians.values())
+        deviation = median(abs(value - usual) for value in seasonal_medians.values())
+        seasonal_threshold = max(
+            policy.regression_threshold(kind, usual), usual + 3 * deviation
+        )
+        result["threshold_basis"].update(
+            source="weekly_seasonal",
+            seasonal_threshold=round(seasonal_threshold, 6),
+            reason=None,
+        )
+        threshold = max(threshold, seasonal_threshold)
     breaches = _sustained_breaches(
         [(item, values[item] >= threshold) for item in evaluated_times],
         policy.minimum_incident_samples,
@@ -431,6 +474,14 @@ def assess_sli(
     changes = reported_changes(
         incident, compared, regression_onset=impact["onset_at"]
     )
+    propagation = analyze_propagation(
+        source,
+        impact,
+        hops,
+        ((_api(item["facts"]["parent"]), _api(item["facts"]["child"])) for item in edges),
+        policy.association_onset_tolerance_seconds,
+        _conflicting_hop_onsets(hops, edges),
+    )
     return {
         "outcome": outcome,
         "alert_name": first["alert_name"],
@@ -441,6 +492,7 @@ def assess_sli(
         "impact": impact,
         "leading_services": sorted(tied),
         "hops": hops,
+        **({"propagation": propagation} if propagation is not None else {}),
         "evidence_ids": sorted(
             {
                 *(item["evidence_id"] for item in items),
@@ -448,7 +500,7 @@ def assess_sli(
             }
         ),
         "missing_evidence": _missing_evidence(outcome, impact, hops),
-        "policy": asdict(policy),
+        "policy": policy.snapshot(),
         "causality_verified": False,
         "changes": changes,
         # Kept apart from missing_evidence, which only unproven hypotheses repeat.
@@ -459,6 +511,25 @@ def assess_sli(
             associated=[item.api.service for item in ordered],
         ),
     }
+
+
+def _conflicting_hop_onsets(
+    hops: Sequence[Mapping[str, Any]], edges: Sequence[Mapping[str, Any]]
+) -> Set[APIRef]:
+    signals = {
+        _api(hop): hop["signal"]
+        for hop in hops if hop["status"] in RANKED_HOP_STATUSES
+    }
+    conflicts = set()
+    for item in edges:
+        facts = item["facts"]
+        api = _api(facts["child"])
+        if api in signals:
+            chosen = signals[api]
+            observed = facts["sli_assessment"]["child"][chosen["kind"]]
+            if observed["status"] == "DEGRADED" and observed["onset_at"] != chosen["onset_at"]:
+                conflicts.add(api)
+    return conflicts
 
 
 def _within_incident(
@@ -728,6 +799,14 @@ def describe_impact(assessment: Mapping[str, Any]) -> str:
         f"baseline {format_sli_value(impact['baseline_value'], impact['unit'])}, "
         f"incident {format_sli_value(impact['incident_value'], impact['unit'])}"
     )
+    basis = impact.get("threshold_basis")
+    if basis and impact["threshold"] is not None:
+        source = (
+            f"local and {len(basis['weeks_used'])} weekly baselines"
+            if basis["source"] == "weekly_seasonal"
+            else "local fallback due to insufficient weekly history"
+        )
+        values += f", limit {format_sli_value(impact['threshold'], impact['unit'])} ({source})"
     rate = impact["incident_request_rate"]
     traffic = (
         f"{'unavailable' if rate is None else f'{rate:.2f}'} requests/s, "

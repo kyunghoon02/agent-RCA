@@ -36,6 +36,49 @@ the backend is across an untrusted network. Set the Collector's resource
 attributes to the intended scope, especially when one Collector handles multiple
 environments.
 
+## Estimating request latency
+
+Enable `DISCOVERY_CRITICAL_PATH_ENABLED=1` on the collector after upgrading
+the backend to accept `critical_paths`. Leave it unset to send only API and
+dependency counts. Sampling affects the detailed paths only.
+
+For each sampled request, the collector attributes each interval to one
+operation. A nested operation takes that time out of its parent. When siblings
+overlap, the one finishing last gets the overlap. For example, if two calls
+start together and finish after 40 ms and 70 ms, they account for 70 ms in
+total. This estimates the synchronous path from span timing. It cannot tell
+which result the application actually waited for. Instrument pool acquisition
+and query execution separately to distinguish connection waits from SQL time.
+
+Errors take priority, followed by requests lasting at least 500 ms. As the
+in-memory span count grows, fewer ordinary traces qualify. A batch contains
+at most 32 paths with up to 32 contributions each. Traces over 128 spans
+fall back to the root duration and are marked `incomplete`. Late spans do not
+revise published estimates. Use unsampled request metrics for SLO calculations.
+
+## Monitoring
+
+`GET /healthz` checks that the receiver responds. It does not verify backend delivery.
+Scrape `GET /metrics` on the same port using the receiver's bearer token. Mount a
+file containing only the token into Prometheus and restrict access to that file.
+
+```yaml
+scrape_configs:
+  - job_name: discovery
+    authorization:
+      credentials_file: /run/secrets/discovery_token
+    static_configs:
+      - targets: ["discovery:4318"]
+```
+
+Use the Compose service name above only from the same network. Load the
+[discovery alert rules](../config/examples/discovery-alerts.yaml) in Prometheus.
+The rules cover scrape failure, dropped batches, stalled delivery and rejected
+requests. Check the application's request rate alongside the receiver counters.
+If the application is busy but accepted spans stop increasing, inspect sampling,
+instrumentation and the exporter. A quiet receiver alone cannot distinguish
+idle traffic from a broken upstream pipeline.
+
 ## Instrumentation and aggregation
 
 - Each resource needs a stable service.name. Use ASCII letters, digits, periods,
@@ -46,15 +89,20 @@ environments.
   discovery.cluster_id and discovery.namespace.
 - SERVER spans identify APIs through http.request.method (or legacy http.method)
   and http.route. An INTERNAL span can explicitly declare discovery.operation
-  with the value GET /orders/{id}. Mark only the INTERNAL spans intended to count
-  as API observations.
+  with the value GET /orders/{id}. For a single-process service, mark selected
+  INTERNAL and CLIENT spans with stable dotted operation labels. For example,
+  a SERVER span for GET /orders/{id} can have an INTERNAL child labeled
+  `func.orders.load` and a CLIENT grandchild labeled `db.orders.select`.
+  This records two dependencies within the same service. Use a fixed label
+  such as `external.pay.authorize` for an outbound call. Never include SQL,
+  customer identifiers, or request-specific values in labels.
 - Supply route templates from trusted instrumentation and replace user-specific
   segments with named placeholders. The agent ignores span names, URL and path
   fields, query strings, and arbitrary attributes. It validates route shape and
   rejects common raw path forms. Static segments in http.route and
   discovery.operation are trusted instrumentation labels, so instrumentation
   must keep personal data out of those attributes and service.name.
-- Dependencies use the downstream SERVER's parent CLIENT and the nearest
+- Cross-service dependencies use the downstream SERVER's parent CLIENT and the nearest
   qualifying source API in that client's ancestry, confined to the client
   service. Missing or ambiguous API metadata can leave an API observation
   without a dependency. Distinct downstream SERVER spans count as distinct
@@ -71,8 +119,22 @@ environments.
   flush intervals. The receiver allows four concurrent requests, 4 MiB bodies
   before and after gzip decompression, and 10,000 spans per request. Late
   observations for closed windows cannot be published.
-- The agent holds up to 32 queued outgoing batches and one batch being sent.
+- In the default memory mode the agent holds up to 32 queued outgoing batches and one batch being sent.
   Timeouts, HTTP 408, 429 and 5xx retry up to four times with the same body and
   batch ID. Other non-2xx responses drop the batch and log the status. Queue
   overflows and rejected spans are logged. State lives in memory and is lost
   on restart.
+
+## Durable delivery on Linux
+
+Set `DISCOVERY_SPOOL_DIR` to a persistent directory owned by the collector.
+Only one collector can use a directory at a time. The collector writes the
+aggregated request body and a checksum before delivery. A restart replays
+pending batches with their original IDs. The backend deduplicates by batch ID.
+Temporary failures back off from one second to one minute. A successful
+response removes the file. Corrupt files and permanent failures go into
+quarantine. Check the spool alerts before discarding any quarantined records.
+
+The defaults are 128 batches and 64 MiB. Adjust `DISCOVERY_SPOOL_MAX_BATCHES`
+and `DISCOVERY_SPOOL_MAX_BYTES` to cover expected outages. A full or unavailable
+disk can still lose batches. Spans waiting for aggregation are held in memory.

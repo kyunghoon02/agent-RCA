@@ -1,0 +1,79 @@
+rule_files:
+  - discovery-alerts.yaml
+evaluation_interval: 1m
+tests:
+  - interval: 1m
+    input_series:
+      - series: 'discovery_spool_quarantined_batches{job="discovery",instance="startup"}'
+        values: '1+0x20'
+      - series: 'discovery_spool_quarantined_total{job="discovery",instance="eviction"}'
+        values: '0 1+0x19'
+      - series: 'discovery_spool_evicted_total{job="discovery",instance="eviction"}'
+        values: '0 1+0x19'
+      - series: 'discovery_spool_io_errors_total{job="discovery",instance="io"}'
+        values: '0 1+0x19'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: DiscoverySpoolQuarantined
+        exp_alerts:
+          - exp_labels: {job: discovery, instance: startup}
+            exp_annotations: {summary: Discovery spool has quarantined batches}
+          - exp_labels: {job: discovery, instance: eviction}
+            exp_annotations: {summary: Discovery spool has quarantined batches}
+      - eval_time: 2m
+        alertname: DiscoverySpoolEvicted
+        exp_alerts:
+          - exp_labels: {job: discovery, instance: eviction}
+            exp_annotations: {summary: Discovery spool evicted quarantined batches}
+      - eval_time: 2m
+        alertname: DiscoverySpoolIOErrors
+        exp_alerts:
+          - exp_labels: {job: discovery, instance: io}
+            exp_annotations: {summary: Discovery spool encountered an I/O error}
+      - eval_time: 20m
+        alertname: DiscoverySpoolQuarantined
+        exp_alerts:
+          - exp_labels: {job: discovery, instance: startup}
+            exp_annotations: {summary: Discovery spool has quarantined batches}
+      - eval_time: 20m
+        alertname: DiscoverySpoolEvicted
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: DiscoverySpoolIOErrors
+        exp_alerts: []
+
+  - interval: 1m
+    input_series:
+      - series: 'discovery_spool_pending_batches{job="discovery",instance="durable"}'
+        values: '1+0x12 0+0x7'
+      - series: 'discovery_retries_total{job="discovery",instance="durable"}'
+        values: '0+1x20'
+      - series: 'discovery_spool_pending_batches{job="discovery",instance="transient"}'
+        values: '1+0x20'
+      - series: 'discovery_retries_total{job="discovery",instance="transient"}'
+        values: '0 1+0x19'
+      - series: 'discovery_queue_depth{job="discovery",instance="memory"}'
+        values: '1+0x20'
+      - series: 'discovery_retries_total{job="discovery",instance="memory"}'
+        values: '0+1x20'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: DiscoverySpoolRetrying
+        exp_alerts: []
+      - eval_time: 11m
+        alertname: DiscoverySpoolRetrying
+        exp_alerts:
+          - exp_labels: {job: discovery, instance: durable}
+            exp_annotations: {summary: Discovery spool has pending batches and sustained delivery retries}
+      - eval_time: 13m
+        alertname: DiscoverySpoolRetrying
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: DiscoverySpoolQuarantined
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: DiscoverySpoolEvicted
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: DiscoverySpoolIOErrors
+        exp_alerts: []

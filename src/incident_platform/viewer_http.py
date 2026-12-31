@@ -7,19 +7,31 @@ import json
 import re
 import uuid
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from http import HTTPStatus
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Tuple
 from urllib.parse import parse_qsl, unquote
 
+from .discovery import DiscoveryScope, bounded_text
 from .errors import ContractViolation
 from .http_receiver import HTTPResponse
 from .viewer import IncidentViewerQueryService
+from .viewer_extensions import ViewerExtensions, encode_viewer_timestamp
+from .viewer_investigation import investigation_payload
 
 
 INCIDENTS_PATH = "/api/v1/incidents"
+_MEMORY_PATH = "/api/v1/memory/search"
+_GRAPH_PATH = "/api/v1/discovery/graph"
+_DIFF_PATH = "/api/v1/discovery/diff"
+_EXTENSION_PATHS = frozenset({_MEMORY_PATH, _GRAPH_PATH, _DIFF_PATH})
 _DETAIL_PATH = re.compile(
     r"^/api/v1/incidents/(?P<incident_id>inc-[a-z0-9][a-z0-9-]{7,63})"
-    r"(?P<work>/work)?$"
+    r"(?:/(?P<view>work|recovery|investigation))?$"
+)
+_RFC3339 = re.compile(
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}"
+    r"(?:\.[0-9]{1,9})?(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])"
 )
 _REQUEST_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 _LIST_PARAMETERS = frozenset(
@@ -57,6 +69,7 @@ def _encoded_json(payload: Mapping[str, Any]) -> bytes:
         ensure_ascii=True,
         separators=(",", ":"),
         sort_keys=True,
+        default=encode_viewer_timestamp,
     ).encode("utf-8")
 
 
@@ -109,9 +122,14 @@ class IncidentViewerHTTPAPI:
         self,
         service: IncidentViewerQueryService,
         config: ViewerHTTPConfig,
+        *,
+        extensions: ViewerExtensions | None = None,
+        investigation_reader: Callable[[str], dict | None] | None = None,
     ) -> None:
         self._service = service
         self.config = config
+        self._extensions = extensions
+        self._investigation_reader = investigation_reader
 
     def handle(
         self,
@@ -143,7 +161,12 @@ class IncidentViewerHTTPAPI:
             )
 
         route = _DETAIL_PATH.fullmatch(unquote(path))
-        if path != INCIDENTS_PATH and route is None:
+        extension_route = path in _EXTENSION_PATHS or (
+            route is not None and route.group("view") == "recovery"
+        )
+        if (path != INCIDENTS_PATH and route is None and not extension_route) or (
+            extension_route and self._extensions is None
+        ):
             return _error_response(
                 HTTPStatus.NOT_FOUND,
                 code="NOT_FOUND",
@@ -171,13 +194,26 @@ class IncidentViewerHTTPAPI:
                 payload = self._service.list_incidents(
                     self._parse_list_query(query_string)
                 )
+            elif path in _EXTENSION_PATHS:
+                payload = self._read_extension(path, query_string)
             else:
                 assert route is not None
                 if query_string:
                     raise ValueError("detail routes do not accept query parameters")
                 incident_id = route.group("incident_id")
-                if route.group("work"):
+                view = route.group("view")
+                if view == "work":
                     payload = self._service.get_incident_work_state(incident_id)
+                elif view == "recovery":
+                    assert self._extensions is not None
+                    payload = self._extensions.recovery(incident_id)
+                elif view == "investigation":
+                    self._service.require_incident(incident_id)
+                    result = (
+                        self._investigation_reader(incident_id)
+                        if self._investigation_reader is not None else None
+                    )
+                    payload = investigation_payload(incident_id, result)
                 else:
                     payload = self._service.get_incident_detail(incident_id)
         except KeyError:
@@ -241,6 +277,29 @@ class IncidentViewerHTTPAPI:
             extra_headers=(("WWW-Authenticate", "Bearer"),),
         )
 
+    def _read_extension(self, path: str, query_string: str) -> dict:
+        assert self._extensions is not None
+        if path == _MEMORY_PATH:
+            values = _strict_query(
+                query_string, {"cluster_id", "namespace", "service", "query"}, {"limit"}
+            )
+            limit = values.pop("limit", "5")
+            if not re.fullmatch(r"[0-9]{1,2}", limit) or not 1 <= int(limit) <= 20:
+                raise ValueError("limit must be an integer between 1 and 20")
+            return self._extensions.search_memory(**values, limit=int(limit))
+
+        required = {"environment", "cluster_id", "namespace"}
+        required.update({"as_of"} if path == _GRAPH_PATH else {"start", "end"})
+        values = _strict_query(query_string, required, {"service"})
+        scope = DiscoveryScope(values["environment"], values["cluster_id"], values["namespace"])
+        service = values.get("service")
+        if path == _GRAPH_PATH:
+            return self._extensions.discovery_graph(scope, _timestamp(values["as_of"]), service)
+        start, end = _timestamp(values["start"]), _timestamp(values["end"])
+        if start > end:
+            raise ValueError("diff start must precede or equal end")
+        return self._extensions.discovery_diff(scope, start, end, service)
+
     def _parse_list_query(self, query_string: str) -> Dict[str, Any]:
         try:
             pairs = parse_qsl(
@@ -293,6 +352,40 @@ class IncidentViewerHTTPAPI:
             "limit": limit,
             "cursor": single("cursor"),
         }
+
+
+def _strict_query(query: str, required: set[str], optional: set[str]) -> dict[str, str]:
+    if re.search(r"%(?![0-9a-fA-F]{2})", query):
+        raise ValueError("malformed query encoding")
+    try:
+        pairs = parse_qsl(
+            query, strict_parsing=True, keep_blank_values=True, errors="strict",
+            max_num_fields=len(required | optional),
+        )
+    except ValueError as error:
+        raise ValueError("malformed query parameters") from error
+    values = {}
+    for name, value in pairs:
+        if name not in required | optional:
+            raise ValueError("unsupported query parameter")
+        if name in values:
+            raise ValueError(f"{name} must not be repeated")
+        try:
+            values[name] = bounded_text(value, 256 if name == "query" else 100)
+        except ValueError as error:
+            raise ValueError(f"{name} is invalid") from error
+    if missing := required - values.keys():
+        raise ValueError(f"{min(missing)} is required")
+    return values
+
+
+def _timestamp(value: str) -> datetime:
+    if _RFC3339.fullmatch(value):
+        try:
+            return datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone(timezone.utc)
+        except (ValueError, OverflowError):
+            pass
+    raise ValueError("expected an RFC3339 timestamp")
 
 
 class IncidentViewerWSGI:

@@ -1,7 +1,7 @@
-"""A bounded, process-local guard for complementary SLI alerts."""
+"""Conservative evidence matching for complementary SLI alerts."""
 
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import datetime
 import json
 from math import isfinite
@@ -11,6 +11,10 @@ from typing import Any, Mapping, Sequence
 from .evidence import parse_time
 from .service_changes import MAXIMUM_REPORTED_CHANGES, reported_changes
 from .sli import _within_incident
+
+
+ONSET_TOLERANCE_SECONDS = 15
+ANCHOR_LIFETIME_SECONDS = 300
 
 
 @dataclass(frozen=True)
@@ -84,11 +88,41 @@ class DuplicateCandidate:
             self.incident_id != other.incident_id
             and self.kind != other.kind
             and self.signature == other.signature
-            and abs((self.onset - other.onset).total_seconds()) <= 15
+            and abs((self.onset - other.onset).total_seconds()) <= ONSET_TOLERANCE_SECONDS
             and min(self.last_breach, other.last_breach) > max(self.onset, other.onset)
             and bool(self.associated_signals & other.associated_signals)
             and len(self.changes) == len(other.changes)
             and all(left.matches(right) for left, right in zip(self.changes, other.changes))
+        )
+
+    def as_document(self) -> dict[str, Any]:
+        return {
+            "incident_id": self.incident_id,
+            "kind": self.kind,
+            "onset": self.onset.isoformat(),
+            "last_breach": self.last_breach.isoformat(),
+            "associated_signals": sorted(self.associated_signals),
+            "changes": [
+                {**asdict(change), "onset": change.onset.isoformat()}
+                for change in self.changes
+            ],
+        }
+
+    @classmethod
+    def from_document(
+        cls, signature: str, document: Mapping[str, Any]
+    ) -> "DuplicateCandidate":
+        return cls(
+            incident_id=document["incident_id"],
+            kind=document["kind"],
+            onset=parse_time(document["onset"], "SLI onset"),
+            last_breach=parse_time(document["last_breach"], "SLI last breach"),
+            signature=signature,
+            associated_signals=frozenset(document["associated_signals"]),
+            changes=tuple(
+                ServiceChange(**{**item, "onset": parse_time(item["onset"], "change onset")})
+                for item in document["changes"]
+            ),
         )
 
 
@@ -168,16 +202,16 @@ def candidate_from_evidence(
         onset=parse_time(impact["onset_at"], "SLI onset"),
         last_breach=parse_time(impact["last_breach_at"], "SLI last breach"),
         signature=json.dumps(
-            [
-                assessment["cluster_id"],
-                assessment["namespace"],
-                profile,
-                assessment["entrypoint"],
-                assessment["policy"],
-                path,
-                edge["edge_id"],
-                signals,
-            ],
+            {
+                "cluster_id": assessment["cluster_id"],
+                "namespace": assessment["namespace"],
+                "profile": profile,
+                "entrypoint": assessment["entrypoint"],
+                "policy": assessment["policy"],
+                "path": path,
+                "edge_id": edge["edge_id"],
+                "signals": signals,
+            },
             sort_keys=True,
         ),
         associated_signals=associated,
@@ -193,7 +227,7 @@ class SLIDuplicateGuard:
 
     def take_match(self, candidate: DuplicateCandidate) -> str | None:
         now = monotonic()
-        while self._recent and now - self._recent[0][0] >= 300:
+        while self._recent and now - self._recent[0][0] >= ANCHOR_LIFETIME_SECONDS:
             self._recent.popleft()
         matches = [
             entry for entry in self._recent if candidate.matches(entry[1])

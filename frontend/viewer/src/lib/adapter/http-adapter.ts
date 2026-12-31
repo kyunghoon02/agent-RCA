@@ -4,6 +4,7 @@ import type {
   IncidentListResult,
   IncidentWorkState,
 } from "@/lib/types";
+import type { InvestigationResponse } from "@/lib/investigation";
 import { ViewerApiError, type ViewerAdapter } from "./types";
 
 /**
@@ -56,6 +57,16 @@ export class HttpViewerAdapter implements ViewerAdapter {
   ): Promise<IncidentWorkState> {
     return this.get<IncidentWorkState>(
       `/api/v1/incidents/${encodeURIComponent(incidentId)}/work`,
+      signal,
+    );
+  }
+
+  getIncidentInvestigation(
+    incidentId: string,
+    signal?: AbortSignal,
+  ): Promise<InvestigationResponse> {
+    return this.get<InvestigationResponse>(
+      `/api/v1/incidents/${encodeURIComponent(incidentId)}/investigation`,
       signal,
     );
   }

@@ -1,0 +1,10 @@
+{
+  "scope": {
+    "environment": "production",
+    "cluster_id": "single-host",
+    "namespace": "app"
+  },
+  "service": "app-server",
+  "operation": "handle-request",
+  "summary": "Reduce the database connection pool size before enabling the batch job."
+}

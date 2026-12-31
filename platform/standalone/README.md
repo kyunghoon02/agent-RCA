@@ -46,7 +46,9 @@ docker compose -f compose.yaml -f compose.discovery.yaml up -d --build
 수집기는 메모리에 데이터를 보관하므로 재시작하면 전송 전 관측과 중복 제거 이력이 사라진다.
 HTTP 서버에는 `service.name`, 요청 메서드와 `http.route`를 기록하고 서비스 사이에
 trace context를 전파한다. 모놀리스에서 내부 작업을 구분하려면 해당 구간의
-`INTERNAL` span에 `discovery.operation`을 지정한다.
+`INTERNAL` span에 `discovery.operation=func.orders.load`처럼 고정된 이름을 붙인다.
+그 함수에서 DB를 조회하면 하위 `CLIENT` span에 `db.orders.select`를 지정한다.
+함수별 오류율과 지연 시간을 비교하려면 같은 작업 이름으로 Prometheus 지표도 수집한다.
 요청 URL이나 사용자 식별자를 작업 이름으로 쓰지 않는다.
 
 예를 들어 상품 조회가 결제 요청에서 실제로 호출됐는지는 trace로 확인한다.
@@ -88,7 +90,48 @@ docker compose -f compose.yaml -f compose.discovery.yaml exec discovery-api \
 유지하고, 같은 환경과 조사 시간대에 관측된 경로 중 조회 한도에 들어오는 후보를
 추가한다. 재시도할 때도 같은 후보를 사용한다. 호출 기록만으로 원인을 확정하지 않는다.
 
+시점 조회를 위해 환경·클러스터·네임스페이스별로 256개 배치마다 그래프 상태를 저장한다.
+이전 데이터를 마이그레이션한 뒤에는 해당 범위의 다음 배치가 들어올 때 기존 이력도 처리한다.
+과거 시각의 배치가 뒤늦게 도착하면 이후 상태를 다시 계산하므로 쓰기 시간이 늘어날 수 있다.
+
+### 요청별 지연 기여도와 재전송
+
+백엔드 업데이트 후 `.env`에 `DISCOVERY_CRITICAL_PATH_ENABLED=1`을 설정하면
+오류가 있거나 500ms 이상 걸린 요청을 우선 표본으로 남긴다. 아래 명령은 디스크에
+전송 대기 배치를 보관하는 구성도 함께 사용한다.
+
+```sh
+docker compose -f compose.yaml -f compose.discovery.yaml -f compose.discovery-spool.yaml up -d --build
+docker compose -f compose.yaml -f compose.discovery.yaml exec discovery-api \
+  python -m tools.run_discovery critical-paths 2026-12-30T16:00:00Z 2026-12-30T16:30:00Z --service checkout
+```
+
+겹치는 시간은 가장 늦게 끝난 호출에 한 번만 배분한다. 실제로 어느 호출을 기다렸는지
+계측하지 않았다면 기여 시간은 추정값이다. `incomplete` 표시도 함께 확인한다.
+표본이 느린 요청에 치우치므로 전체 사용자 영향은
+[기능별 SLO와 영향 요청 집계](../../config/examples/slo-checkout.md)를 사용한다.
+
+### 호출 경로 데이터 보존
+
+저장소 루트에서 전용 데이터베이스 연결 변수 `DISCOVERY_RETENTION_DSN`을 설정한다.
+다음 명령은 지정한 범위에서 30일이 지난 중복 체크포인트를 최대 100건까지 미리 확인한다.
+
+```bash
+PYTHONPATH=src python tools/manage_retention.py --environment lab --cluster-id lab \
+  --namespace shop --retention-days 30 --limit 100
+```
+
+요청별 지연 분석 상세 데이터를 점검하려면 `--prune-critical-paths`를 추가한다.
+별도로 보존할 배치는 `--protect-batch-id UUID`로 지정한다. 대상과 보존 범위를 확인한 뒤
+같은 명령에 `--apply`를 붙여야 실제로 삭제된다.
+
 ## 지표와 Alert 준비
+
+요일과 시간대에 따라 부하가 크게 달라지면 어댑터의 `sli`에 `seasonal_weeks: 5`를
+설정할 수 있다. 같은 UTC 요일과 시간대의 유효한 이력이 3주 이상일 때만 주간 기준을
+적용한다. 과거 조회에 필요한 예산이나 표본이 부족하면 기존 직전 구간을 사용한다.
+기본값은 꺼짐이다. [주간 SLI 설정과 알림 예시](../../config/examples/standalone-seasonal-sli.md)에서
+분석과 알림이 서로 다른 시간 구간을 사용하는 이유와 조회 비용을 확인할 수 있다.
 
 [standalone-adapter.yaml](../../config/examples/standalone-adapter.yaml)은 작업별 histogram 하나를
 전제로 한다. 다른 지표를 쓰면 PromQL만 바꾼다.
@@ -161,6 +204,77 @@ Neo4j를 쓰던 이전 구성에서 올릴 때는 `docker compose up --detach --
 지운다.
 
 `docker compose down`은 데이터를 남긴다. `--volumes`를 붙이면 Incident와 Report도 지워진다.
+
+## SLI 보고서 저장 후 추가 조사
+
+주문 API의 지연이 늘었다면 연결 풀에 빈자리가 있었는지, 실제로 요청이 줄을 섰는지까지
+확인할 수 있다. 워커는 기존 SLI 보고서를 저장하고 작업을 완료한 뒤 추가 조사를 실행한다.
+결과는 기존 보고서와 분리해 저장한다. 이 단계가 실패해도 원래 보고서는 유지된다.
+
+1. [조회 설정 예시](../../config/examples/investigation-probes.json)를 복사해 환경, 클러스터,
+   네임스페이스와 진입 서비스 이름을 맞춘다. 알림에 범위가 빠졌다면 기본적으로 조사하지 않는다.
+   단일 범위만 수집하는 전용 워커에서만 JSON 최상위에 `"single_scope": true`를 지정한다.
+   명시된 범위가 다르면 이 옵션을 켜도 건너뛴다.
+2. Prometheus에 `rca_investigation_<signal>` 시계열을 준비한다. 라벨은 `environment`,
+   `cluster_id`, `namespace`, `service`, `kind`, `subject`, `signal`과 설정한 경우 `origin`이다.
+   SQL은 원문 대신 고정 식별자를 쓴다. 지표마다 정확히 한 시계열이 있어야 하며,
+   원본 측정이 끊긴 경우 기록 규칙도 값을 내보내지 않아야 한다.
+3. Compose의 `.env`에 `ACTIVE_INVESTIGATION_CONFIG`로 호스트의 JSON 절대 경로를 지정하고
+   `PROMETHEUS_URL`에 워커에서 접근 가능한 주소를 넣는다. 기본 수집용 `PROMETHEUS_BASE_URL`과
+   별도 설정이다. Compose를 다시 적용한다.
+
+워커는 장애 구간과 그 시작 90초 전에 끝나는 같은 길이의 구간에서 기본적으로 최댓값을 비교한다.
+기본 조사 한도는 8개 항목과 20초다. 같은 범위·서비스·증상의 승인된 과거 장애에서
+유효했던 조회 순서를 참고한다. 이전 장애의 증거는 이번 판정에 포함하지 않는다.
+`ACTIVE_INVESTIGATION_MODEL_ENABLED=true`와 `ANTHROPIC_API_KEY`를 함께 설정하면
+모델이 미리 등록된 항목 안에서 다음 조회를 고른다. 기본값은 규칙 기반 조사다.
+
+**판정 해석** — `confirmed`는 해당 자원에서 직접 확인한 현상에 한정된다.
+예를 들어 풀 사용률 100%에 대기 시간과 대기열이 함께 증가했다면 용량 소진과 대기를
+확인할 수 있다. 연결 누수가 있었는지는 별도 증거가 필요하다. `lock_conflict`는
+데이터베이스가 실제로 충돌을 반환한 경우에만 1로 기록한다. 직접 확인하려면 별도 출처의
+요청 오류나 지연 상승도 필요하다. `origin`을 생략하면 모두 같은 출처로 취급한다.
+동일한 측정값을 다른 이름으로 복제하면 독립성 검사가 잘못된 결과를 낼 수 있다.
+
+[로컬 장애 평가](../../evaluation/active_investigation/README.md)에서 직접 계측한 경우와
+증거가 빠진 경우를 비교할 수 있다.
+
+### 서비스 순위와 조사 순서
+
+기존 근거 선별과 SLI 순위 계산은 그대로 실행된다. 추가 조사 설정 JSON 최상위에
+`"prefer_ranked_service": true`를 넣으면 같은 범위에 속하고 조회가 허용된 단독 1위를
+조사한다. 예를 들어 주문 API에 알림이 발생하고 결제 서비스가 단독 1위라면 결제 서비스의
+관측 항목과 과거 사례를 조회한다. 동점이거나 후보를 신뢰할 수 없으면 주문 API로 돌아간다.
+선택한 서비스가 설정에 없으면 건너뛴다. 기본값은 진입점 조사이며 한 번에 한 서비스를 조사한다.
+Viewer의 추가 조사 패널에서 알림 진입점과 실제 조사 대상을 확인할 수 있다.
+
+### 미등록 원인 조사
+
+[캐시 장애 예시](../../config/examples/open-investigation.json)처럼 `open_signals`에
+서비스별로 조회할 신호와 모델에 공개할 이름(`alias`)을 적는다. `metric`, `log`, `trace`는
+각각 지표, 로그 집계, 트레이스 집계를 뜻한다. 세 종류 모두 Prometheus에 미리 만든
+`rca_investigation_<signal>` 시계열을 사용한다. 로그 본문이나 개별 span은 읽지 않는다.
+공개 이름에는 고객명, 요청 인자, 내부 주소를 넣지 않는다.
+
+캐시 적중률처럼 하락이 문제인 신호에는 `"aggregation": "min"`을 지정한다.
+예를 들어 평소 최솟값이 95%이고 장애 중 25%까지 떨어졌다가 99%로 회복했다면,
+워커는 두 구간의 최솟값 95%와 25%를 비교하고 25%가 관측된 시각을 남긴다.
+지연 시간처럼 상승이 문제인 신호는 기본값 `"max"`를 사용한다.
+30초 간격으로 조회하므로 표본 사이에 발생한 변화는 놓칠 수 있다.
+
+`discovery.enabled`를 켜면 워커가 조사 구간 종료 시점에 해당 서비스의 허용된 신호를
+탐색한다. `services`에 명시한 항목을 먼저 넣고 자동으로 찾은 항목을 더해 최대 12개까지
+후보로 삼는다. 탐색에 실패해도 명시한 항목은 유지된다. 실제 조회 예산은 기본 8개다.
+
+예를 들어 모델이 캐시 키 동시 만료를 의심하면 조회 전에 만료 건수 증가와 적중률 하락을
+지지 조건으로, 요청량 급증을 대안 설명으로 정할 수 있다. 독립된 두 계측에서 변화가
+관측되고 별도 출처에서 반증 검사까지 마쳐야 최대 `likely`가 된다. 이 예에서 요청량이
+급증했다면 제안한 패턴을 기각한다. 캐시 장애 자체가 없었다는 뜻은 아니다.
+
+모델을 끈 경우에도 이전 조사 계획을 재검사할 수 있다. 같은 범위와 증상에서 승인된
+Incident Memory의 제목 또는 `confirmed_cause`가 가설명과 일치하고 결과가 `resolved`이며,
+복구 검사까지 `RECOVERED`로 끝난 사례만 대상이다. 기각되거나 판단할 수 없었던 가설은
+제외한다. 현재 허용된 항목으로 실행할 수 있는 계획만 다시 쓰며 판정은 새 관측값으로 계산한다.
 
 ## 복구 조치 후 SLI 확인
 
@@ -290,3 +404,161 @@ MCP는 공백 없는 ASCII 문자 16자 이상의 `VIEWER_BEARER_TOKEN`을 요�
 상세 응답은 최대 8 MiB다. 클라이언트가 긴 결과를 생략하면 Viewer에서 해당 장애를 확인한다.
 Go 모듈을 변경했다면 저장소의 `mcp` 디렉터리에서 Go 1.27로 `go vet ./...`와
 `go test -race ./...`를 실행한 뒤 이미지를 다시 빌드하고 클라이언트를 재연결한다.
+
+## MCP로 장애 조사하기
+
+예를 들어 결제 지연 알림을 받으면 먼저 장애 시각과 영향을 받은 서비스를 확인한다.
+그 시각에 관측된 호출 경로를 평소와 비교하고, 비슷한 장애가 있었는지 찾는다.
+조치 이후에는 새 요청이 들어오는 상태에서 응답 시간이 정상으로 돌아왔는지 확인한다.
+
+| 확인할 내용 | 도구 | 입력 |
+|---|---|---|
+| 최근 장애 목록 | `list_incidents` | 필요하면 상태, 심각도, 네임스페이스 등으로 필터 |
+| 이번 장애의 증거와 보고서 | `get_incident` | `incident_id` |
+| 조사 진행 상황 | `get_incident_work` | `incident_id` |
+| 검토를 마친 과거 장애 | `search_incident_memory` | `cluster_id`, `namespace`, `service`, `query`, 선택 사항 `limit` |
+| 특정 시점의 호출 경로 | `get_discovery_graph` | `environment`, `cluster_id`, `namespace`, `as_of`, 선택 사항 `service` |
+| 두 시점 사이에 달라진 경로 | `diff_discovery_graph` | 같은 환경 정보와 `start`, `end`, 선택 사항 `service` |
+| 조치 이력과 복구 판정 | `get_recovery_verification` | `incident_id` |
+
+시각은 `2026-12-30T16:34:00Z`처럼 시간대를 포함한 RFC 3339 형식으로 전달한다.
+그래프를 조회할 때는 수집기에 지정한 환경, 클러스터, 네임스페이스를 사용한다.
+같은 이름의 서비스가 여러 환경에 있다면 장애가 발생한 환경을 먼저 확인한다.
+
+과거에 비슷한 증상이 있었다는 사실만으로 이번 장애의 원인을 확정할 수 없다.
+호출 기록도 샘플링이나 수집 중단으로 빠질 수 있다. 복구 결과가 비어 있으면
+조치가 기록됐는지, 복구 검증을 켰는지부터 확인한다.
+
+### 검색 비용과 복구 조치 비교
+
+과거 장애 검색은 기본적으로 PostgreSQL GIN 인덱스로 후보를 찾고 부분 문자열을 확인한다.
+흔한 단어는 여전히 많은 행을 읽을 수 있다. 기존 데이터가 많으면 015 마이그레이션의
+테이블 재작성과 인덱스 생성 시간, 여유 디스크를 먼저 확인한다.
+`VIEWER_MEMORY_SEARCH_MODE=ollama-pgvector`를 켜면 상위 후보 최대 15건을
+로컬 Ollama로 다시 정렬한다. 벡터 검색이 불가능하면 키워드 순서를 유지한다.
+
+아래 명령은 저장된 장애의 그룹과 과거 복구 결과를 조회한다.
+
+```sh
+docker compose exec agent-worker python tools/incident_groups.py --incident-id "$INCIDENT_ID"
+docker compose exec agent-worker python tools/recommend_recovery.py "$INCIDENT_ID" --limit 10
+```
+
+복구 추천은 같은 서비스의 승인 사례에서 조치 이후 정상화가 관측된 비율을 사용한다.
+판정 가능한 독립 사례가 3건 이상이고 정상화 관측이 있어야 순위를 매긴다.
+조치가 겹쳐 효과를 구분하기 어려운 사례는 미확인으로 남긴다. 명령은 조치를 실행하지 않는다.
+
+## 팀용 MCP 연결
+
+팀원마다 조회할 서비스나 도구가 다르면 [권한 정책 설정](../../mcp/SCOPED_HTTP.md)을 따른다.
+`MCP_HTTP_AUTH_MODE=policy`에서는 토큰마다 환경·클러스터·네임스페이스와 허용할 서비스·도구를 지정한다.
+환경과 클러스터 정보가 없는 장애 기록도 있으므로 접근 범위별로 전용 Viewer를 분리해야 한다.
+호출 관계는 양쪽 서비스가 모두 허용될 때만 표시한다. 정책 변경과 토큰 폐기는 MCP를 재시작하면 적용된다.
+
+### 동일한 권한으로 공유할 때
+
+같은 장애 기록을 읽어도 되는 팀에서만 공유한다. 팀원별 토큰은 개별 폐기를 위한 것이며
+모두 같은 Viewer 권한을 갖는다. 검색 범위를 지정하는 인자는 접근 권한을 제한하지 않는다.
+
+1. 저장소 밖의 파일에 팀원마다 `openssl rand -hex 32`로 생성한 토큰을 한 줄씩 넣는다.
+   중복 없이 최대 128개까지 등록한다. Viewer 토큰을 재사용하지 않는다.
+2. 컨테이너 UID 65532가 읽을 수 있게 파일 권한을 설정한다. `.env`의
+   `MCP_HTTP_TOKENS_FILE`에 호스트 쪽 절대 경로를 지정한다.
+3. 아래 명령으로 실행한다. 기존 로컬 stdio 설정은 유지할 수 있다.
+
+```sh
+docker compose -f compose.yaml -f compose.mcp-remote.yaml up -d --build --force-recreate mcp-remote
+```
+
+기본 주소는 `http://127.0.0.1:8090/mcp`다. 팀원은 같은 포트로 사설 터널을 연결하거나,
+운영자가 원래 Host를 유지하는 HTTPS 역방향 프록시를 구성한다. 프록시를 쓸 때는
+`MCP_HTTP_ORIGIN=https://rca.example.org`처럼 경로와 끝 슬래시를 제외한 주소를 지정하고
+서비스를 다시 생성한다. 클라이언트에서 Streamable HTTP 주소에 `/mcp`를 붙이고
+`Authorization: Bearer <개인 토큰>` 헤더를 설정한다. 토큰을 폐기할 때는 해당 줄을
+지우고 위 명령으로 서비스를 다시 생성한다.
+
+## 운영자 검토를 후보 순위에 반영하기
+
+### 기존 장애로 순위 다시 평가하기
+
+데이터베이스 연결 환경 변수를 설정하고 저장소 루트에서 실행한다.
+아래 예시는 실험 데이터만 있는 범위를 운영자가 확인한 경우다.
+`--cohort`는 데이터의 성격을 직접 명시하는 값이므로 운영 장애가 섞인 구간은 따로 나눈다.
+
+```bash
+PYTHONPATH=src python tools/replay_incidents.py --cluster lab --namespace shop \
+  --cohort experiment --since 2026-12-01T00:00:00Z --until 2026-12-08T00:00:00Z --limit 100
+```
+
+한 번에 최대 90일, 500건까지 조회한다. 당시 저장한 관측값으로 현재 순위를 다시 계산해
+기존 보고서와 비교한다. 모델 호출이나 보고서 수정은 없다. 철회하지 않은 최신 피드백은
+채점에만 쓴다. 단독 1위가 없는 사례는 판단을 유보하므로 적중률과 함께 평가 건수도 확인한다.
+
+### 연관 알림의 모델 호출 줄이기
+
+기본값은 각 알림을 따로 분석한다. `AGENT_RCA_SKIP_RELATED_SLI_MODEL=true`를 켜면
+같은 경로에서 15초 이내에 시작된 오류율과 p95 지연 알림 한 쌍이 그룹 조건을 만족하고
+첫 분석이 성공했을 때 두 번째 모델 호출을 생략할 수 있다. 두 알림의 근거와 보고서는 각각 남는다.
+
+### 피드백 설정
+
+원인을 확인한 운영자는 보고서 ID와 실제 원인 서비스를 기록한다. 아래는 예시다.
+
+```sh
+docker compose exec agent-worker python tools/manage_feedback.py record REPORT_ID --service catalog --by oncall --reason '롤백 후 지연 해소 확인'
+```
+
+수정할 때는 `revise`, 철회할 때는 `retract`를 사용하고 두 경우 모두
+`--expected-revision`으로 현재 버전을 지정한다. 철회할 때는 `--service`를 생략한다.
+MCP에서는 이 기록을 변경할 수 없다.
+
+기본적으로 순위 보정은 꺼져 있다. `.env`에 `AGENT_RCA_FEEDBACK_ENABLED=1`을 설정하고
+분석 워커를 다시 생성하면 같은 클러스터·네임스페이스·알림 서비스·알림 이름·증상·산정 방식의
+이전 검토 내역을 사용한다. 최근 90일에 비교 가능한 검토가 5건 이상이고 그중 80% 이상에서
+아래 후보가 원인으로 확인됐을 때 인접한 한 쌍의 순위를 한 번 바꾼다. 동점은 유지한다.
+보고서에서 기존 순위와 보정 근거를 확인할 수 있다. 원인 확정에 필요한 증거 기준은 그대로다.
+
+## 장애 전파와 배포 이력 확인
+
+SLI 보고서에 `sli_assessment.propagation`이 있으면 호출 방향과 증상이 시작된 순서를
+함께 확인한다. 예를 들어 주문 서비스가 결제 서비스를 호출하고 결제 쪽에서 90초 먼저
+지연이 시작됐다면 `caller_minus_callee_seconds`는 90이다. 시차가 관측 오차 범위 안에
+있으면 선후 관계를 유보한다. 경로가 분리된 후보도 공통 원인이 있을 수 있으므로
+이 분석만으로 원인을 확정하지 않는다.
+
+배포가 끝나면 CI에서 아래처럼 실제 배포 시각과 버전을 등록한다. 저장소 루트에서
+`PYTHONPATH=src`와 `POSTGRES_DSN`을 설정하고 예시 값을 교체한다.
+설정은 변경한 키 이름만 기록한다. 같은 배포를 재전송할 때는 ID와 내용을 유지하고,
+롤백은 새 ID와 `--rollback-of`로 원래 배포를 가리킨다.
+
+```sh
+python tools/manage_deployment_changes.py register --change-id ci-123 \
+  --cluster-id prod --namespace shop --service checkout \
+  --deployed-at 2026-12-31T01:00:00Z --version v1.2.3 \
+  --git-commit "$DEPLOYED_COMMIT_SHA" --config-key TIMEOUT
+python tools/manage_deployment_changes.py correlate "$INCIDENT_ID" --related-service payments
+```
+
+조회에는 알림의 `cluster_id`와 장애의 네임스페이스가 쓰인다. 추가 서비스는
+`--related-service`로 지정한다. 등록되지 않은 배포는 조회할 수 없다.
+과거 시점에 알 수 있었던 변경만 확인하려면 `--as-of`에 RFC 3339 시각을 지정한다.
+
+## 배포 전 변경 사항 검토
+
+[변경 예시](../../contracts/examples/change-risk.example.json)의 환경, 서비스, 작업 이름과
+변경 요약을 실제 배포에 맞게 채운다. 예를 들어 DB 연결 풀을 줄이기 전에 같은 서비스에서
+연결 부족으로 지연이 발생한 적이 있는지, 어느 호출자가 영향을 받을 수 있는지 확인한다.
+저장소 루트에서 읽기 전용으로 접근 가능한 DB의 `POSTGRES_DSN`을 환경에 설정하고 실행한다.
+
+```sh
+PYTHONPATH=src python tools/check_change_risk.py contracts/examples/change-risk.example.json
+```
+
+호출 경로는 환경·클러스터·네임스페이스별로 구분한다. 과거 장애는 클러스터·네임스페이스와
+서비스가 같은 승인 기록에서 검색한다. 여러 환경의 장애 기록을 분리하려면 환경마다
+다른 클러스터 ID나 네임스페이스를 사용한다.
+
+기본 실행은 검토할 사항을 JSON으로 출력한다. `no_signal_found`는 조회한 자료에서
+관련 신호를 찾지 못했다는 뜻이다. 배포 여부를 결정하기 전에 `evidence_gaps`도 확인한다.
+CI에서 `--fail-on-risk`를 쓰면 검토 권장 시 종료 코드 3을, `--fail-on-incomplete`를
+쓰면 근거 부족 시 4를 반환한다. 입력이나 DB 오류의 종료 코드는 2다.
