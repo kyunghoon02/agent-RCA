@@ -20,6 +20,7 @@ from .agent_rca import (
     AgentRCAServiceRun,
     EvidenceCandidateSelector,
 )
+from .common_guidance import append_follow_up_checks
 from .contracts import validate_contract
 from .deterministic import DeterministicRCAEngine
 from .errors import ContractViolation, InvalidTransition
@@ -479,6 +480,7 @@ class SLIAwareRCAService(AgentRCAService):
             raise ContractViolation("Incident has no SLI Evidence to report")
         engine = DeterministicRCAEngine()
         completed_at = datetime.now(timezone.utc)
+        past_incidents = self._past_incidents(incident, context, evidence)
         report, markdown = FastPathReportBuilder().build_for_context(
             incident=incident,
             context=context,
@@ -497,11 +499,25 @@ class SLIAwareRCAService(AgentRCAService):
             fault_localization=fault_localization,
             sli_assessment=assessment,
             limitations=(reason,),
-            past_incidents=self._past_incidents(incident, context, evidence),
+            past_incidents=past_incidents,
         )
-        if self._feedback is not None and report.get("fault_localization"):
+        knowledge = self._state.knowledge
+        guidance_added = append_follow_up_checks(
+            report,
+            incident=incident,
+            evidence=evidence,
+            has_past_incidents=bool(past_incidents),
+            past_incident_relevance_review=bool(
+                knowledge is not None
+                and knowledge.audit.get("excluded_counts", {}).get(
+                    "past_incident_relevance_review", 0
+                )
+            ),
+        )
+        feedback_applies = self._feedback is not None and report.get("fault_localization")
+        if feedback_applies:
             self._feedback.adjust(incident, context, report)
-            validate_contract("rca-report.schema.json", report)
+        if guidance_added or feedback_applies:
             markdown = render_markdown(report)
         self._repository.store_report(report, markdown)
         reported = self._repository.transition(
