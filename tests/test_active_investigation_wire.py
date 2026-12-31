@@ -7,19 +7,25 @@ serves synthetic samples from a random loopback port and scrapes no targets.
 import json
 import os
 import tempfile
+import threading
 import time
 import unittest
 from datetime import timedelta
+from http import HTTPStatus
 from pathlib import Path
-from urllib.request import urlopen
+from unittest.mock import patch
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
 from uuid import uuid4
+from wsgiref.simple_server import make_server
 
 from incident_platform.evidence import format_time
 from incident_platform.investigation_history import InvestigationHistory
 from incident_platform.investigation_runtime import investigation_from_environment
-from incident_platform.postgresql import apply_migrations
+from incident_platform.postgresql import PostgreSQLIncidentRepository, apply_migrations
 from tests import test_sli_rca_pipeline as sli
 from tests.test_recovery_prometheus import START_SCRIPT, docker
+from tools.run_incident_viewer import ViewerRuntimeConfig, build_application
 
 
 SCOPE = {"cluster_id": "bookstore-prod", "namespace": "bookstore", "environment": "wire"}
@@ -130,6 +136,7 @@ class ActiveInvestigationWireTests(unittest.TestCase):
         incident["window"]["incident_end"] = format_time(
             sli.FIRED_AT + timedelta(seconds=WINDOW_SECONDS)
         )
+        PostgreSQLIncidentRepository(self.connect).create_or_get_by_deduplication_key(incident)
         self.assertIsNotNone(follow_up)
         follow_up(incident, report)
         result = self.history.get(incident["incident_id"])
@@ -172,3 +179,50 @@ class ActiveInvestigationWireTests(unittest.TestCase):
             [(key, "success") for key in keys],
         )
         self.assertEqual(result["stop_reason"], "probes_exhausted")
+        self.assert_viewer_investigation(incident["incident_id"], result)
+
+    def assert_viewer_investigation(self, incident_id, result):
+        token = f"wire-viewer-{uuid4().hex}"
+        config = ViewerRuntimeConfig(
+            bearer_token=token, max_response_bytes=1024 * 1024,
+            postgres_host="127.0.0.1", postgres_port=5432,
+            postgres_database="wire", postgres_username="wire", postgres_password="fixture",
+        )
+
+        def connect_read_only():
+            connection = self.connect()
+            connection.read_only = True
+            return connection
+
+        # Route production repositories to this test's isolated PostgreSQL schema.
+        with patch(
+            "tools.run_incident_viewer._postgres_connection_factory",
+            return_value=connect_read_only,
+        ):
+            application = build_application(config)
+
+        server = self.enterContext(make_server("127.0.0.1", 0, application))
+        worker = threading.Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        self.addCleanup(worker.join, 5)
+        self.addCleanup(server.shutdown)
+        url = f"http://127.0.0.1:{server.server_port}/api/v1/incidents/{incident_id}/investigation"
+
+        with self.assertRaises(HTTPError) as denied:
+            urlopen(url, timeout=5)
+        with denied.exception as response:
+            self.assertEqual(response.code, HTTPStatus.UNAUTHORIZED)
+            self.assertEqual(json.load(response)["error"]["code"], "UNAUTHORIZED")
+
+        request = Request(url, headers={"Authorization": f"Bearer {token}"})
+        with urlopen(request, timeout=5) as response:
+            self.assertEqual(response.status, HTTPStatus.OK)
+            payload = json.load(response)
+        self.assertEqual(payload, {
+            "schema_version": "1.0.0",
+            "incident_id": incident_id,
+            "investigation": {
+                "findings": result["findings"],
+                "observations": result["observations"],
+            },
+        })
