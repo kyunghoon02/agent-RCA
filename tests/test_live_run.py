@@ -244,31 +244,42 @@ class LiveRunTests(unittest.TestCase):
         self.assertEqual(check["injection"], ["cache-outage"])
         self.assertEqual(check["status"], "passed")
 
-    def test_profile_outage_requires_status_and_profile_connection_failure(self):
+    def test_profile_outage_requires_stopped_container_and_orders_profile_failure(self):
         self.mock_lab()
-        for state, error, passed in (
-            ("running", "ConnectError", False),
-            ("stopped", "timeout", False),
-            ("stopped", "ConnectError", True),
+        for state, service, dependency, error, status, passed in (
+            ("running", "orders", "profile", "ConnectError", 503, False),
+            (None, "orders", "profile", "timeout", 503, False),
+            ("stopped", "orders", "profile", "timeout", 503, True),
+            ("stopped", "orders", "profile", "ConnectError", 503, True),
+            ("stopped", "orders", "profile", "HTTPError", 503, False),
+            ("stopped", "orders", "cache", "timeout", 503, False),
+            ("stopped", "gateway", "profile", "timeout", 503, False),
+            ("stopped", "orders", "profile", "timeout", 500, False),
         ):
             def query(tool, *args):
                 result = self.query(tool, *args)
                 if tool == "metrics":
-                    result["container_states"] = {"profile": state}
+                    result["container_states"] = {"profile": state} if state else {}
                 if tool == "logs":
-                    result["services"]["orders"]["errors"][0]["failures"][1]["error"] = error
+                    orders = result["services"].pop("orders")
+                    checkout = orders["errors"][0]
+                    checkout["status"] = status
+                    checkout["failures"][1] = {"dependency": dependency, "error": error}
+                    result["services"][service] = orders
                 return result
 
-            with self.subTest(state=state, error=error), patch.object(
+            with self.subTest(state=state, service=service, dependency=dependency, error=error, status=status), patch.object(
                 run, "_compose_outage", side_effect=self.fake_scope("profile"),
             ) as outage, patch.object(sys, "stderr"):
                 self.assertEqual(run.run_case(self.options, "profile-outage", query), passed)
                 outage.assert_called_once_with("profile")
                 self.assertEqual(self.events[-3:], ["profile:stop", "traffic:stop", "recovery"])
-        case, = self.records("cases.jsonl")
-        answer, = self.records("private/truth.jsonl")
-        self.assertEqual(answer["services"], ["profile"])
-        self.assertNotIn("profile-outage", json.dumps(case))
+        cases = self.records("cases.jsonl")
+        answers = self.records("private/truth.jsonl")
+        self.assertEqual(len(cases), 2)
+        self.assertEqual([answer["services"] for answer in answers], [["profile"], ["profile"]])
+        for case in cases:
+            self.assertNotIn("profile-outage", json.dumps(case))
 
     def test_cli_expanded_adds_cache_only_for_msa(self):
         with patch.object(run, "run_case", return_value=True) as run_case, patch.dict(

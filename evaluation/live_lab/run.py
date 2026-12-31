@@ -321,14 +321,14 @@ def truth(case_id, environment, scenario):
     }
 
 
-def has_profile_failure(logs, environment, error_kind):
+def has_profile_failure(logs, environment, *error_kinds):
     service = "monolith" if environment == "mono" else "orders"
     errors = logs.get("services", {}).get(service, {}).get("errors", [])
     return any(
         error.get("operation") == "/checkout"
         and error.get("status") == 503
         and any(
-            failure.get("dependency") == "profile" and failure.get("error") == error_kind
+            failure.get("dependency") == "profile" and failure.get("error") in error_kinds
             for failure in [error, *error.get("failures", [])]
         )
         for error in errors
@@ -420,8 +420,8 @@ def run_case(options, scenario, query, trial=Trial()):
                 stage = "validation"
                 if observations["metrics"].get("container_states", {}).get("profile") != "stopped":
                     raise RuntimeError("Metrics probe missed the stopped profile container")
-                if not has_profile_failure(observations["logs"], environment, "ConnectError"):
-                    raise RuntimeError("Logs probe missed a checkout failure connecting to profile")
+                if not has_profile_failure(observations["logs"], environment, "ConnectError", "timeout"):
+                    raise RuntimeError("Logs probe missed a checkout failure caused by a profile connection error or timeout")
                 stage = "collection"
             if options.live_active:
                 from .study import run_live_active
