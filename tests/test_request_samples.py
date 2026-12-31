@@ -7,7 +7,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 from unittest.mock import patch
 
-from incident_platform.request_samples import MAX_HTTP_REQUESTS, collect_requests
+from incident_platform.request_differential import compare_requests
+from incident_platform.request_samples import MAX_HTTP_REQUESTS, collect_request_batch, collect_requests
 
 
 class RequestSamplesTests(unittest.TestCase):
@@ -39,7 +40,13 @@ class RequestSamplesTests(unittest.TestCase):
                 query = parse_qs(target.query)
                 case.requests.append((target.path, query, self.headers.get("X-Scope-OrgID")))
                 if target.path == "/api/search":
-                    cohort = "error" if "span:status = error" in query["q"][0] else "ok"
+                    traceql = query["q"][0]
+                    if "span:duration >=" in traceql:
+                        cohort = "slow"
+                    elif "span:duration <" in traceql:
+                        cohort = "fast"
+                    else:
+                        cohort = "error" if "span:status = error" in traceql else "ok"
                     payload = {"traces": [{"traceID": key} for key in case.candidates[cohort]]}
                 else:
                     payload = case.traces.get(target.path.rsplit("/", 1)[-1])
@@ -102,10 +109,74 @@ class RequestSamplesTests(unittest.TestCase):
     def root(self, trace_id):
         return self.traces[trace_id]["batches"][0]["scopeSpans"][0]["spans"][0]
 
-    def collect(self, **overrides):
+    def collect(self, collector=collect_requests, **overrides):
         options = {"entrypoint": "orders", "services": ["orders", "db"],
                    "start": self.start, "end": self.end}
-        return collect_requests(self.config, **{**options, **overrides})
+        return collector(self.config, **{**options, **overrides})
+
+    def populate_cohorts(self, cohorts):
+        settings = self.config["investigation"]["differential"]
+        del settings["max_traces"]
+        for offset, (cohort, ms, code) in enumerate(cohorts):
+            self.candidates[cohort] = []
+            for index in range(1, 9):
+                trace_id = f"{offset * 8 + index:032x}"
+                self.candidates[cohort].append(trace_id.lstrip("0"))
+                self.traces[trace_id] = self.trace(trace_id)
+                self.root(trace_id)["endTimeUnixNano"] = str(self.begin + ms * 10**6)
+                self.root(trace_id)["attributes"][-1]["value"]["intValue"] = code
+
+    def test_default_error_cohorts_feed_comparison(self):
+        self.populate_cohorts((("error", 100, 503), ("ok", 100, 200)))
+        result = self.collect(collect_request_batch)
+        self.assertEqual(result["status"], "success")
+        self.assertEqual(result["http_requests"], MAX_HTTP_REQUESTS)
+        self.assertEqual(len(self.requests), MAX_HTTP_REQUESTS)
+        self.assertEqual([query["limit"] for _, query, _ in self.requests[:2]], [["8"], ["8"]])
+        comparison = compare_requests(result["requests"], services=["orders", "db"])
+        self.assertEqual(comparison["orders"]["error"]["status"], "positive")
+        self.assertEqual(comparison["db"]["error"]["status"], "insufficient")
+
+    def test_latency_cohorts_feed_comparison_without_failed_requests(self):
+        self.populate_cohorts((("fast", 100, 200), ("slow", 250, 200)))
+        self.config["investigation"]["differential"]["latency_threshold_ms"] = 250
+        result = self.collect(collect_request_batch)
+        self.assertEqual(result["status"], "success")
+        self.assertEqual(result["http_requests"], MAX_HTTP_REQUESTS)
+        self.assertEqual(len(self.requests), MAX_HTTP_REQUESTS)
+        self.assertEqual({sample["outcome"] for sample in result["requests"]}, {"ok"})
+        for (_, query, _), operator in zip(self.requests[:2], ("<", ">=")):
+            self.assertEqual(query["limit"], ["8"])
+            self.assertIn(f"span:duration {operator} 250000000ns", query["q"][0])
+            self.assertIn('span.http.route = "/order/{id}"', query["q"][0])
+            self.assertIn("span:status != error", query["q"][0])
+        comparison = compare_requests(result["requests"], services=["orders"], latency_threshold_ms=250)
+        self.assertEqual(comparison["orders"]["latency"]["status"], "positive")
+        self.assertEqual(comparison["orders"]["error"]["status"], "insufficient")
+
+    def test_latency_revalidates_route_outcome_duration_and_duplicates(self):
+        self.populate_cohorts((("fast", 100, 200), ("slow", 250, 200)))
+        self.config["investigation"]["differential"]["latency_threshold_ms"] = 250
+        wrong_duration, wrong_status, wrong_route = (
+            key.zfill(32) for key in self.candidates["slow"][:3]
+        )
+        self.root(wrong_duration)["endTimeUnixNano"] = str(self.begin + 249_999_999)
+        self.root(wrong_status)["attributes"][-1]["value"]["intValue"] = 503
+        self.root(wrong_route)["attributes"][0]["value"]["stringValue"] = "/health"
+        self.candidates["fast"][-1] = self.candidates["slow"][-1].zfill(32)
+        result = self.collect(collect_request_batch)
+        self.assertEqual(result["status"], "insufficient")
+        self.assertEqual(result["http_requests"], 16)
+        self.assertEqual(len(self.requests), 16)
+        self.assertEqual([row["duration_ms"] for row in result["requests"]], [100] * 7 + [250] * 4)
+
+    def test_latency_provider_failure_discards_fast_cohort(self):
+        self.populate_cohorts((("fast", 100, 200), ("slow", 250, 200)))
+        self.config["investigation"]["differential"]["latency_threshold_ms"] = 250
+        self.traces[self.candidates["slow"][0].zfill(32)] = "redirect"
+        self.assertEqual(self.collect(collect_request_batch),
+                         {"requests": [], "status": "failed", "http_requests": 11})
+        self.assertEqual(len(self.requests), 11)
 
     def test_scoped_cohorts_and_overlapping_children(self):
         result = self.collect()
@@ -116,8 +187,8 @@ class RequestSamplesTests(unittest.TestCase):
                 "spans": [
                     {"service": "orders", "duration_ms": 100, "error": outcome == "error",
                      "self_ms": 50},
-                    {"service": "db", "duration_ms": 40, "error": False, "self_ms": 40},
-                    {"service": "db", "duration_ms": 30, "error": False, "self_ms": 30},
+                    {"service": "db", "duration_ms": 40, "error": None, "self_ms": 40},
+                    {"service": "db", "duration_ms": 30, "error": None, "self_ms": 30},
                 ],
             })
         self.assertEqual(len(self.requests), 4)
@@ -169,21 +240,44 @@ class RequestSamplesTests(unittest.TestCase):
 
     def test_rejects_search_over_quota_and_invalid_window(self):
         self.candidates["error"] *= 3
-        self.assertEqual(self.collect(), [])
+        self.assertEqual(self.collect(collect_request_batch),
+                         {"requests": [], "status": "failed", "http_requests": 1})
         self.assertEqual(len(self.requests), 1)
         self.assertEqual(self.collect(start=self.start.replace(tzinfo=None)), [])
         self.assertEqual(self.collect(end=self.start), [])
         self.assertEqual(len(self.requests), 1)
 
+    def test_rejects_all_zero_search_identity(self):
+        for raw_id in ("0", "0" * 32):
+            with self.subTest(raw_id=raw_id):
+                self.requests.clear()
+                self.candidates["error"] = [raw_id]
+                self.assertEqual(self.collect(collect_request_batch),
+                                 {"requests": [], "status": "failed", "http_requests": 1})
+                self.assertEqual(len(self.requests), 1)
+
     def test_switch_scope_and_budget_validation(self):
         settings = self.config["investigation"]["differential"]
         settings["enabled"] = "true"
-        self.assertEqual(self.collect(), [])
+        self.assertEqual(self.collect(collect_request_batch),
+                         {"requests": [], "status": "unavailable", "http_requests": 0})
         settings["enabled"] = True
         settings["max_traces"] = MAX_HTTP_REQUESTS
-        self.assertEqual(self.collect(), [])
+        self.assertEqual(self.collect(collect_request_batch),
+                         {"requests": [], "status": "invalid_config", "http_requests": 0})
         settings["max_traces"] = 4
         self.assertEqual(self.collect(services=["db"]), [])
+        self.assertEqual(self.requests, [])
+
+    def test_missing_endpoint_and_invalid_latency_threshold(self):
+        with patch.dict(os.environ, {"RCA_DEEP_TEMPO_URL": ""}):
+            self.assertEqual(self.collect(collect_request_batch),
+                             {"requests": [], "status": "unavailable", "http_requests": 0})
+        for value in (True, -1, "250", float("nan"), float("inf")):
+            with self.subTest(threshold=value):
+                self.config["investigation"]["differential"]["latency_threshold_ms"] = value
+                self.assertEqual(self.collect(collect_request_batch),
+                                 {"requests": [], "status": "invalid_config", "http_requests": 0})
         self.assertEqual(self.requests, [])
 
     def test_maximum_http_request_count(self):
@@ -193,7 +287,8 @@ class RequestSamplesTests(unittest.TestCase):
             self.candidates[outcome] = [
                 f"{key:032x}" for key in range(offset, offset + settings["max_traces"] // 2)
             ]
-        self.assertEqual(self.collect(), [])
+        self.assertEqual(self.collect(collect_request_batch),
+                         {"requests": [], "status": "insufficient", "http_requests": MAX_HTTP_REQUESTS})
         self.assertEqual(len(self.requests), MAX_HTTP_REQUESTS)
 
     def test_failed_provider_reads_return_no_partial_samples(self):
@@ -201,5 +296,6 @@ class RequestSamplesTests(unittest.TestCase):
             with self.subTest(invalid_type=type(invalid)):
                 self.requests.clear()
                 self.traces[self.passed] = invalid
-                self.assertEqual(self.collect(), [])
+                self.assertEqual(self.collect(collect_request_batch),
+                                 {"requests": [], "status": "failed", "http_requests": 4})
                 self.assertEqual(len(self.requests), 4)
