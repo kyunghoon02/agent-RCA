@@ -1,6 +1,7 @@
 CREATE TABLE investigation_queue (
     incident_id TEXT PRIMARY KEY REFERENCES incidents (incident_id) ON DELETE CASCADE,
     report_id TEXT NOT NULL REFERENCES rca_reports (report_id) ON DELETE CASCADE,
+    incident_snapshot JSONB,
     service_scope TEXT[] NOT NULL,
     priority SMALLINT NOT NULL,
     status TEXT NOT NULL DEFAULT 'queued'

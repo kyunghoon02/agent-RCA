@@ -15,7 +15,8 @@ class InvestigationOutbox:
 
     def deliver_batch(self) -> None:
         # The queue uses a separate connection. Keep each marker until its
-        # queue write commits. Retrying after an ambiguous result is idempotent.
+        # queue write commits and copies the snapshot. Retrying after an
+        # ambiguous result is idempotent.
         with _connection(self._connect) as connection:
             with connection.cursor() as cursor:
                 cursor.execute(

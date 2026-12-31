@@ -842,9 +842,9 @@ class PostgreSQLIncidentRepository:
                 )
                 if cursor.fetchone() is not None:
                     if self._investigation_outbox and candidate.get("sli_assessment"):
-                        # The report commit is the follow-up's input boundary.
-                        # Its snapshot also works if the producer dies before
-                        # the separate Incident status transition commits.
+                        # Capture the worker input in the report transaction.
+                        # The queue retains this snapshot through relay
+                        # acknowledgement and retries.
                         snapshot = {
                             **incident,
                             "status": "REPORTED",
