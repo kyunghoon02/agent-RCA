@@ -139,7 +139,7 @@ def _log_sample(kind: str, alias: str, line: dict, timestamp: int) -> _Fields:
 class _Batch:
     def __init__(
         self, scope: dict[str, str], tenant: str, entries: dict[str, dict[str, str]],
-        urls: dict[str, str], start: datetime, end: datetime, detail_sink: _DetailSink | None,
+        urls: dict[str, str], start: datetime, end: datetime, detail_sink: _DetailSink | None = None,
     ) -> None:
         self.scope = scope
         self.resources = {attribute: scope[key] for key, attribute in _RESOURCES.items()}
