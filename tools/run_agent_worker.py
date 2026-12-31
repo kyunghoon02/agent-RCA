@@ -338,14 +338,12 @@ class AgentWorker:
         *,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
         investigation: Callable[[Mapping[str, Any], Mapping[str, Any]], None] | None = None,
-        enqueue_investigation: Callable[[dict, dict], bool] | None = None,
     ) -> None:
         self._config = config
         self._work = work_repository
         self._agent = agent_service
         self._clock = clock
         self._investigation = investigation
-        self._enqueue_investigation = enqueue_investigation
         self._next_claim_at: datetime | None = None
         self._consecutive_failures = 0
         self._circuit_open_until: datetime | None = None
@@ -520,19 +518,11 @@ class AgentWorker:
             if related is not None
             else {}
         )
-        follow_up = self._investigation if run.report.get("sli_assessment") else None
-        if self._enqueue_investigation is not None and run.report.get("sli_assessment"):
-            try:
-                # False means this Incident already has a durable queue row.
-                self._enqueue_investigation(dict(run.incident), dict(run.report))
-                follow_up = None
-            except Exception as error:
-                logger.warning(
-                    "Investigation enqueue failed for %s (%s); running inline",
-                    claim.incident_id, type(error).__name__,
-                )
-                self._run_investigation(follow_up, run, claim.incident_id)
-                follow_up = None
+        follow_up = (
+            self._investigation
+            if not self._config.investigation_async and run.report.get("sli_assessment")
+            else None
+        )
         try:
             self._work.complete(
                 claim,
@@ -855,7 +845,9 @@ def build_worker(
     # The worker polls every few seconds; keep one connection across polls.
     connection_factory = ReusableConnectionFactory(connect)
     atexit.register(connection_factory.close)
-    incident_repository = PostgreSQLIncidentRepository(connection_factory)
+    incident_repository = PostgreSQLIncidentRepository(
+        connection_factory, investigation_outbox=config.investigation_async
+    )
     work_repository = PostgreSQLIncidentAnalysisWorkRepository(connection_factory)
     service = SLIAwareRCAService(
         incident_repository,
@@ -882,18 +874,10 @@ def build_worker(
     investigation = investigation_from_environment(
         os.environ, _postgres_connection_factory(config, statement_timeout_ms=20_000)
     )
-    enqueue_investigation = None
-    if config.investigation_async:
-        if investigation is None:
-            raise ValueError("Async investigation requires ACTIVE_INVESTIGATION_CONFIG and PROMETHEUS_URL")
-        from incident_platform.investigation_queue import InvestigationQueue
-
-        enqueue_investigation = InvestigationQueue(
-            _postgres_connection_factory(config, statement_timeout_ms=5_000)
-        ).enqueue
+    if config.investigation_async and investigation is None:
+        raise ValueError("Async investigation requires ACTIVE_INVESTIGATION_CONFIG and PROMETHEUS_URL")
     return AgentWorker(
         config, work_repository, service, investigation=investigation,
-        enqueue_investigation=enqueue_investigation,
     ), queue_telemetry
 
 

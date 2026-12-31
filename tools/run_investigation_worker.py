@@ -14,6 +14,7 @@ from uuid import uuid4
 
 from dotenv import load_dotenv
 
+from incident_platform.investigation_outbox import InvestigationOutbox
 from incident_platform.investigation_runtime import investigation_from_environment
 from incident_platform.postgresql import (
     ReusableConnectionFactory,
@@ -52,8 +53,13 @@ def _process_one(queue, investigate, worker_id):
     return True
 
 
-def _run(queue, investigate, worker_id, stop, poll_seconds):
+def _run(queue, investigate, worker_id, stop, poll_seconds, *, deliver_pending=None):
     while not stop.is_set():
+        if deliver_pending is not None:
+            try:
+                deliver_pending()
+            except Exception as error:
+                _emit("INVESTIGATION_OUTBOX_UNAVAILABLE", error_code=type(error).__name__)
         try:
             if _process_one(queue, investigate, worker_id):
                 continue
@@ -93,13 +99,19 @@ def main(argv=None):
                 raise ValueError("ACTIVE_INVESTIGATION_CONFIG and PROMETHEUS_URL are required")
             apply_migrations(connect)
         connections = ReusableConnectionFactory(connect)
+        outbox_connections = ReusableConnectionFactory(connect)
         try:
             queue = InvestigationQueue(connections)
             if args.stats:
                 _emit("INVESTIGATION_QUEUE_STATS", stats=queue.stats())
             else:
-                _run(queue, investigate, worker_id, stop, poll_seconds)
+                outbox = InvestigationOutbox(outbox_connections, queue.enqueue)
+                _run(
+                    queue, investigate, worker_id, stop, poll_seconds,
+                    deliver_pending=outbox.deliver_batch,
+                )
         finally:
+            outbox_connections.close()
             connections.close()
     except Exception as error:
         _emit("INVESTIGATION_WORKER_FAILED", error_code=type(error).__name__)
