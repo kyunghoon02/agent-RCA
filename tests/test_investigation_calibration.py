@@ -25,7 +25,7 @@ OBSERVATION = {"evidence_id": "pool-evidence", "subject": "connection_pool", "se
 CASE = ReviewedInvestigation(
     "i1", "prod", "cluster", "shop", "db", "real", T0,
     {"findings": [FINDING], "observations": [OBSERVATION]},
-    "db", T0 + DAY, "Pool exhausted", T0 + DAY,
+    "db", T0 + DAY, "title:Pool exhausted", T0 + DAY,
 )
 
 
@@ -112,7 +112,9 @@ class CalibrationTests(unittest.TestCase):
             self.assertIs(calibrate_finding(FINDING, current, [*samples[:-1], last], policy), FINDING)
         self.assertEqual(calibrate_finding(FINDING, current, samples, policy)["level"], "suspected")
         self.assertEqual(FINDING["level"], "confirmed")
-        correct = [replace(sample, confirmed_cause=FINDING["title"]) for sample in samples[:25]]
+        unmarked_match = replace(samples[-1], confirmed_cause=FINDING["title"])
+        self.assertIs(calibrate_finding(FINDING, current, [*samples[:-1], unmarked_match], policy), FINDING)
+        correct = [replace(sample, confirmed_cause=CASE.confirmed_cause) for sample in samples[:25]]
         self.assertIs(calibrate_finding(FINDING, current, [*correct, *samples[25:]], policy), FINDING)
 
     def test_registered_family_scoring_and_comparable_review_calibration(self):
@@ -138,14 +140,30 @@ class CalibrationTests(unittest.TestCase):
         self.assertEqual(unscorable["top1"]["n"], 0)
 
     def test_paired_title_metrics_share_review_denominator(self):
-        comparisons = {"manual": {"i1": {"input_as_of": T0.isoformat(), "result": {
-            "findings": [{**FINDING, "title": "Different title"}],
-        }}}}
-        report, = evaluate_history([CASE], comparisons)
-        paired = report["comparisons"]["manual"]
-        self.assertEqual(paired["stored"]["targets"]["confirmed_cause"]["top1"]["numerator"], 1)
-        self.assertEqual(paired["external"]["targets"]["confirmed_cause"]["top1"]["n"], 1)
-        self.assertEqual(paired["external"]["targets"]["confirmed_cause"]["top1"]["numerator"], 0)
+        unmarked = replace(CASE, incident_id="i2", confirmed_cause="Different title")
+        cases = [CASE, unmarked]
+        comparisons = {
+            method: {
+                case.incident_id: {"input_as_of": T0.isoformat(), "result": {"findings": findings}}
+                for case in cases
+            }
+            for method, findings in (
+                ("wrong", [{**FINDING, "title": "Different title"}]),
+                ("missing", []),
+            )
+        }
+        report, = evaluate_history(cases, comparisons)
+        for method, expected_coverage in (("wrong", 1), ("missing", 0)):
+            paired = report["comparisons"][method]
+            self.assertEqual(paired["incident_ids"], ["i1", "i2"])
+            for side, hits, covered in (("stored", 1, 1), ("external", 0, expected_coverage)):
+                with self.subTest(method=method, side=side):
+                    metrics = paired[side]["targets"]["confirmed_cause"]
+                    self.assertEqual(metrics["reviewed"], 2)
+                    self.assertEqual(metrics["unscorable"], 1)
+                    for metric, numerator in (("top1", hits), ("top3", hits), ("coverage", covered)):
+                        self.assertEqual(metrics[metric]["numerator"], numerator)
+                        self.assertEqual(metrics[metric]["n"], 1)
 
 
 @unittest.skipUnless(os.environ.get("POSTGRES_TEST_DSN"), "requires PostgreSQL")
@@ -175,10 +193,24 @@ class CalibrationDatabaseTests(unittest.TestCase):
             {"service": "checkout", "rank": 2},
             {"service": "db", "rank": 1, "role": "possible_origin"},
         ]}}
+        invalid_documents = {
+            "orphan": None,
+            "missing-alert": {},
+            "null-alert": {"alert": None},
+            "missing-labels": {"alert": {}},
+            "invalid-labels": {"alert": {"labels": []}},
+        }
         with connect() as db:
-            for incident, labels in (("i1", {}), ("i2", {"experiment_id": "exp"}), ("i3", {})):
-                db.execute("INSERT INTO incidents VALUES (%s,%s,'open',%s,%s,%s,%s)",
-                           (incident, incident, T0, T0, T0, Jsonb({"alert": {"labels": labels}})))
+            documents = {
+                "i1": {"alert": {"labels": {}}},
+                "i2": {"alert": {"labels": {"experiment_id": "exp"}}},
+                "i3": {"alert": {"labels": {}}},
+                **invalid_documents,
+            }
+            for incident, document in documents.items():
+                if document is not None:
+                    db.execute("INSERT INTO incidents VALUES (%s,%s,'open',%s,%s,%s,%s)",
+                               (incident, incident, T0, T0, T0, Jsonb(document)))
                 db.execute(
                     "INSERT INTO active_investigations VALUES (%s,'prod','cluster','shop',"
                     "'checkout','latency',%s,%s)", (incident, T0, Jsonb(stored_result)),
@@ -193,6 +225,17 @@ class CalibrationDatabaseTests(unittest.TestCase):
                     "INSERT INTO incident_memory_revisions VALUES ('i1',%s,%s,'operator',NULL,%s,%s)",
                     (revision, action, T0 + day * DAY, memory),
                 )
+            invalid_review = Jsonb({**memory.obj, "confirmed_cause": "title:Other"})
+            for incident in invalid_documents:
+                db.execute(
+                    "INSERT INTO incident_memories VALUES (%s,%s,1,'approved','cluster',"
+                    "'shop','checkout',%s,%s,'title','content',%s,%s)",
+                    (incident, incident, T0, T0 + DAY, "sha256:" + "b" * 64, invalid_review),
+                )
+                db.execute(
+                    "INSERT INTO incident_memory_revisions VALUES (%s,1,'RECORDED','operator',NULL,%s,%s)",
+                    (incident, T0 + DAY, invalid_review),
+                )
             db.execute("INSERT INTO context_packages VALUES ('ctx','i1',%s,'{}')", (T0,))
             db.execute("INSERT INTO rca_reports VALUES ('report','i1','ctx','done',%s,'{}','report')", (T0,))
             for revision, subject, day in ((1, "db", 1), (2, None, 3)):
@@ -206,14 +249,26 @@ class CalibrationDatabaseTests(unittest.TestCase):
         scope = HistoryScope("cluster", "shop", T0, T0 + DAY, "real",
                              environment="prod", as_of=T0 + 2 * DAY)
         cases, selection = load_history(connect, scope)
-        self.assertEqual(selection, {"truncated": False, "excluded": {"cohort_mismatch": 1}})
+        self.assertEqual(selection, {
+            "truncated": False, "excluded": {"cohort_mismatch": 1 + len(invalid_documents)},
+        })
         self.assertEqual([case.incident_id for case in cases], ["i1", "i3"])
         self.assertEqual(cases[0].confirmed_service, "db")
         self.assertEqual(cases[0].confirmed_cause, "Pool exhausted")
         self.assertIsNone(cases[1].confirmed_cause)
         metrics = evaluate_history(cases)[0]["stored"]["targets"]
         self.assertEqual(metrics["confirmed_service"]["top1"]["numerator"], 1)
-        self.assertEqual(metrics["confirmed_cause"]["top1"]["numerator"], 1)
+        self.assertEqual(metrics["confirmed_cause"]["unscorable"], 1)
+        self.assertEqual(metrics["confirmed_cause"]["top1"]["n"], 0)
+        current = replace(cases[0], recorded_at=T0 + 2 * DAY)
+        prior = [
+            replace(cases[0], incident_id=f"prior-{index}", confirmed_cause="title:Other")
+            for index in range(29)
+        ]
+        self.assertIs(
+            calibrate_finding(FINDING, current, [*prior, *cases], DowngradePolicy(enabled=True)),
+            FINDING,
+        )
         retracted, _ = load_history(connect, replace(scope, as_of=T0 + 4 * DAY))
         self.assertIsNone(retracted[0].confirmed_service)
         self.assertIsNone(retracted[0].confirmed_cause)
