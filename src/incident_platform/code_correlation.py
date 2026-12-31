@@ -6,8 +6,9 @@ import ast
 import os
 import re
 import subprocess
+import time
 from collections import Counter, defaultdict
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from .deployment_changes import MAX_WINDOW
@@ -22,33 +23,54 @@ _HUNK = re.compile(rb"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 _MAX_BLOB = 256 * 1024
 _MAX_CHANGES = 16
 _MAX_RESULTS = 32
+_MAX_LOOKBACK_SECONDS = 24 * 60 * 60
+_MAX_GIT_SECONDS = 30
+_MAX_GIT_CALLS = 128
+_MAX_FILES = 16
 
 
 def _identifier(value):
     return isinstance(value, str) and _IDENTIFIER.fullmatch(value)
 
 
-def _git(repo, *args):
-    # Keep Git in the operator-selected repository and prevent promisor fetches.
-    env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
-    env.update(GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="", GIT_TERMINAL_PROMPT="0",
-               GIT_NO_REPLACE_OBJECTS="1", GIT_LITERAL_PATHSPECS="1")
-    try:
-        result = subprocess.run(
-            ["git", "-C", str(repo), *args], capture_output=True, env=env,
-            timeout=5, check=True,
+class _GitBudget:
+    def __init__(self, repo):
+        self.repo = repo
+        self.deadline = time.monotonic() + _MAX_GIT_SECONDS
+        self.calls = 0
+        # Keep Git in the configured repository and prevent promisor fetches.
+        self.env = {key: value for key, value in os.environ.items()
+                    if not key.upper().startswith("GIT_")}
+        self.env.update(
+            GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="", GIT_TERMINAL_PROMPT="0",
+            GIT_NO_REPLACE_OBJECTS="1", GIT_LITERAL_PATHSPECS="1",
         )
-    except (OSError, subprocess.SubprocessError):
-        return None
-    return result.stdout
+
+    @property
+    def exhausted(self):
+        return self.calls >= _MAX_GIT_CALLS or time.monotonic() >= self.deadline
+
+    def __call__(self, *args):
+        remaining = self.deadline - time.monotonic()
+        if remaining <= 0 or self.calls >= _MAX_GIT_CALLS:
+            return None
+        self.calls += 1
+        try:
+            result = subprocess.run(
+                ["git", "-C", str(self.repo), *args], capture_output=True, env=self.env,
+                timeout=min(5, remaining), check=True,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
+        return result.stdout
 
 
-def _blob(repo, revision, file):
+def _blob(git, revision, file):
     spec = f"{revision}:{file}"
-    size = _git(repo, "cat-file", "-s", spec)
+    size = git("cat-file", "-s", spec)
     if size is None or not size.strip().isdigit() or int(size) > _MAX_BLOB:
         return None
-    return _git(repo, "cat-file", "blob", spec)
+    return git("cat-file", "blob", spec)
 
 
 def _function_ranges(source, file, revision, mappings):
@@ -93,19 +115,19 @@ def _function_ranges(source, file, revision, mappings):
     return ranges
 
 
-def _file_hunks(repo, before, after, file):
-    old = _blob(repo, before, file)
-    new = _blob(repo, after, file)
+def _file_hunks(git, before, after, file):
+    old = _blob(git, before, file)
+    new = _blob(git, after, file)
     # A single absent path can be an addition or deletion. Git supplies no
     # usable function attribution for that side.
     if old is None and new is None:
         return None
     # Distinguish absent paths from unreadable or oversized objects.
     for revision, source in ((before, old), (after, new)):
-        if source is None and _git(repo, "ls-tree", revision, "--", file) != b"":
+        if source is None and git("ls-tree", revision, "--", file) != b"":
             return None
-    patch = _git(
-        repo, "diff", "--no-ext-diff", "--no-textconv", "--no-renames",
+    patch = git(
+        "diff", "--no-ext-diff", "--no-textconv", "--no-renames",
         "--no-color", "--diff-algorithm=myers", "--unified=0", "--no-indent-heuristic",
         "--inter-hunk-context=0", before, after, "--", file,
     )
@@ -126,12 +148,12 @@ def _deployments(connect, scope, start, end):
     with _connection(connect) as connection, connection.cursor() as cursor:
         cursor.execute(
             """
-            (SELECT change_id, deployed_at, git_commit FROM deployment_changes
+            (SELECT change_id, deployed_at, git_commit, version FROM deployment_changes
              WHERE (cluster_id, namespace, service) = (%s, %s, %s)
                  AND deployed_at < %s AND recorded_at <= %s
              ORDER BY deployed_at DESC, change_id DESC LIMIT 2)
             UNION ALL
-            (SELECT change_id, deployed_at, git_commit FROM deployment_changes
+            (SELECT change_id, deployed_at, git_commit, version FROM deployment_changes
              WHERE (cluster_id, namespace, service) = (%s, %s, %s)
                  AND deployed_at BETWEEN %s AND %s AND recorded_at <= %s
              ORDER BY deployed_at, change_id LIMIT %s)
@@ -157,17 +179,17 @@ def _observed(observations, scope, service, start, end):
         except ContractViolation:
             continue
         if start <= at <= end:
-            rows.append((at, subject, evidence_id))
+            rows.append((at, subject, evidence_id, item.get("version")))
     return rows
 
 
-def _repository_root(repo):
-    root = _git(repo, "rev-parse", "--show-toplevel")
-    if root is None and _git(repo, "rev-parse", "--is-bare-repository") == b"true\n":
-        root = _git(repo, "rev-parse", "--absolute-git-dir")
+def _repository_root(git):
+    root = git("rev-parse", "--show-toplevel")
+    if root is None and git("rev-parse", "--is-bare-repository") == b"true\n":
+        root = git("rev-parse", "--absolute-git-dir")
     if root is not None:
         try:
-            return Path(os.fsdecode(root.rstrip(b"\r\n"))).resolve() == repo.resolve()
+            return Path(os.fsdecode(root.rstrip(b"\r\n"))).resolve() == git.repo.resolve()
         except (OSError, ValueError):
             return False
     return False
@@ -182,8 +204,8 @@ def _overlap(hunk, span):
     return None
 
 
-def _correlate_file(repo, before, after, file, mappings):
-    diff = _file_hunks(repo, before, after, file)
+def _correlate_file(git, before, after, file, mappings):
+    diff = _file_hunks(git, before, after, file)
     if diff is None:
         return
     old, new, hunks = diff
@@ -212,9 +234,19 @@ def correlate_code(
     Deployment records have no environment column. The configured environment
     must match the repository binding for this cluster/namespace/service. Callers
     must provide observations collected using the same scope when rows omit it.
+    An observation's version, when supplied, must match the active deployment.
     """
     settings = config.get("code_correlation")
     if not isinstance(settings, dict) or settings.get("enabled") is not True:
+        return []
+    lookback = settings.get("lookback_seconds", 0)
+    if type(lookback) is not int or not 0 <= lookback <= _MAX_LOOKBACK_SECONDS:
+        return []
+    # The lookback expands deployment selection only. Observations still belong
+    # to the original window and to the deployment active when they occurred.
+    try:
+        deployment_start = start - timedelta(seconds=lookback)
+    except OverflowError:
         return []
     scope = {key: config.get(key) for key in ("environment", "cluster_id", "namespace")}
     services = settings.get("services")
@@ -232,26 +264,37 @@ def correlate_code(
         return []
     rows = _observed(observations, scope, service, start, end)
     mappings = binding.get("functions")
-    if not rows or not isinstance(mappings, list) or not _repository_root(repo):
+    if not rows or not isinstance(mappings, list):
         return []
-    changes = _deployments(connect, (scope["cluster_id"], scope["namespace"], service), start, end)
-    if sum(at >= start for _, at, _ in changes) > _MAX_CHANGES:
+    git = _GitBudget(repo)
+    if not _repository_root(git):
         return []
-    timestamps = Counter(at for _, at, _ in changes)
+    changes = _deployments(
+        connect, (scope["cluster_id"], scope["namespace"], service), deployment_start, end,
+    )
+    if sum(at >= deployment_start for _, at, _, _ in changes) > _MAX_CHANGES:
+        return []
+    timestamps = Counter(at for _, at, _, _ in changes)
     results = []
-    for index, (change_id, deployed_at, after) in enumerate(changes[1:], 1):
-        previous_id, previous_at, before = changes[index - 1]
-        if (deployed_at < start or any(timestamps[at] != 1 for at in (previous_at, deployed_at))
+    files_checked = 0
+    for index, (change_id, deployed_at, after, version) in enumerate(changes[1:], 1):
+        if files_checked >= _MAX_FILES or git.exhausted:
+            break
+        previous_id, previous_at, before, _ = changes[index - 1]
+        if (deployed_at < deployment_start
+            or any(timestamps[at] != 1 for at in (previous_at, deployed_at))
             or before == after or not all(isinstance(sha, str) and _SHA.fullmatch(sha)
                                          for sha in (before, after))):
             continue
         next_at = changes[index + 1][1] if index + 1 < len(changes) else None
         by_subject = defaultdict(set)
-        for at, subject, evidence_id in rows:
-            if deployed_at <= at and (next_at is None or at < next_at):
+        for at, subject, evidence_id, observed_version in rows:
+            if (deployed_at <= at and (next_at is None or at < next_at)
+                and (observed_version is None or observed_version == version)):
                 by_subject[subject].add(evidence_id)
-        if not by_subject or any(_git(repo, "cat-file", "-t", sha) != b"commit\n"
-                                 for sha in (before, after)):
+        if not by_subject or any(
+            git("cat-file", "-t", sha) != b"commit\n" for sha in (before, after)
+        ):
             continue
         by_file = defaultdict(list)
         for item in mappings[:32]:
@@ -265,7 +308,10 @@ def correlate_code(
                 if matches:
                     by_file[file].append(dict(item, subjects=sorted(set(matches))))
         for file, entries in by_file.items():
-            for item, changed in _correlate_file(repo, before, after, file, entries):
+            if files_checked >= _MAX_FILES or git.exhausted:
+                return results
+            files_checked += 1
+            for item, changed in _correlate_file(git, before, after, file, entries):
                 subjects = item["subjects"]
                 evidence = sorted({key for subject in subjects for key in by_subject[subject]})
                 results.append({
