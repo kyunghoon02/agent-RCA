@@ -16,6 +16,7 @@ from .deployment_changes import MAX_WINDOW
 from .errors import ContractViolation
 from .evidence import parse_time
 from .postgresql import _connection
+from .runtime_metadata_adapter import enrich_runtime_metadata
 
 _IDENTIFIER = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.:/@+<>-]{0,254}")
 _PATH = re.compile(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*")
@@ -388,6 +389,8 @@ def correlate_code(
     Revision inputs are revision_change {kind, key, before, after} and
     runtime_revisions {kind: {key: revision}}. The service's revisions mapping
     allowlists each kind/key and the observation subjects that can match it.
+    A service binding may set runtime_metadata_env to the environment variable
+    holding the absolute path to a trusted local JSON metadata file.
     """
     settings = config.get("code_correlation")
     if not isinstance(settings, dict) or settings.get("enabled") is not True:
@@ -414,6 +417,7 @@ def correlate_code(
         return []
     rows = _observed(observations, scope, service, start, end)
     identity = {**scope, "service": service}
+    rows = enrich_runtime_metadata(rows, binding, identity)
     results = _revision_overlaps(rows, binding, identity)
     if len(results) == _MAX_RESULTS:
         return results

@@ -1,3 +1,4 @@
+import json
 import os
 import shutil
 import subprocess
@@ -72,6 +73,75 @@ class CodeCorrelationTest(unittest.TestCase):
     def correlate(self, *observations):
         return correlate_code(self.config, connect=self.connect, service="checkout",
                               start=self.start, end=self.end, observations=list(observations))
+
+    def test_local_metadata_enriches_only_existing_scoped_observations(self):
+        after = self.commit(
+            "def place_order():\n    for item in items:\n        query(item)\n"
+        )
+        self.cursor.fetchall.return_value[-1] = ("current", self.deployed, after, "v2")
+        self.binding["functions"][0]["operations"] = ["checkout.place"]
+        self.binding["revisions"] = [
+            {"kind": "config", "key": "checkout-mode", "subjects": ["runtime"]}
+        ]
+        self.binding["runtime_metadata_env"] = "KRCA_FIXTURE_METADATA"
+        metadata = self.repo / "runtime.json"
+        self.enterContext(patch.dict(os.environ, KRCA_FIXTURE_METADATA=str(metadata)))
+        event = self.observe("change", "change-1")
+        runtime = self.observe("runtime", "span-1", self.deployed + timedelta(seconds=1))
+        event_metadata = {
+            **self.scope, **event,
+            "revision_change": {
+                "kind": "config", "key": "checkout-mode", "before": "r1", "after": "r2",
+                "value": "private-config-sentinel",
+            },
+        }
+        runtime_metadata = {
+            **self.scope, **runtime,
+            "trace_operation": "checkout.place",
+            "stack_frame": {"file": "orders.py", "function": "place_order"},
+            "sql_call_counts": {
+                "calls": 6, "requests": 2, "baseline_calls": 2, "baseline_requests": 2,
+                "sql": "private-sql-sentinel",
+            },
+            "runtime_revisions": {"config": {"checkout-mode": "r2"}},
+        }
+        metadata.write_text(json.dumps([
+            event_metadata, runtime_metadata, dict(runtime_metadata, evidence_id="invented")
+        ]), encoding="utf-8")
+        revision, code = self.correlate(event, runtime)
+        self.assertEqual(revision["evidence_ids"], ["change-1", "span-1"])
+        self.assertEqual(code["after_sha"], after)
+        self.assertEqual(code["evidence_ids"], ["span-1"])
+        self.assertEqual(code["runtime_matches"], ["trace-operation", "stack-frame"])
+        self.assertEqual(code["hypothesis"], "n-plus-one-loop")
+        self.assertEqual(code["sql_evidence_ids"], ["span-1"])
+        self.assertNotIn("private-", repr((revision, code)))
+        self.assertNotIn("trace_operation", runtime)
+
+        for field, wrong in (
+            ("environment", "prod"), ("cluster_id", "other"), ("namespace", "other"),
+            ("service", "other"), ("subject", "other"), ("evidence_id", "other"),
+            ("at", self.end.isoformat()),
+        ):
+            with self.subTest(field=field):
+                metadata.write_text(json.dumps([
+                    event_metadata, {**runtime_metadata, field: wrong}
+                ]), encoding="utf-8")
+                self.assertEqual(self.correlate(event, runtime), [])
+
+        for payload in (
+            json.dumps([runtime_metadata, runtime_metadata]), json.dumps([{}] * 257),
+            " " * (256 * 1024 + 1), '[{"at":0,"at":1}]', "invalid",
+        ):
+            with self.subTest(payload_length=len(payload)):
+                metadata.write_text(payload, encoding="utf-8")
+                self.assertEqual(self.correlate(event, runtime), [])
+
+        metadata.write_text(json.dumps([runtime_metadata]), encoding="utf-8")
+        self.assertEqual(self.correlate(event, runtime, runtime), [])
+        self.assertEqual(self.correlate(dict(runtime, trace_operation="native.other")), [])
+        self.binding.pop("runtime_metadata_env")
+        self.assertEqual(self.correlate(event, runtime), [])
 
     def test_returns_only_changed_function_with_observed_aliases(self):
         result, = self.correlate(
