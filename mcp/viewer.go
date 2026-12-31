@@ -209,6 +209,9 @@ func (c *viewerClient) fetch(ctx context.Context, target string) (string, error)
 	if int64(len(body)) > c.maxResponseBytes {
 		return "", errors.New("Viewer API response exceeds the size limit")
 	}
+	if c.scope != nil && !uniqueJSONFields(json.NewDecoder(bytes.NewReader(body)), 0, 128, func(string, int) bool { return true }) {
+		return "", errScope
+	}
 	return normalizeJSON(body)
 }
 

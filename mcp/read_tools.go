@@ -120,7 +120,11 @@ func (scope discoveryScope) values() url.Values {
 }
 
 func (c *viewerClient) getDiscovery(ctx context.Context, path string, values url.Values, timeFields ...string) (string, error) {
-	if c.scope != nil {
+	scope := c.scope
+	service := values.Get("service")
+	if scope != nil && (values.Get("environment") != scope.environment ||
+		values.Get("cluster_id") != scope.clusterID || values.Get("namespace") != scope.namespace ||
+		(service != "" && !scope.allowsService(service))) {
 		return "", errScope
 	}
 	for _, name := range timeFields {
@@ -128,5 +132,9 @@ func (c *viewerClient) getDiscovery(ctx context.Context, path string, values url
 			return "", errors.New(name + " must be an RFC3339 timestamp")
 		}
 	}
-	return c.get(ctx, path+"?"+values.Encode())
+	document, err := c.get(ctx, path+"?"+values.Encode())
+	if err != nil || scope == nil {
+		return document, err
+	}
+	return scope.discovery(document, values, timeFields)
 }

@@ -47,6 +47,7 @@ type viewerScope struct {
 var scopedTools = []string{
 	"list_incidents", "get_incident", "get_incident_work",
 	"get_recovery_verification", "search_incident_memory",
+	"get_discovery_graph", "diff_discovery_graph",
 }
 
 func (config *remoteConfig) loadPolicy(path, legacyOrigin, legacyToken string) error {
@@ -110,7 +111,6 @@ func (config *remoteConfig) loadPolicy(path, legacyOrigin, legacyToken string) e
 				server.RemoveTools(tool)
 			}
 		}
-		server.RemoveTools("get_discovery_graph", "diff_discovery_graph")
 		digest := sha256.Sum256([]byte(grant.Token))
 		config.tokens[digest] = rate.NewLimiter(2, remoteBurst)
 		config.servers[digest] = server
@@ -155,7 +155,11 @@ func validGrantValues(values []string, maximum int, valid func(string) bool) boo
 
 // Enforce exact field names and reject duplicate keys before typed decoding.
 func uniqueJSON(decoder *json.Decoder, depth int) bool {
-	if depth > 8 {
+	return uniqueJSONFields(decoder, depth, 8, policyField)
+}
+
+func uniqueJSONFields(decoder *json.Decoder, depth, maxDepth int, allow func(string, int) bool) bool {
+	if depth > maxDepth {
 		return false
 	}
 	token, err := decoder.Token()
@@ -171,14 +175,14 @@ func uniqueJSON(decoder *json.Decoder, depth int) bool {
 				return false
 			}
 			name, ok := key.(string)
-			if !ok || !policyField(name, depth) || seen[name] || !uniqueJSON(decoder, depth+1) {
+			if !ok || !allow(name, depth) || seen[name] || !uniqueJSONFields(decoder, depth+1, maxDepth, allow) {
 				return false
 			}
 			seen[name] = true
 		}
 	case json.Delim('['):
 		for decoder.More() {
-			if !uniqueJSON(decoder, depth+1) {
+			if !uniqueJSONFields(decoder, depth+1, maxDepth, allow) {
 				return false
 			}
 		}
