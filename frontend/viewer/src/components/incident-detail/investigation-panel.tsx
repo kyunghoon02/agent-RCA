@@ -8,6 +8,7 @@ import type {
   InvestigationFinding,
   InvestigationObservation,
   InvestigationResponse,
+  InvestigationStatus,
 } from "@/lib/investigation";
 
 const groups = [
@@ -34,6 +35,57 @@ const levelPriority: Record<InvestigationFinding["level"], number> = {
 };
 const visibleFindingLimit = 3;
 
+const executionLabels: Record<InvestigationStatus["execution"], string> = {
+  completed: "조사 조회 완료",
+  partial: "일부 조회 성공",
+  failed: "조사 실패",
+  limited: "조사 범위 제한",
+  unknown: "조회 상태 미확인",
+};
+
+const assessmentLabels: Record<InvestigationStatus["assessment"], string> = {
+  anomaly_observed: "이상 관측",
+  normal_observed: "관측 지표 정상 확인",
+  insufficient_evidence: "증거 부족",
+};
+
+const reasonDetails: Record<InvestigationStatus["reasons"][number], [string, string]> = {
+  investigation_error: ["조사 결과 없음", "조사 실행 여부와 결과 저장 상태를 확인하세요."],
+  query_failure: ["조회 실패", "데이터 소스 연결과 조회 권한을 확인하세요."],
+  telemetry_missing: ["계측 누락", "장애 시간대의 지표 수집과 서비스 라벨을 확인하세요."],
+  time_budget: ["시간 한도 소진", "같은 시간 범위에서 미확인 신호를 개별 조회하세요."],
+  cost_budget: ["비용 한도 소진", "조회 비용과 남은 예산을 확인하세요."],
+  probe_budget: ["조회 횟수 한도 소진", "미확인 신호를 우선순위 순으로 조회하세요."],
+  insufficient_evidence: ["증거 부족", "장애 전후의 독립 지표와 로그를 대조하세요."],
+};
+
+function StatusSummary({ status }: { status: InvestigationStatus }) {
+  const { queries } = status;
+  return (
+    <div lang="ko" className="space-y-1 text-xs">
+      <div className="flex flex-wrap gap-2">
+        <Badge tone="outline">{executionLabels[status.execution]}</Badge>
+        <Badge tone="outline">{assessmentLabels[status.assessment]}</Badge>
+      </div>
+      <p className="text-muted-foreground">
+        {queries
+          ? `조회 성공 ${queries.success}건 · 실패 ${queries.failure}건 · 누락 ${queries.missing}건`
+          : "조회 건수 기록 없음"}
+      </p>
+      {status.reasons.length > 0 && (
+        <ul className="space-y-1 text-muted-foreground" aria-label="조사 사유와 다음 확인 방법">
+          {status.reasons.map((reason) => {
+            const details = reasonDetails[reason];
+            if (!details) return null;
+            const [label, next] = details;
+            return <li key={reason}><span className="font-medium">{label}</span>{" · "}{next}</li>;
+          })}
+        </ul>
+      )}
+    </div>
+  );
+}
+
 interface EvidenceLookup {
   observations: ReadonlyMap<string, InvestigationObservation>;
   evidenceIds: ReadonlySet<string>;
@@ -42,21 +94,24 @@ interface EvidenceLookup {
 
 export function InvestigationPanel({
   result,
+  status,
   evidenceIds,
   onFocusEvidence,
   stale,
 }: {
-  result: NonNullable<InvestigationResponse["investigation"]>;
+  result: InvestigationResponse["investigation"];
+  status?: InvestigationStatus;
   evidenceIds: string[];
   onFocusEvidence: (id: string) => void;
   stale: boolean;
 }) {
-  const { cross_service: crossService, code_correlations: overlaps } = result;
-  const hasOriginal = Boolean(result.selection || result.findings.length || result.observations.length);
-  if (!hasOriginal && !crossService && !overlaps?.length) return null;
+  const crossService = result?.cross_service;
+  const overlaps = result?.code_correlations;
+  const hasOriginal = result && (result.selection || result.findings.length || result.observations.length);
+  if (!status && !hasOriginal && !crossService && !overlaps?.length) return null;
 
   const lookup: EvidenceLookup = {
-    observations: new Map(result.observations.map((item) => [item.evidence_id, item])),
+    observations: new Map(result?.observations.map((item) => [item.evidence_id, item])),
     evidenceIds: new Set(evidenceIds),
     onFocusEvidence,
   };
@@ -77,9 +132,10 @@ export function InvestigationPanel({
             </p>
           )}
         </div>
+        {status && <StatusSummary status={status} />}
         {crossService && <ServiceReassessment result={crossService} />}
         {overlaps && <CodeOverlaps overlaps={overlaps} lookup={lookup} />}
-        {hasOriginal && (crossService ? (
+        {result && Boolean(hasOriginal) && (crossService ? (
           <details className="text-xs">
             <summary className="cursor-pointer font-medium">Original investigation evidence</summary>
             <div className="mt-2 space-y-3">
@@ -182,7 +238,7 @@ function ServiceReassessment({ result }: { result: CrossServiceInvestigation }) 
         </div>
       )}
       <ul className="space-y-2">
-        {services.map(({ service, rank, original_rank, onset, role, findings, observations, code_correlations }) => {
+        {services.map(({ service, rank, original_rank, onset, role, findings, observations, code_correlations, status }) => {
           const tied = rank !== null && (rankCounts.get(rank) ?? 0) > 1;
           const lookup: EvidenceLookup = {
             observations: new Map(observations.map((item) => [item.evidence_id, item])),
@@ -204,6 +260,7 @@ function ServiceReassessment({ result }: { result: CrossServiceInvestigation }) 
                   {onset && <span>Onset {formatTimestamp(onset)}</span>}
                 </p>
               )}
+              {status && <StatusSummary status={status} />}
               <CodeOverlaps overlaps={code_correlations} lookup={lookup} />
               {(findings.length > 0 || observations.length > 0) && (
                 <details>

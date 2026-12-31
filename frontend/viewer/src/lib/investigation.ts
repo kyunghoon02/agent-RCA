@@ -30,6 +30,16 @@ export interface CodeOverlap {
   evidence_ids: string[];
 }
 
+export interface InvestigationStatus {
+  execution: "partial" | "failed" | "limited" | "completed" | "unknown";
+  assessment: "anomaly_observed" | "normal_observed" | "insufficient_evidence";
+  queries: { success: number; failure: number; missing: number } | null;
+  reasons: (
+    "investigation_error" | "query_failure" | "telemetry_missing" |
+    "time_budget" | "cost_budget" | "probe_budget" | "insufficient_evidence"
+  )[];
+}
+
 export interface CrossServiceInvestigation {
   services: {
     service: string;
@@ -37,6 +47,7 @@ export interface CrossServiceInvestigation {
     rank: number | null;
     onset: string | null;
     role: string;
+    status?: InvestigationStatus;
     findings: InvestigationFinding[];
     observations: InvestigationObservation[];
     code_correlations: CodeOverlap[];
@@ -46,6 +57,7 @@ export interface CrossServiceInvestigation {
 
 export interface InvestigationResponse {
   incident_id: string;
+  status?: InvestigationStatus;
   investigation: {
     findings: InvestigationFinding[];
     observations: InvestigationObservation[];

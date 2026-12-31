@@ -6,6 +6,8 @@ from datetime import datetime
 from math import isfinite
 from typing import Any
 
+from .investigation_status import aggregate_status, investigation_status, probe_summary
+
 
 _LEVELS = (
     "confirmed", "highly_likely", "likely", "suspected", "unknown", "rejected",
@@ -129,6 +131,9 @@ def _cross_service(result: Mapping) -> dict | None:
             for field in ("support_ids", "counter_ids"):
                 finding[field] = [key for key in finding[field] if key in ids]
         onset = row.get("onset")
+        summary = row.get("probe_summary")
+        if not isinstance(summary, Mapping):
+            summary = probe_summary(row, "DEGRADED" if isinstance(onset, (str, datetime)) and onset else None)
         services[service] = {
             "service": service,
             "original_rank": _rank(row.get("original_rank")),
@@ -137,6 +142,7 @@ def _cross_service(result: Mapping) -> dict | None:
             "role": _text(row.get("role")),
             **evidence,
             "code_correlations": _code_overlaps(row, service, ids),
+            "status": investigation_status(summary, evidence),
         }
     if not services:
         return None
@@ -150,6 +156,7 @@ def _cross_service(result: Mapping) -> dict | None:
 
 def investigation_payload(incident_id: str, result: dict | None) -> dict:
     investigation = None
+    status = None
     if result is not None:
         investigation = _evidence(result)
         selection = result.get("selection")
@@ -179,9 +186,20 @@ def investigation_payload(incident_id: str, result: dict | None) -> dict:
             projected = _cross_service(cross_service)
             if projected:
                 investigation["cross_service"] = projected
+                status = aggregate_status([row["status"] for row in projected["services"]])
+
+        if status is None and ("steps" in result or "stop_reason" in result):
+            scoped_evidence = {
+                **investigation,
+                "observations": [row for row in observations if row["evidence_id"] in ids],
+            }
+            status = investigation_status(probe_summary(result), scoped_evidence)
+    else:
+        status = investigation_status(probe_summary(None), {"findings": [], "observations": []})
 
     return {
         "schema_version": "1.0.0",
         "incident_id": incident_id,
         "investigation": investigation,
+        **({"status": status} if status is not None else {}),
     }
