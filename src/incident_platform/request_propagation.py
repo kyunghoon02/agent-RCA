@@ -258,8 +258,9 @@ def analyze_requests(errors, latency, comparisons, minimum, threshold):
     """Aggregate per-route hypotheses without emitting request identities or routes."""
     error_routes = [(control, affected) for control, affected in errors.values()
                     if min(len(control), len(affected)) >= minimum]
-    latency_routes = [(control, affected) for control, affected in latency.values()
-                      if min(len(control), len(affected)) >= minimum]
+    eligible_latency = [(route, control, affected) for route, (control, affected) in latency.items()
+                        if min(len(control), len(affected)) >= minimum]
+    latency_routes = [(control, affected) for _, control, affected in eligible_latency]
     errors_by_service = {
         service: _combine([_error_route(control, affected, service, minimum)
                            for control, affected in error_routes])
@@ -274,8 +275,11 @@ def analyze_requests(errors, latency, comparisons, minimum, threshold):
             error = _result("possible_common_dependency", upstream=sorted(callers[service]))
         elif error["status"] == "possible_relay" and not _ends_at_origin(service, errors_by_service):
             error = _result("ambiguous")
-        estimates = [_counterfactual_route(control, affected, service, minimum, threshold)
-                     for control, affected in latency_routes]
+        estimates = [
+            _counterfactual_route(control, affected, service, minimum,
+                                  threshold[route] if isinstance(threshold, dict) else threshold)
+            for route, control, affected in eligible_latency
+        ]
         cache_misses = [_cache_route(control, affected, service, minimum)
                         for control, affected in latency_routes]
         latency_status = (

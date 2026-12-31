@@ -121,12 +121,15 @@ def _compare_routes(routes, service, min_samples, signal_metric):
     }
 
 
-def compare_requests(requests, *, services, latency_threshold_ms=None, min_samples=5):
+def compare_requests(requests, *, services, latency_threshold_ms=None, min_samples=5,
+                     route_baselines=None):
     """Return {service: {"error": comparison, "latency": comparison}}.
 
     Error cohorts compare errors against OK requests, irrespective of duration.
     Latency cohorts compare OK requests at/above the threshold against faster OK
-    requests with known duration. With no threshold the latency cohort is empty.
+    requests with known duration. Resolved per-route historical cutoffs override
+    the fixed cutoff for the primary comparison. When used, the fixed cutoff is
+    also reported separately as latency_slo.
     Requests require a nonblank route, a known outcome and a list of spans.
     Route labels and input rows are omitted. Route summaries follow first
     occurrence order within each cohort, including unmatched routes.
@@ -159,6 +162,9 @@ def compare_requests(requests, *, services, latency_threshold_ms=None, min_sampl
     latency_routes = defaultdict(lambda: ([], []))
     error_trees = defaultdict(lambda: ([], []))
     latency_trees = defaultdict(lambda: ([], []))
+    slo_routes = defaultdict(lambda: ([], []))
+    cutoffs = {}
+    historical_routes = set()
     for request in requests:
         if not isinstance(request, Mapping):
             continue
@@ -175,9 +181,20 @@ def compare_requests(requests, *, services, latency_threshold_ms=None, min_sampl
         error_routes[route][outcome == "error"].append(samples)
         error_trees[route][outcome == "error"].append(tree)
         duration = request.get("duration_ms")
-        if outcome == "ok" and latency_threshold_ms is not None and _number(duration):
-            latency_routes[route][duration >= latency_threshold_ms].append(samples)
-            latency_trees[route][duration >= latency_threshold_ms].append(tree)
+        if outcome != "ok" or not _number(duration):
+            continue
+        baseline = (route_baselines or {}).get(route)
+        historical_cutoff = baseline.get("latency_threshold_ms") if isinstance(baseline, Mapping) else None
+        cutoff = latency_threshold_ms
+        if _number(historical_cutoff) and historical_cutoff > 0:
+            cutoff = historical_cutoff
+            historical_routes.add(route)
+        if cutoff is not None:
+            cutoffs[route] = cutoff
+            latency_routes[route][duration >= cutoff].append(samples)
+            latency_trees[route][duration >= cutoff].append(tree)
+        if route_baselines and latency_threshold_ms is not None:
+            slo_routes[route][duration >= latency_threshold_ms].append(samples)
 
     comparisons = {
         service: {
@@ -186,8 +203,19 @@ def compare_requests(requests, *, services, latency_threshold_ms=None, min_sampl
         }
         for service in allowed
     }
+    if historical_routes:
+        for service, comparison in comparisons.items():
+            for route, summary in zip(latency_routes, comparison["latency"]["routes"]):
+                summary["latency_threshold_ms"] = cutoffs[route]
+                summary["threshold_source"] = "historical" if route in historical_routes else "fixed"
+            if latency_threshold_ms is not None:
+                comparison["latency_slo"] = {
+                    "latency_threshold_ms": latency_threshold_ms,
+                    **_compare_routes(slo_routes, service, min_samples, "self_ms"),
+                }
     for service, propagation in analyze_requests(
-        error_trees, latency_trees, comparisons, min_samples, latency_threshold_ms,
+        error_trees, latency_trees, comparisons, min_samples,
+        cutoffs if historical_routes else latency_threshold_ms,
     ).items():
         comparisons[service]["propagation"] = propagation
     return comparisons
