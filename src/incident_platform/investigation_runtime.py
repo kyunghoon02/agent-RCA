@@ -3,10 +3,60 @@
 from __future__ import annotations
 
 import json
+import logging
+from inspect import Parameter, signature
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
 from .evidence import parse_time
+
+_LOGGER = logging.getLogger(__name__)
+
+
+def _ranked_service(assessment, localization, scope, services) -> str | None:
+    leaders = assessment.get("leading_services")
+    if (
+        assessment.get("outcome") != "ASSOCIATED_HOP"
+        or not isinstance(leaders, list)
+        or len(leaders) != 1
+        or not isinstance(leaders[0], str)
+        or leaders[0] not in services
+        or any(assessment.get(key) != scope[key] for key in ("cluster_id", "namespace"))
+    ):
+        return None
+    leader = leaders[0]
+    if localization is None:
+        return leader
+    if (
+        not isinstance(localization, Mapping)
+        or localization.get("method") != "sli-association"
+        or localization.get("status") != "TOP_N_READY"
+        or localization.get("alerting_api") != assessment["entrypoint"]
+    ):
+        return None
+    candidates = localization.get("candidates")
+    if not isinstance(candidates, list) or any(not isinstance(item, Mapping) for item in candidates):
+        return None
+    first = [item for item in candidates if item.get("rank") == 1]
+    api = first[0].get("api") if len(first) == 1 else None
+    if not isinstance(api, Mapping) or api.get("service") != leader:
+        return None
+    entity = first[0].get("entity")
+    if entity is not None and (
+        not isinstance(entity, Mapping)
+        or entity.get("name") != leader
+        or any(entity.get(key, value) != value for key, value in scope.items())
+    ):
+        return None
+    return leader
+
+
+def _optional_lookup(lookup, default, /, *args, **kwargs):
+    try:
+        return lookup(*args, **kwargs)
+    except Exception:
+        _LOGGER.warning("Investigation hints unavailable", exc_info=True)
+        return default
 
 
 def investigation_from_environment(
@@ -45,6 +95,7 @@ def _investigate(
     probe_factory: Callable | None = None,
     investigator: Callable | None = None,
     planner_factory: Callable | None = None,
+    signal_hint_factory: Callable | None = None,
 ) -> None:
     assessment = report.get("sli_assessment")
     if not assessment or incident["status"] != "REPORTED":
@@ -52,9 +103,12 @@ def _investigate(
     labels = incident["alert"]["labels"]
     source = incident.get("source_entity") or {}
     scope_sources = {
-        "environment": (labels.get("environment"),),
+        "environment": (
+            labels.get("environment"), source.get("environment"), assessment.get("environment"),
+        ),
         "cluster_id": (
-            labels.get("cluster_id"), labels.get("cluster"), assessment.get("cluster_id"),
+            labels.get("cluster_id"), labels.get("cluster"), source.get("cluster_id"),
+            assessment.get("cluster_id"),
         ),
         "namespace": (
             labels.get("namespace"), source.get("namespace"), assessment.get("namespace"),
@@ -72,10 +126,21 @@ def _investigate(
             return
         scope[key] = expected
 
-    service = assessment["entrypoint"]["service"]
+    entrypoint = assessment["entrypoint"]["service"]
     symptom = assessment["sli_kind"]
-    if not isinstance(service, str) or service not in config["services"]:
+    services = config.get("services")
+    if not isinstance(entrypoint, str) or not isinstance(services, dict):
         return
+    leader = None
+    if config.get("prefer_ranked_service") is True:
+        leader = _ranked_service(assessment, report.get("fault_localization"), scope, services)
+    service = leader if leader is not None else entrypoint
+    if service not in services:
+        return
+    selection = dict(
+        service=service, entrypoint=entrypoint,
+        reason="unique_leader" if leader is not None else "entrypoint",
+    )
     if symptom not in ("failure_rate", "latency"):
         return
     window = incident["window"]
@@ -98,7 +163,10 @@ def _investigate(
     if history.get(incident_id) is not None:
         return
     identity = dict(incident_id=incident_id, service=service, symptom=symptom, **scope)
-    prior_keys = history.prior_keys(**identity, before=start)
+    prior_keys = _optional_lookup(history.prior_keys, [], **identity, before=start)
+    prior_proposals = []
+    if hasattr(history, "prior_proposals"):
+        prior_proposals = _optional_lookup(history.prior_proposals, [], **identity, before=start)
 
     if probe_factory is None:
         from .investigation_probes import build_probes
@@ -107,6 +175,13 @@ def _investigate(
     probes = probe_factory(
         config, service=service, start=start, end=end, prometheus_url=prometheus_url
     )
+    if signal_hint_factory is None:
+        from . import investigation_probes
+
+        signal_hint_factory = getattr(investigation_probes, "signal_hints", None)
+    signal_hints = {}
+    if signal_hint_factory is not None:
+        signal_hints = _optional_lookup(signal_hint_factory, {}, config, service, list(probes))
     if investigator is None:
         from .active_investigation import investigate
 
@@ -118,8 +193,13 @@ def _investigate(
 
             planner_factory = make_planner_from_environment
         planner = planner_factory()
+    # Older investigators still accept the original runtime arguments.
+    parameters = signature(investigator).parameters
+    accepts_kwargs = any(param.kind == Parameter.VAR_KEYWORD for param in parameters.values())
+    hints = dict(signal_hints=signal_hints, prior_proposals=prior_proposals)
     result = investigator(
         service=service, start=start, end=end, probes=probes,
         prior_keys=prior_keys, planner=planner,
+        **{key: value for key, value in hints.items() if accepts_kwargs or key in parameters},
     )
-    history.save(**identity, result=result)
+    history.save(**identity, result={**result, "selection": selection})

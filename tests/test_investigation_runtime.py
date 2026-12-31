@@ -37,7 +37,9 @@ class InvestigationRuntimeTests(unittest.TestCase):
         self.history = Mock()
         self.history.get.return_value = None
         self.history.prior_keys.return_value = ["prior"]
+        self.history.prior_proposals.return_value = [{"proposal": "reviewed"}]
         self.probes = Mock(return_value={"probe": object()})
+        self.signal_hints = Mock(return_value={"probe": {"signal": "latency"}})
         self.investigator = Mock(return_value={"outcome": "unresolved"})
         self.planner = Mock()
 
@@ -47,6 +49,7 @@ class InvestigationRuntimeTests(unittest.TestCase):
             Mock(), model_enabled, history_factory=Mock(return_value=self.history),
             probe_factory=self.probes, investigator=self.investigator,
             planner_factory=self.planner,
+            signal_hint_factory=self.signal_hints,
         )
 
     def test_investigation_uses_utc_window_and_exact_history_scope(self):
@@ -55,16 +58,88 @@ class InvestigationRuntimeTests(unittest.TestCase):
         end = datetime(2026, 8, 25, 3, 15, tzinfo=timezone.utc)
         identity = dict(self.scope, incident_id="inc-test", service="checkout", symptom="latency")
         self.history.prior_keys.assert_called_once_with(**identity, before=start)
+        self.history.prior_proposals.assert_called_once_with(**identity, before=start)
         self.probes.assert_called_once_with(
             self.config, service="checkout", start=start, end=end,
             prometheus_url="http://prometheus:9090",
         )
         self.investigator.assert_called_once_with(
             service="checkout", start=start, end=end, probes=self.probes.return_value,
-            prior_keys=["prior"], planner=None,
+            prior_keys=["prior"], planner=None, signal_hints=self.signal_hints.return_value,
+            prior_proposals=self.history.prior_proposals.return_value,
         )
+        self.signal_hints.assert_called_once_with(self.config, "checkout", ["probe"])
         self.planner.assert_not_called()
-        self.history.save.assert_called_once_with(**identity, result=self.investigator.return_value)
+        self.history.save.assert_called_once_with(
+            **identity, result={
+                "outcome": "unresolved",
+                "selection": dict(service="checkout", entrypoint="checkout", reason="entrypoint"),
+            },
+        )
+
+    def ranked_report(self):
+        from incident_platform.fault_localization import association_localization
+
+        assessment = self.report["sli_assessment"]
+        assessment["entrypoint"]["operation"] = "POST /checkout"
+        assessment.update(outcome="ASSOCIATED_HOP", leading_services=["payments"], hops=[{
+            "service": "payments", "operation": "POST /charge", "status": "ASSOCIATED",
+            "correlation": 0.9, "path": [assessment["entrypoint"]], "evidence_ids": ["ev-1"],
+        }])
+        self.report["fault_localization"] = association_localization(
+            assessment, {"state_paths": [], "source_entity": {}},
+        )
+        self.config["prefer_ranked_service"] = True
+        self.config["services"]["payments"] = []
+        return assessment, self.report["fault_localization"]
+
+    def test_unique_ranked_service_uses_its_own_probes_and_history(self):
+        self.ranked_report()
+        self.run_investigation()
+        self.assertEqual(self.probes.call_args.kwargs["service"], "payments")
+        self.assertEqual(self.history.prior_keys.call_args.kwargs["service"], "payments")
+        self.assertEqual(self.history.prior_proposals.call_args.kwargs["service"], "payments")
+        self.assertEqual(self.history.save.call_args.kwargs["service"], "payments")
+        self.assertEqual(self.history.save.call_args.kwargs["result"]["selection"], {
+            "service": "payments", "entrypoint": "checkout", "reason": "unique_leader",
+        })
+        self.investigator.assert_called_once()
+
+    def test_ranking_falls_back_for_ineligible_or_conflicting_leaders(self):
+        for case in ("disabled", "tie", "unconfigured", "insufficient", "scope", "report_tie"):
+            with self.subTest(case=case):
+                assessment, localization = self.ranked_report()
+                if case == "disabled":
+                    del self.config["prefer_ranked_service"]
+                elif case == "tie":
+                    assessment.update(outcome="TIED_HOPS", leading_services=["payments", "other"])
+                elif case == "unconfigured":
+                    del self.config["services"]["payments"]
+                elif case == "insufficient":
+                    assessment["outcome"] = "INSUFFICIENT_TELEMETRY"
+                elif case == "scope":
+                    localization["candidates"][0]["entity"] = {
+                        "cluster_id": "west", "name": "payments", "namespace": "shop",
+                    }
+                elif case == "report_tie":
+                    localization["candidates"].append({"rank": 1, "api": {"service": "other"}})
+                self.run_investigation()
+                self.assertEqual(self.history.save.call_args.kwargs["result"]["selection"], {
+                    "service": "checkout", "entrypoint": "checkout", "reason": "entrypoint",
+                })
+
+    def test_optional_lookup_failures_leave_probes_available(self):
+        self.history.prior_keys.side_effect = OSError("unavailable")
+        self.history.prior_proposals.side_effect = OSError("unavailable")
+        self.signal_hints.side_effect = ValueError("unavailable")
+        with self.assertLogs("incident_platform.investigation_runtime", level="WARNING"):
+            self.run_investigation()
+        call = self.investigator.call_args.kwargs
+        self.assertEqual(call["prior_keys"], [])
+        self.assertEqual(call["prior_proposals"], [])
+        self.assertEqual(call["signal_hints"], {})
+        self.assertIs(call["probes"], self.probes.return_value)
+        self.history.save.assert_called_once()
 
     def test_conflicting_scopes_skip_even_when_single_scope_is_set(self):
         self.config["single_scope"] = True
