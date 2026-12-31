@@ -8,7 +8,7 @@ import os
 import unittest
 import uuid
 from contextlib import redirect_stdout
-from datetime import datetime, timedelta, timezone
+from datetime import timedelta
 from pathlib import Path
 from unittest.mock import patch
 
@@ -99,11 +99,15 @@ class RecoveryAdviceTests(unittest.TestCase):
         while result := verifier.process_one():
             self.assertNotEqual(result["status"], "FAILED", result)
 
+    def target_cutoff(self):
+        # PostgreSQL timestamps the review revisions. Use its clock and advance
+        # to the next whole second because Alertmanager stores whole seconds.
+        with self.connect() as connection:
+            now = connection.execute("SELECT clock_timestamp()").fetchone()[0]
+        return now.replace(microsecond=0) + timedelta(seconds=1)
+
     def target(self):
-        # Alertmanager stores whole seconds. Give the cutoff time to clear the
-        # insertion time of the real review-revision rows in these fixtures.
-        now = datetime.now(timezone.utc)
-        return self.incident(fired=now.replace(microsecond=0) + timedelta(seconds=1))
+        return self.incident(fired=self.target_cutoff())
 
     def test_ranks_observed_outcomes_and_defers_thin_samples(self):
         historical = [self.historical("Restart storefront") for _ in range(2)]
@@ -143,33 +147,30 @@ class RecoveryAdviceTests(unittest.TestCase):
         retired, _ = self.historical("retired-review")
         self.memory.retract(retired, expected_revision=1, actor="operator", reason="retired")
         _, action = self.historical("retracted-action")
-        self.actions.retract(
-            action, actor="operator", reason="incorrect", now=datetime.now(timezone.utc)
-        )
         future_review, _ = self.historical("future-review")
         future_record, visible_action = self.historical("visible")
-        self.record(
-            future_record,
-            "future-action",
-            recorded_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+        cutoff = self.target_cutoff()
+        future = cutoff + timedelta(minutes=5)
+        self.actions.retract(
+            action, actor="operator", reason="incorrect", now=cutoff
         )
+        self.record(future_record, "future-action", recorded_at=future)
         self.verify(outage(FIRED_AT + timedelta(minutes=20)))
-        now = datetime.now(timezone.utc)
         with self.connect() as connection:
             connection.execute(
                 "UPDATE incident_memory_revisions SET changed_at = %s WHERE incident_id = %s",
-                (now + timedelta(minutes=5), future_review),
+                (future, future_review),
             )
             connection.execute(
                 "UPDATE recovery_verifications SET completed_at = %s "
                 "WHERE action_id = %s",
-                (now + timedelta(minutes=5), visible_action),
+                (future, visible_action),
             )
             connection.execute(
                 "UPDATE recovery_checks SET checked_at = %s WHERE action_id = %s",
-                (now + timedelta(minutes=5), visible_action),
+                (future, visible_action),
             )
-        result = recommend_recovery(self.connect, self.target())
+        result = recommend_recovery(self.connect, self.incident(fired=cutoff))
         self.assertEqual(result["status"], "DEFERRED")
         self.assertEqual(result["reason"], "INSUFFICIENT_OBSERVED_INCIDENTS")
         self.assertEqual([action["description"] for action in result["actions"]], ["visible"])
