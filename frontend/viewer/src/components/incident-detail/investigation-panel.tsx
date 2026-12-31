@@ -3,6 +3,8 @@ import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { formatTimestamp } from "@/lib/format";
 import type {
+  CodeOverlap,
+  CrossServiceInvestigation,
   InvestigationFinding,
   InvestigationObservation,
   InvestigationResponse,
@@ -35,7 +37,7 @@ const visibleFindingLimit = 3;
 interface EvidenceLookup {
   observations: ReadonlyMap<string, InvestigationObservation>;
   evidenceIds: ReadonlySet<string>;
-  onFocusEvidence: (id: string) => void;
+  onFocusEvidence?: (id: string) => void;
 }
 
 export function InvestigationPanel({
@@ -49,8 +51,9 @@ export function InvestigationPanel({
   onFocusEvidence: (id: string) => void;
   stale: boolean;
 }) {
-  const { selection } = result;
-  if (!selection && !result.findings.length && !result.observations.length) return null;
+  const { cross_service: crossService, code_correlations: overlaps } = result;
+  const hasOriginal = Boolean(result.selection || result.findings.length || result.observations.length);
+  if (!hasOriginal && !crossService && !overlaps?.length) return null;
 
   const lookup: EvidenceLookup = {
     observations: new Map(result.observations.map((item) => [item.evidence_id, item])),
@@ -74,76 +77,198 @@ export function InvestigationPanel({
             </p>
           )}
         </div>
-        {selection && (
-          <dl className="space-y-1 break-words text-xs">
-            <div>
-              <dt className="inline font-medium">Service investigated</dt>{" "}
-              <dd className="inline">{selection.service}</dd>
+        {crossService && <ServiceReassessment result={crossService} />}
+        {overlaps && <CodeOverlaps overlaps={overlaps} lookup={lookup} />}
+        {hasOriginal && (crossService ? (
+          <details className="text-xs">
+            <summary className="cursor-pointer font-medium">Original investigation evidence</summary>
+            <div className="mt-2 space-y-3">
+              <OriginalInvestigation result={result} lookup={lookup} />
             </div>
-            <div>
-              <dt className="inline font-medium">Alert entry point</dt>{" "}
-              <dd className="inline">{selection.entrypoint}</dd>
-            </div>
-            <div>
-              <dt className="inline font-medium">Selection reason</dt>{" "}
-              <dd className="inline">
-                {selection.reason === "unique_leader"
-                  ? "Only service ranked first during initial triage."
-                  : "Investigation used the alert entry point."}
-              </dd>
-            </div>
-          </dl>
-        )}
-        {groups.map(({ role, label }) => {
-          const findings = result.findings
-            .filter((finding) => finding.role === role)
-            .sort((a, b) => levelPriority[a.level] - levelPriority[b.level]);
-          if (!findings.length) return null;
+          </details>
+        ) : <OriginalInvestigation result={result} lookup={lookup} />)}
+      </Card>
+    </section>
+  );
+}
 
-          const visible = findings
-            .slice(0, visibleFindingLimit)
-            .filter(({ level }) => level !== "unknown" && level !== "rejected");
-          const remaining = findings.slice(visible.length);
+function OriginalInvestigation({ result, lookup }: {
+  result: NonNullable<InvestigationResponse["investigation"]>;
+  lookup: EvidenceLookup;
+}) {
+  const { selection } = result;
+  return (
+    <>
+      {selection && (
+        <dl className="space-y-1 break-words text-xs">
+          <div>
+            <dt className="inline font-medium">Service investigated</dt>{" "}
+            <dd className="inline">{selection.service}</dd>
+          </div>
+          <div>
+            <dt className="inline font-medium">Alert entry point</dt>{" "}
+            <dd className="inline">{selection.entrypoint}</dd>
+          </div>
+          <div>
+            <dt className="inline font-medium">Selection reason</dt>{" "}
+            <dd className="inline">
+              {selection.reason === "unique_leader"
+                ? "Only service ranked first during initial triage."
+                : "Investigation used the alert entry point."}
+            </dd>
+          </div>
+        </dl>
+      )}
+      {groups.map(({ role, label }) => {
+        const findings = result.findings
+          .filter((finding) => finding.role === role)
+          .sort((a, b) => levelPriority[a.level] - levelPriority[b.level]);
+        if (!findings.length) return null;
+
+        const visible = findings
+          .slice(0, visibleFindingLimit)
+          .filter(({ level }) => level !== "unknown" && level !== "rejected");
+        const remaining = findings.slice(visible.length);
+        return (
+          <div key={role} className="space-y-2">
+            <h3 className="text-xs font-semibold">{label}</h3>
+            {visible.length > 0 ? (
+              <FindingList findings={visible} lookup={lookup} />
+            ) : (
+              <p className="text-xs text-muted-foreground">
+                All findings in this group are unknown or rejected.
+              </p>
+            )}
+            {remaining.length > 0 && (
+              <details className="text-xs">
+                <summary className="cursor-pointer font-medium">
+                  {label} ({remaining.length} more)
+                </summary>
+                <div className="mt-2">
+                  <FindingList findings={remaining} lookup={lookup} />
+                </div>
+              </details>
+            )}
+          </div>
+        );
+      })}
+      <Observations observations={result.observations} lookup={lookup} />
+    </>
+  );
+}
+
+function ServiceReassessment({ result }: { result: CrossServiceInvestigation }) {
+  const services = [...result.services].sort(
+    (left, right) => (left.rank ?? Infinity) - (right.rank ?? Infinity),
+  );
+  const rankCounts = new Map<number, number>();
+  for (const { rank } of services) {
+    if (rank !== null) rankCounts.set(rank, (rankCounts.get(rank) ?? 0) + 1);
+  }
+
+  return (
+    <div className="space-y-2 text-xs">
+      <h3 className="font-semibold">Cross-service reassessment</h3>
+      {result.relations.length > 0 && (
+        <div className="space-y-1">
+          <h4 className="font-medium">Propagation evidence</h4>
+          <ul className="space-y-1">
+            {result.relations.map(({ source, target, reason }, index) => (
+              <li key={index} className="break-words">
+                <span className="font-medium">{source} &rarr; {target}</span>{" · "}{reason}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+      <ul className="space-y-2">
+        {services.map(({ service, rank, original_rank, onset, role, findings, observations, code_correlations }) => {
+          const tied = rank !== null && (rankCounts.get(rank) ?? 0) > 1;
+          const lookup: EvidenceLookup = {
+            observations: new Map(observations.map((item) => [item.evidence_id, item])),
+            // Service-local IDs cannot be resolved against the incident evidence index.
+            evidenceIds: new Set(),
+          };
           return (
-            <div key={role} className="space-y-2">
-              <h3 className="text-xs font-semibold">{label}</h3>
-              {visible.length > 0 ? (
-                <FindingList findings={visible} lookup={lookup} />
-              ) : (
-                <p className="text-xs text-muted-foreground">
-                  All findings in this group are unknown or rejected.
+            <li key={service} className="space-y-2 rounded-md border border-border p-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="break-all font-medium">{service}</span>
+                <Badge tone="outline">
+                  {rank === null ? "Unranked" : `${tied ? "Tied rank" : "Rank"} ${rank}`}
+                </Badge>
+                {role && <span className="break-words capitalize">{role.replaceAll("_", " ")}</span>}
+              </div>
+              {(original_rank !== null || onset) && (
+                <p className="flex flex-wrap gap-x-3 text-muted-foreground">
+                  {original_rank !== null && <span>Initial rank {original_rank}</span>}
+                  {onset && <span>Onset {formatTimestamp(onset)}</span>}
                 </p>
               )}
-              {remaining.length > 0 && (
-                <details className="text-xs">
-                  <summary className="cursor-pointer font-medium">
-                    {label} ({remaining.length} more)
-                  </summary>
-                  <div className="mt-2">
-                    <FindingList findings={remaining} lookup={lookup} />
+              <CodeOverlaps overlaps={code_correlations} lookup={lookup} />
+              {(findings.length > 0 || observations.length > 0) && (
+                <details>
+                  <summary className="cursor-pointer font-medium">Evidence for {service}</summary>
+                  <div className="mt-2 space-y-2">
+                    {findings.length > 0 && <FindingList findings={findings} lookup={lookup} />}
+                    <Observations observations={observations} lookup={lookup} />
                   </div>
                 </details>
               )}
-            </div>
+            </li>
           );
         })}
-        {result.observations.length > 0 && (
-          <details className="text-xs">
-            <summary className="cursor-pointer font-medium">
-              Observations ({result.observations.length})
-            </summary>
-            <ul className="mt-2 space-y-2">
-              {result.observations.map((observation, index) => (
-                <li key={index} className="rounded-md border border-border p-2">
-                  <EvidenceReference id={observation.evidence_id} lookup={lookup} />
-                  <ObservationDetails observation={observation} />
+      </ul>
+    </div>
+  );
+}
+
+function CodeOverlaps({ overlaps, lookup }: { overlaps: CodeOverlap[]; lookup: EvidenceLookup }) {
+  if (!overlaps.length) return null;
+  return (
+    <details className="text-xs">
+      <summary className="cursor-pointer font-medium">Code and observation overlaps ({overlaps.length})</summary>
+      <p className="mt-1 text-muted-foreground">These overlaps indicate correlation only.</p>
+      <ul className="mt-2 space-y-2">
+        {overlaps.map((overlap, index) => (
+          <li key={index} className="space-y-1 rounded-md border border-border p-2">
+            <p className="break-all font-mono">{overlap.file} · {overlap.function}</p>
+            <p className="break-all font-mono">Before {overlap.before_sha}</p>
+            <p className="break-all font-mono">After {overlap.after_sha}</p>
+            <ul>
+              {overlap.changed_lines.map(({ old, new: current }, spanIndex) => (
+                <li key={spanIndex}>
+                  {old && <span>Old lines {old.join("–")} </span>}
+                  {current && <span>New lines {current.join("–")}</span>}
                 </li>
               ))}
             </ul>
-          </details>
-        )}
-      </Card>
-    </section>
+            <EvidenceReferences label="Observations" ids={overlap.evidence_ids} lookup={lookup} />
+          </li>
+        ))}
+      </ul>
+    </details>
+  );
+}
+
+function Observations({ observations, lookup }: {
+  observations: InvestigationObservation[];
+  lookup: EvidenceLookup;
+}) {
+  if (!observations.length) return null;
+  return (
+    <details className="text-xs">
+      <summary className="cursor-pointer font-medium">
+        Observations ({observations.length})
+      </summary>
+      <ul className="mt-2 space-y-2">
+        {observations.map((observation, index) => (
+          <li key={index} className="rounded-md border border-border p-2">
+            <EvidenceReference id={observation.evidence_id} lookup={lookup} />
+            <ObservationDetails observation={observation} />
+          </li>
+        ))}
+      </ul>
+    </details>
   );
 }
 
@@ -216,11 +341,11 @@ function EvidenceReferences({
 }
 
 function EvidenceReference({ id, lookup }: { id: string; lookup: EvidenceLookup }) {
-  return lookup.evidenceIds.has(id) ? (
+  return lookup.onFocusEvidence && lookup.evidenceIds.has(id) ? (
     <Button
       variant="link"
       className="h-auto max-w-full whitespace-normal break-all p-0 text-left font-mono text-xs"
-      onClick={() => lookup.onFocusEvidence(id)}
+      onClick={() => lookup.onFocusEvidence?.(id)}
     >
       {id}
     </Button>
