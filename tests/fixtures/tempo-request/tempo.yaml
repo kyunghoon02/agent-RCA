@@ -1,0 +1,20 @@
+multitenancy_enabled: true
+server:
+  http_listen_port: 3200
+distributor:
+  receivers:
+    otlp:
+      protocols:
+        http:
+          endpoint: 0.0.0.0:4318
+storage:
+  trace:
+    backend: local
+    wal:
+      path: /tmp/tempo/wal
+    local:
+      path: /tmp/tempo/blocks
+ingester:
+  trace_idle_period: 1s
+  flush_check_period: 1s
+  max_block_duration: 3s
