@@ -220,3 +220,96 @@ class RerankServicesTests(unittest.TestCase):
         self.assertEqual([item["service"] for item in result], ["earlier", "one", "two", "later"])
         self.assertEqual([item["rank"] for item in result], [1, 2, 2, 4])
         self.assertEqual(result[0]["ranking"]["score"], 4)
+
+def timed(service, key, parent, start, duration, *, error=False, own=None, **extra):
+    return {
+        "service": service, "span_id": key, "parent_span_id": parent, "start_ms": start,
+        "duration_ms": duration, "error": error, "self_ms": duration if own is None else own,
+        **extra,
+    }
+
+
+class DirectionalRequestsTests(unittest.TestCase):
+    def compare(self, normal, affected, *, threshold=None, services=("api", "worker")):
+        return compare_requests([normal] * 5 + [affected] * 5, services=services,
+                                latency_threshold_ms=threshold)
+
+    def test_error_chain_demotes_relay_unless_its_onset_is_earlier(self):
+        def trace(failed):
+            return request("error" if failed else "ok",
+                           timed("api", "1", None, 0, 30, error=failed),
+                           timed("worker", "2", "1", 2, 20, error=failed))
+        evidence = self.compare(trace(False), trace(True))
+        self.assertEqual(evidence["api"]["propagation"]["error"],
+                         {"status": "possible_relay", "downstream": "worker"})
+        self.assertEqual(evidence["worker"]["propagation"]["status"], "possible_origin")
+        self.assertFalse(evidence["worker"]["propagation"]["causality_verified"])
+        self.assertEqual(rerank_services([row("api", 1), row("worker", 2)], evidence)[0]["service"],
+                         "worker")
+        self.assertEqual(rerank_services([
+            row("api", 1, onset="2026-12-31T00:00:00Z"),
+            row("worker", 2, onset="2026-12-31T00:00:30Z"),
+        ], evidence)[0]["service"], "api")
+
+    def test_shared_failed_child_under_two_distinct_callers(self):
+        def trace(failed):
+            return request("error" if failed else "ok",
+                           timed("api", "1", None, 0, 50, error=failed),
+                           timed("left", "2", "1", 1, 20, error=failed),
+                           timed("right", "3", "1", 25, 20, error=failed),
+                           timed("worker", "4", "2", 2, 10, error=failed),
+                           timed("worker", "5", "3", 26, 10, error=failed))
+        evidence = self.compare(trace(False), trace(True),
+                                services=("api", "left", "right", "worker"))
+        self.assertEqual(evidence["api"]["propagation"]["status"], "ambiguous")
+        self.assertEqual(evidence["worker"]["propagation"]["error"], {
+            "status": "possible_common_dependency", "upstream": ["left", "right"],
+        })
+
+    def test_missing_topology_or_unknown_status_never_resolves_direction(self):
+        norm = request("ok", timed("api", "1", None, 0, 30),
+                       timed("worker", "2", "1", 1, 5))
+        failed = timed("api", "1", None, 0, 30, error=True)
+        for affected, expected in (
+            (request("error", failed, timed("worker", "2", "absent", 1, 5)), "insufficient"),
+            (request("error", failed, timed("worker", "2", "1", 1, 5, error=None)), "ambiguous"),
+            ({**request("error", failed), "topology_complete": False}, "insufficient"),
+            (request("error", failed, timed("worker", "2", "1", 1, 5, error=True),
+                     timed("worker", "3", "1", 7, 5)), "ambiguous"),
+        ):
+            with self.subTest(expected=expected):
+                result = self.compare(norm, affected)["api"]
+                self.assertEqual(result["error"]["status"], "positive")
+                self.assertEqual(result["propagation"]["status"], expected)
+
+    def test_latency_bound_unions_overlapping_attempts_and_abstains_on_unmatched_counts(self):
+        normal = request("ok", timed("api", "1", None, 0, 30, own=10),
+                         timed("worker", "2", "1", 1, 20),
+                         timed("worker", "3", "1", 1, 20), duration=30)
+        slow = request("ok", timed("api", "1", None, 0, 110, own=10),
+                       timed("worker", "2", "1", 1, 100),
+                       timed("worker", "3", "1", 1, 100), duration=110)
+        evidence = self.compare(normal, slow, threshold=60)
+        estimate = evidence["worker"]["propagation"]["latency"]["routes"][0]
+        self.assertEqual(estimate["median_savings_lower_ms"], 0)
+        self.assertEqual(estimate["median_savings_upper_ms"], 80)
+        self.assertEqual(estimate["median_adjusted_duration_lower_ms"], 30)
+        self.assertEqual(estimate["median_adjusted_duration_upper_ms"], 110)
+        self.assertEqual(evidence["api"]["propagation"]["latency"]["status"], "possible_relay")
+        unmatched = {**slow, "spans": slow["spans"][:2]}
+        result = self.compare(normal, unmatched, threshold=60)["worker"]["propagation"]
+        self.assertEqual(result["latency"]["status"], "insufficient")
+
+    def test_cache_miss_uses_paired_span_labels_and_fallback_latency(self):
+        normal = request("ok", timed("api", "1", None, 0, 30, own=25),
+                         timed("worker", "2", "1", 1, 5, cache_hit=True), duration=30)
+        slow = request("ok", timed("api", "1", None, 0, 110, own=105),
+                       timed("worker", "2", "1", 1, 5, cache_hit=False), duration=110)
+        evidence = self.compare(normal, slow, threshold=60)
+        self.assertEqual(evidence["worker"]["propagation"]["status"], "possible_cache_miss")
+        self.assertEqual(rerank_services([row("api", 1), row("worker", 2)], evidence)[0]["service"],
+                         "worker")
+        unlabeled = {**normal, "spans": [normal["spans"][0],
+                     timed("worker", "2", "1", 1, 5)]}
+        self.assertEqual(self.compare(unlabeled, slow, threshold=60)["worker"]["propagation"]
+                         ["status"], "estimated")

@@ -6,6 +6,7 @@ from sys import float_info
 
 from .errors import ContractViolation
 from .evidence import parse_time
+from .request_propagation import analyze_requests, request_tree
 
 
 def _number(value):
@@ -141,6 +142,12 @@ def compare_requests(requests, *, services, latency_threshold_ms=None, min_sampl
     Inclusive duration is descriptive because it can include downstream time.
     All eligible routes must agree to emit directional evidence. These are
     descriptive thresholds, without significance or causal interpretation.
+
+    Propagation requires complete trees with span_id, parent_span_id, start_ms
+    and duration_ms. Its counterfactual bounds hold observed call starts and
+    retry counts fixed and replace excess durations with route/path controls.
+    They describe potential savings without observing which calls block the
+    response. Bounds apply to the measured requests, not to future requests.
     """
     if type(min_samples) is not int or min_samples < 1:
         raise ValueError("min_samples must be a positive integer")
@@ -150,6 +157,8 @@ def compare_requests(requests, *, services, latency_threshold_ms=None, min_sampl
     allowed = dict.fromkeys(services)
     error_routes = defaultdict(lambda: ([], []))
     latency_routes = defaultdict(lambda: ([], []))
+    error_trees = defaultdict(lambda: ([], []))
+    latency_trees = defaultdict(lambda: ([], []))
     for request in requests:
         if not isinstance(request, Mapping):
             continue
@@ -162,18 +171,26 @@ def compare_requests(requests, *, services, latency_threshold_ms=None, min_sampl
         ):
             continue
         samples = _span_samples(spans, allowed)
+        tree = request_tree(request)
         error_routes[route][outcome == "error"].append(samples)
+        error_trees[route][outcome == "error"].append(tree)
         duration = request.get("duration_ms")
         if outcome == "ok" and latency_threshold_ms is not None and _number(duration):
             latency_routes[route][duration >= latency_threshold_ms].append(samples)
+            latency_trees[route][duration >= latency_threshold_ms].append(tree)
 
-    return {
+    comparisons = {
         service: {
             "error": _compare_routes(error_routes, service, min_samples, "error_rate"),
             "latency": _compare_routes(latency_routes, service, min_samples, "self_ms"),
         }
         for service in allowed
     }
+    for service, propagation in analyze_requests(
+        error_trees, latency_trees, comparisons, min_samples, latency_threshold_ms,
+    ).items():
+        comparisons[service]["propagation"] = propagation
+    return comparisons
 
 
 def _observation_sources(row):
@@ -223,7 +240,7 @@ def _onset(row):
         return None
 
 
-def _adjustment(row, comparison, onset, latest_onset):
+def _adjustment(row, comparison, onset, latest_onset, service_onsets):
     signals = []
     for cohort in ("error", "latency"):
         status = comparison.get(cohort, {}).get("status")
@@ -231,6 +248,10 @@ def _adjustment(row, comparison, onset, latest_onset):
             signals.append({"reason": f"{cohort}_request_difference", "points": 3})
         elif status == "negative":
             signals.append({"reason": f"{cohort}_request_counterevidence", "points": -4})
+    propagation = comparison.get("propagation", {})
+    if (comparison.get("latency", {}).get("status") == "neutral"
+            and propagation.get("latency", {}).get("status") == "possible_cache_miss"):
+        signals.append({"reason": "latency_request_difference", "points": 2})
     rebutted, sources, overlap = _local_evidence(row)
     # A scoped rebuttal can lower priority when neither another finding nor
     # a request comparison supplies positive evidence for the service.
@@ -244,7 +265,18 @@ def _adjustment(row, comparison, onset, latest_onset):
         signals.append({"reason": "deployment_code_overlap", "points": 1})
     positive = any(signal["points"] > 0 for signal in signals)
     negative = any(signal["points"] < 0 for signal in signals)
-    if positive and row.get("role") == "possible_propagation":
+    directional_relay = False
+    for cohort in ("error", "latency"):
+        hypothesis = propagation.get(cohort, {})
+        target_onset = service_onsets.get(hypothesis.get("downstream"))
+        if hypothesis.get("status") == "possible_relay" and (
+            onset is None or target_onset is None
+            or (target_onset - onset).total_seconds() <= 1
+        ):
+            directional_relay = True
+    if directional_relay:
+        signals.append({"reason": "possible_propagation", "points": -2})
+    elif positive and row.get("role") == "possible_propagation":
         signals.append({"reason": "possible_propagation", "points": -1})
     if (
         positive and not negative and onset is not None and latest_onset is not None
@@ -275,9 +307,12 @@ def rerank_services(rows, differential):
     must cite supporting observations. Timing only corroborates other evidence.
     """
     onsets = [_onset(row) for row in rows]
+    service_onsets = {row["service"]: onset for row, onset in zip(rows, onsets)}
     latest = max((onset for onset in onsets if onset is not None), default=None)
     ranked = [
-        {**row, "ranking": _adjustment(row, differential.get(row["service"], {}), onset, latest)}
+        {**row, "ranking": _adjustment(
+            row, differential.get(row["service"], {}), onset, latest, service_onsets,
+        )}
         for row, onset in zip(rows, onsets)
     ]
     if not any(row["ranking"]["score"] for row in ranked):
