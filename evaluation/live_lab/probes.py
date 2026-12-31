@@ -59,7 +59,7 @@ def _metrics(services, start, end):
         "error_rate": f"sum by (service) (rate({errors}[{window}s])) / ({total} > 0)",
         "latency_ms": f"1000 * histogram_quantile(0.95, sum by (service, le) (rate({buckets}[{window}s])))",
     }
-    result = {service: dict.fromkeys(queries, 0.0) for service in services}
+    result = {service: dict.fromkeys(queries) for service in services}
     for field, expression in queries.items():
         data = _get("metrics", "/api/v1/query", {"query": expression, "time": end})
         for item in data["data"]["result"]:
@@ -67,31 +67,104 @@ def _metrics(services, start, end):
             if service in result:
                 try:
                     value = max(0.0, _number(item["value"][1]))
-                except ValueError:
+                except (TypeError, ValueError):
                     continue
                 result[service][field] = min(1.0, value) if field == "error_rate" else value
+    for values in result.values():
+        values["missing"] = [field for field in queries if values[field] is None]
     return {"services": result}
+
+
+DEPENDENCIES = ("db", "cache", "profile", "orders")
+OPERATIONS = ("/checkout", "GET /checkout", "GET orders/checkout", "GET profile/checkout", *DEPENDENCIES)
+ERROR_LEVELS = ("error", "exception", "critical", "fatal", "panic")
+ERROR_TYPES = (
+    "timeout", "http_error", "item_missing", "LockNotAvailable", "QueryCanceled",
+    "OperationalError", "ConnectionException", "ConnectionError", "TimeoutError",
+    "ConnectError", "ReadError", "WriteError", "RemoteProtocolError",
+    "TooManyConnections", "DeadlockDetected", "SerializationFailure",
+)
+
+
+def _http_status(value):
+    if type(value) is int and 100 <= value <= 599:
+        return value
+    if isinstance(value, str) and re.fullmatch(r"[1-5][0-9]{2}", value):
+        return int(value)
+    return None
+
+
+def _failure(fields):
+    result = {}
+    for field, allowed in (("dependency", DEPENDENCIES), ("error", ERROR_TYPES)):
+        if fields.get(field) in allowed:
+            result[field] = fields[field]
+    sqlstate = fields.get("sqlstate")
+    if isinstance(sqlstate, str) and re.fullmatch(r"[0-9A-Z]{5}", sqlstate):
+        result["sqlstate"] = sqlstate
+    upstream_status = _http_status(fields.get("upstream_status"))
+    if upstream_status is not None:
+        result["upstream_status"] = upstream_status
+    return result
 
 
 def _logs(services, start, end):
     selector = "|".join(services)
-    result = {service: {"error_count": 0} for service in services}
+    result = {service: {"error_count": 0, "errors": []} for service in services}
     data = _get("logs", "/loki/api/v1/query_range", {
-        "query": f'{{service_name=~"{selector}"}} |~ "(?i)(error|exception|fatal|panic)"',
+        "query": f'{{service_name=~"{selector}"}}',
         "start": int(start * 1_000_000_000),
         "end": int(end * 1_000_000_000),
         "limit": 200,
     })
     for stream in data["data"]["result"]:
         service = stream["stream"].get("service_name")
-        if service in result:
-            result[service]["error_count"] += len(stream["values"])
+        if service not in result:
+            continue
+        for _, line in stream["values"]:
+            try:
+                fields = json.loads(line)
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(fields, dict):
+                continue
+            level = fields.get("level")
+            level = level.lower() if isinstance(level, str) else None
+            status = _http_status(fields.get("status"))
+            if level not in ERROR_LEVELS and (status is None or status < 400):
+                continue
+            summary = _failure(fields)
+            if level in ERROR_LEVELS:
+                summary["level"] = level
+            if status is not None:
+                summary["status"] = status
+            operation = fields.get("operation", fields.get("route"))
+            if operation in OPERATIONS:
+                summary["operation"] = operation
+            failures = fields.get("failures")
+            if isinstance(failures, list):
+                summary["failures"] = [
+                    safe for failure in failures[:len(DEPENDENCIES)]
+                    if isinstance(failure, dict) and (safe := _failure(failure))
+                ]
+            result[service]["error_count"] += 1
+            result[service]["errors"].append(summary)
     return {"services": result}
+
+
+def _span_totals():
+    return {"span_count": 0, "error_count": 0, "max_duration_ms": 0.0}
+
+
+def _add_span(totals, duration_ms, is_error):
+    totals["span_count"] += 1
+    totals["error_count"] += is_error
+    totals["max_duration_ms"] = max(totals["max_duration_ms"], duration_ms)
 
 
 def _traces(services, start, end):
     result = {
-        service: {"span_count": 0, "error_count": 0, "max_duration_ms": 0.0}
+        service: {**_span_totals(), "operations": {}}
         for service in services
     }
     selector = "|".join(services)
@@ -100,6 +173,7 @@ def _traces(services, start, end):
         "start": max(1, math.floor(start)), "end": math.ceil(end), "limit": 12,
     })
     trace_ids = dict.fromkeys(item["traceID"] for item in search.get("traces", ()))
+    start_ns, end_ns = int(start * 1_000_000_000), int(end * 1_000_000_000)
     for trace_id in list(trace_ids)[:12]:
         if not re.fullmatch(r"[0-9a-fA-F]{16}|[0-9a-fA-F]{32}", trace_id):
             continue
@@ -117,19 +191,25 @@ def _traces(services, start, end):
                 for span in scope.get("spans", ()):
                     started = int(span["startTimeUnixNano"])
                     ended = int(span["endTimeUnixNano"])
-                    if ended < start * 1e9 or started > end * 1e9:
+                    if not start_ns <= started <= ended <= end_ns:
                         continue
-                    summary["span_count"] += 1
-                    if span.get("status", {}).get("code") in (2, "STATUS_CODE_ERROR"):
-                        summary["error_count"] += 1
-                    duration_ms = max(0, ended - started) / 1_000_000
-                    summary["max_duration_ms"] = max(summary["max_duration_ms"], duration_ms)
+                    is_error = span.get("status", {}).get("code") in (2, "2", "STATUS_CODE_ERROR")
+                    duration_ms = (ended - started) / 1_000_000
+                    _add_span(summary, duration_ms, is_error)
+                    name = span.get("name")
+                    operation = name if name in OPERATIONS else "other"
+                    operations = summary["operations"]
+                    if operation not in operations:
+                        operations[operation] = _span_totals()
+                    _add_span(operations[operation], duration_ms, is_error)
     return {"services": result}
 
 
 LOCK_SQL = """
 SELECT waiter.pid, holder.pid, waiter.wait_event_type, waiter.wait_event,
-       GREATEST(0, EXTRACT(EPOCH FROM statement_timestamp() - waiting.waitstart))
+       GREATEST(0, EXTRACT(EPOCH FROM statement_timestamp() - waiting.waitstart)),
+       waiter.query, holder.query, waiter.state, holder.state,
+       waiter.xact_start IS NOT NULL, holder.xact_start IS NOT NULL
 FROM pg_stat_activity AS waiter
 CROSS JOIN LATERAL unnest(pg_blocking_pids(waiter.pid)) AS blocker(pid)
 JOIN pg_stat_activity AS holder ON holder.pid = blocker.pid
@@ -140,6 +220,37 @@ WHERE waiter.datname = current_database() AND holder.datname = current_database(
 ORDER BY waiting.waitstart, waiter.pid, holder.pid
 LIMIT 20
 """
+
+
+PG_STATES = (
+    "active", "idle", "idle in transaction", "idle in transaction (aborted)",
+    "fastpath function call", "disabled",
+)
+SQL_TOKENS = re.compile(
+    r"""--[^\n]*|/\*.*?\*/|'(?:''|[^'])*'|"(?:""|[^"])*"|"""
+    r"(\$(?:[a-z_][a-z_0-9]*)?\$).*?\1|[a-z_][a-z_0-9$]*|[^\s]",
+    re.IGNORECASE | re.DOTALL,
+)
+LOCK_CLAUSE = re.compile(r"\bFOR (NO KEY UPDATE|KEY SHARE|UPDATE|SHARE)\b")
+
+
+def _query_kind(query):
+    tokens = []
+    for match in SQL_TOKENS.finditer(query or ""):
+        token = match[0]
+        if not token.startswith(("--", "/*")):
+            tokens.append(token.upper() if token[0].isalpha() else "?")
+        if token == ";":
+            break
+    if not tokens:
+        return "unknown"
+    command = tokens[0]
+    if command == "SELECT":
+        lock = LOCK_CLAUSE.search(" ".join(tokens))
+        return f"SELECT FOR {lock[1]}" if lock else "SELECT"
+    if command in ("UPDATE", "INSERT", "DELETE", "WITH", "SET", "BEGIN", "COMMIT", "ROLLBACK"):
+        return command
+    return "other"
 
 
 def _locks():
@@ -154,8 +265,15 @@ def _locks():
         rows = connection.execute(LOCK_SQL).fetchall()
     return {"waits": [
         {"waiter_pid": waiter, "holder_pid": holder, "wait_event_type": event_type,
-         "wait_event": event, "wait_seconds": float(seconds)}
-        for waiter, holder, event_type, event, seconds in rows
+         "wait_event": event, "wait_seconds": float(seconds),
+         "waiter_query_kind": _query_kind(waiter_query),
+         "holder_query_kind": _query_kind(holder_query),
+         "waiter_state": waiter_state if waiter_state in PG_STATES else "unknown",
+         "holder_state": holder_state if holder_state in PG_STATES else "unknown",
+         "waiter_in_transaction": waiter_in_transaction,
+         "holder_in_transaction": holder_in_transaction}
+        for (waiter, holder, event_type, event, seconds, waiter_query, holder_query,
+             waiter_state, holder_state, waiter_in_transaction, holder_in_transaction) in rows
     ]}
 
 
