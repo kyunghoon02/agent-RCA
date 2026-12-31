@@ -15,6 +15,16 @@ _LEVELS = (
 _FINDING_TEXT = ("family", "subject", "explanation")
 _FINDING_LISTS = ("support_ids", "counter_ids", "missing_signals")
 _OBSERVATION_TEXT = ("evidence_id", "service", "subject", "signal", "source")
+_RANKING_REASONS = (
+    "error_request_difference", "error_request_counterevidence",
+    "latency_request_difference", "latency_request_counterevidence",
+    "direct_finding_counterevidence", "supported_direct_finding",
+    "independent_observation_sources", "deployment_code_overlap",
+    "possible_propagation", "earlier_corroborating_onset", "counterevidence_caps_priority",
+)
+_COMPARISON_STATUSES = ("insufficient", "positive", "negative", "neutral", "mixed")
+_MAX_COMPARISON_ROUTES = 16
+_MAX_COMPARISON_SERVICES = 16
 
 
 def _rows(result: Mapping, field: str) -> list[Mapping]:
@@ -111,6 +121,110 @@ def _rank(value: Any) -> int | None:
     return value if type(value) is int and 1 <= value <= 2**31 - 1 else None
 
 
+def _ranking(value: Any) -> dict | None:
+    if not isinstance(value, Mapping):
+        return None
+    score, status, adjustments = (value.get(key) for key in ("score", "status", "adjustments"))
+    if (
+        type(score) is not int or not -32 <= score <= 32
+        or status not in ("supported", "counterevidence", "held")
+        or not isinstance(adjustments, list) or len(adjustments) > len(_RANKING_REASONS)
+    ):
+        return None
+    points_by_reason = {}
+    for item in adjustments:
+        if not isinstance(item, Mapping):
+            return None
+        reason, points = item.get("reason"), item.get("points")
+        if (
+            reason not in _RANKING_REASONS or reason in points_by_reason
+            or type(points) is not int or not -32 <= points <= 32 or points == 0
+        ):
+            return None
+        points_by_reason[reason] = points
+    if sum(points_by_reason.values()) != score:
+        return None
+    return {
+        "score": score,
+        "status": status,
+        "adjustments": [
+            {"reason": reason, "points": points} for reason, points in points_by_reason.items()
+        ],
+    }
+
+
+def _count(value: Any) -> bool:
+    return type(value) is int and 0 <= value <= 2**31 - 1
+
+
+def _comparison_metric(value: Any, maximum: float, control: int, affected: int) -> dict | None:
+    if not isinstance(value, Mapping):
+        return None
+    projected = {}
+    for arm, limit in (("control", control), ("affected", affected)):
+        samples, measurement = value.get(f"{arm}_samples"), value.get(f"{arm}_value")
+        if not _count(samples) or samples > limit:
+            return None
+        if samples:
+            if type(measurement) not in (int, float) or not 0 <= measurement <= maximum:
+                return None
+        elif measurement is not None:
+            return None
+        projected.update({f"{arm}_samples": samples, f"{arm}_value": measurement})
+    eligible = value.get("eligible")
+    if type(eligible) is not bool or (
+        eligible and not (projected["control_samples"] and projected["affected_samples"])
+    ):
+        return None
+    return {**projected, "eligible": eligible}
+
+
+def _comparison_route(value: Any) -> dict | None:
+    if not isinstance(value, Mapping):
+        return None
+    projected = {}
+    for arm in ("control", "affected"):
+        requests, present = value.get(f"{arm}_requests"), value.get(f"{arm}_present")
+        if not _count(requests) or not _count(present) or present > requests:
+            return None
+        projected.update({f"{arm}_requests": requests, f"{arm}_present": present})
+    for metric, maximum in (("error_rate", 1), ("duration_ms", 1e12), ("self_ms", 1e12)):
+        data = _comparison_metric(
+            value.get(metric), maximum, projected["control_present"], projected["affected_present"],
+        )
+        if data is not None:
+            projected[metric] = data
+    return projected
+
+
+def _differential(value: Any) -> dict:
+    if not isinstance(value, Mapping):
+        return {}
+    projected = {}
+    for cohort in ("error", "latency"):
+        comparison = value.get(cohort)
+        if not isinstance(comparison, Mapping):
+            continue
+        status, eligible, routes = (
+            comparison.get(key) for key in ("status", "eligible_routes", "routes")
+        )
+        if (
+            status not in _COMPARISON_STATUSES or not isinstance(routes, list)
+            or not _count(eligible) or eligible > len(routes)
+            or (eligible == 0) != (status == "insufficient")
+        ):
+            continue
+        summaries = [
+            summary for route in routes[:_MAX_COMPARISON_ROUTES]
+            if (summary := _comparison_route(route)) is not None
+        ]
+        projected[cohort] = {
+            "status": status, "eligible_routes": eligible,
+            "route_count": len(routes), "routes": summaries,
+        }
+    return projected
+
+
 def _cross_service(result: Mapping) -> dict | None:
     services = {}
     for row in _rows(result, "services"):
@@ -144,6 +258,13 @@ def _cross_service(result: Mapping) -> dict | None:
             "code_correlations": _code_overlaps(row, service, ids),
             "status": investigation_status(summary, evidence),
         }
+        if len(services) <= _MAX_COMPARISON_SERVICES:
+            ranking = _ranking(row.get("ranking"))
+            if ranking is not None:
+                services[service]["ranking"] = ranking
+            differential = _differential(row.get("differential"))
+            if differential:
+                services[service]["differential"] = differential
     if not services:
         return None
     relations = []

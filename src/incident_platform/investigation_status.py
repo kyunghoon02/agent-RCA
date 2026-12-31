@@ -6,7 +6,7 @@ from collections.abc import Mapping
 _OUTCOMES = ("success", "failure", "missing")
 _LIMITS = ("time_budget", "cost_budget", "probe_budget")
 _REASONS = (
-    "investigation_error", "query_failure", "telemetry_missing", *_LIMITS,
+    "result_missing", "investigation_error", "query_failure", "telemetry_missing", *_LIMITS,
     "insufficient_evidence",
 )
 _SLI_STATUSES = ("DEGRADED", "NOT_DEGRADED", "INSUFFICIENT_DATA")
@@ -21,10 +21,10 @@ def probe_summary(result, signal_status=None):
             outcome = step.get("outcome") if isinstance(step, Mapping) else None
             if outcome in _OUTCOMES:
                 counts[outcome] += 1
-    stop = result.get("stop_reason") if result is not None else "investigation_error"
+    stop = result.get("stop_reason") if result is not None else "result_missing"
     return {
         "queries": counts,
-        "stop": stop if stop in (*_LIMITS, "investigation_error", "probes_exhausted") else None,
+        "stop": stop if stop in (*_LIMITS, "result_missing", "investigation_error", "probes_exhausted") else None,
         "signal": signal_status if signal_status in _SLI_STATUSES else None,
     }
 
@@ -66,7 +66,7 @@ def investigation_status(summary, evidence):
     )
     stop, signal = summary.get("stop"), summary.get("signal")
     reasons = set()
-    if stop in (*_LIMITS, "investigation_error"):
+    if stop in (*_LIMITS, "result_missing", "investigation_error"):
         reasons.add(stop)
     if counts and counts["failure"]:
         reasons.add("query_failure")

@@ -8,9 +8,14 @@ class InvestigationStatusTests(unittest.TestCase):
     def test_absent_result_retains_null_and_exposes_safe_status(self):
         response = investigation_payload("incident", None)
         self.assertIsNone(response["investigation"])
-        self.assertEqual(response["status"]["execution"], "failed")
+        self.assertEqual(response["status"]["execution"], "unknown")
         self.assertIsNone(response["status"]["queries"])
-        self.assertIn("investigation_error", response["status"]["reasons"])
+        self.assertEqual(response["status"]["reasons"], ["result_missing", "insufficient_evidence"])
+
+    def test_recorded_exception_is_a_failure(self):
+        response = investigation_payload("incident", {"stop_reason": "investigation_error"})
+        self.assertEqual(response["status"]["execution"], "failed")
+        self.assertEqual(response["status"]["reasons"], ["investigation_error", "insufficient_evidence"])
 
     def test_single_service_preserves_overlapping_reasons_without_private_steps(self):
         for limit in ("time_budget", "cost_budget", "probe_budget"):
@@ -52,7 +57,8 @@ class InvestigationStatusTests(unittest.TestCase):
             row["service"]: row["status"]
             for row in payload["investigation"]["cross_service"]["services"]
         }
-        self.assertEqual(services["api"]["execution"], "failed")
+        self.assertEqual(services["api"]["execution"], "unknown")
+        self.assertEqual(services["api"]["reasons"], ["result_missing"])
         self.assertEqual(services["api"]["assessment"], "anomaly_observed")
         self.assertEqual(services["cache"]["assessment"], "normal_observed")
         self.assertEqual(services["db"]["reasons"], ["telemetry_missing", "insufficient_evidence"])
