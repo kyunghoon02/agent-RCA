@@ -143,3 +143,23 @@ python tools/score_fault_lab.py --cases "$lab/cases.jsonl" --truth "$lab/truth.j
 Repeat the comparison in fresh sessions. Count disagreements on the same
 cases and report normal controls separately. Repeated runs on the same
 cases measure variation across sessions and do not increase the sample size.
+
+### Keep the comparison fair
+
+Use three independent sessions of the same model. Give all three the same
+public request file, latency cutoff, mechanism vocabulary and limits on local
+analysis. Keep the order and IDs identical. In the monitoring session, allow
+one read of aggregate service metrics per case. In the Agent-RCA session,
+allow one analysis call per case. For this comparison, disable follow-up
+calls in both sessions. Keep the tool audit outside the inputs.
+
+Score the service and the failure mechanism separately. A slow database
+call can locate the affected service without distinguishing lock contention
+from a slow query. Allow a missing mechanism when the model cannot tell.
+Report mechanism coverage and exact matches over all labeled faults together.
+Avoid using the injection script, private labels or replay order to resolve
+ambiguous answers. A service prediction alone does not confirm a cause.
+
+The same number of tool calls does not imply equal token usage. Keep
+unavailable model usage, charges and elapsed time unreported. A response
+containing a recovery recommendation does not establish successful recovery.
