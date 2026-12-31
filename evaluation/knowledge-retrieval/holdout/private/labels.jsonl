@@ -1,0 +1,40 @@
+{"id": "hold001", "relevant": ["h00003", "h00037"], "split": "test", "kind": "independent_positive"}
+{"id": "hold002", "relevant": [], "split": "test", "kind": "independent_negative"}
+{"id": "hold003", "relevant": ["h00017", "h00039"], "split": "test", "kind": "independent_positive"}
+{"id": "hold004", "relevant": [], "split": "test", "kind": "independent_negative"}
+{"id": "hold005", "relevant": ["h00026", "h00046"], "split": "test", "kind": "independent_positive"}
+{"id": "hold006", "relevant": [], "split": "test", "kind": "independent_negative"}
+{"id": "hold007", "relevant": ["h00057", "h00067"], "split": "test", "kind": "independent_positive"}
+{"id": "hold008", "relevant": [], "split": "test", "kind": "independent_negative"}
+{"id": "hold009", "relevant": ["h00066", "h00076"], "split": "test", "kind": "independent_positive"}
+{"id": "hold010", "relevant": [], "split": "test", "kind": "independent_negative"}
+{"id": "hold011", "relevant": ["h00007", "h00044"], "split": "test", "kind": "independent_positive"}
+{"id": "hold012", "relevant": [], "split": "test", "kind": "independent_negative"}
+{"id": "hold013", "relevant": ["h00020", "h00051"], "split": "test", "kind": "independent_positive"}
+{"id": "hold014", "relevant": [], "split": "test", "kind": "independent_negative"}
+{"id": "hold015", "relevant": ["h00032", "h00041"], "split": "test", "kind": "independent_positive"}
+{"id": "hold016", "relevant": [], "split": "test", "kind": "independent_negative"}
+{"id": "hold017", "relevant": ["h00034", "h00079"], "split": "test", "kind": "independent_positive"}
+{"id": "hold018", "relevant": [], "split": "test", "kind": "independent_negative"}
+{"id": "hold019", "relevant": ["h00040", "h00070"], "split": "test", "kind": "independent_positive"}
+{"id": "hold020", "relevant": [], "split": "test", "kind": "independent_negative"}
+{"id": "hold021", "relevant": ["h00005", "h00077"], "split": "test", "kind": "independent_positive"}
+{"id": "hold022", "relevant": [], "split": "test", "kind": "independent_negative"}
+{"id": "hold023", "relevant": ["h00010", "h00014"], "split": "test", "kind": "independent_positive"}
+{"id": "hold024", "relevant": [], "split": "test", "kind": "independent_negative"}
+{"id": "hold025", "relevant": ["h00029", "h00031"], "split": "test", "kind": "independent_positive"}
+{"id": "hold026", "relevant": [], "split": "test", "kind": "independent_negative"}
+{"id": "hold027", "relevant": ["h00036", "h00054"], "split": "test", "kind": "independent_positive"}
+{"id": "hold028", "relevant": [], "split": "test", "kind": "independent_negative"}
+{"id": "hold029", "relevant": ["h00058", "h00078"], "split": "test", "kind": "independent_positive"}
+{"id": "hold030", "relevant": [], "split": "test", "kind": "independent_negative"}
+{"id": "hold031", "relevant": ["h00011", "h00080"], "split": "test", "kind": "independent_positive"}
+{"id": "hold032", "relevant": [], "split": "test", "kind": "independent_negative"}
+{"id": "hold033", "relevant": ["h00023", "h00025"], "split": "test", "kind": "independent_positive"}
+{"id": "hold034", "relevant": [], "split": "test", "kind": "independent_negative"}
+{"id": "hold035", "relevant": ["h00035", "h00075"], "split": "test", "kind": "independent_positive"}
+{"id": "hold036", "relevant": [], "split": "test", "kind": "independent_negative"}
+{"id": "hold037", "relevant": ["h00049", "h00072"], "split": "test", "kind": "independent_positive"}
+{"id": "hold038", "relevant": [], "split": "test", "kind": "independent_negative"}
+{"id": "hold039", "relevant": ["h00062", "h00074"], "split": "test", "kind": "independent_positive"}
+{"id": "hold040", "relevant": [], "split": "test", "kind": "independent_negative"}
