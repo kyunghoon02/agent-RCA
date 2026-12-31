@@ -24,14 +24,14 @@ _TOTAL_TIMEOUT = 12.0
 _REQUEST_TIMEOUT = 2.0
 _SIGNALS = {
     "function": {"duration_ms", "error_rate", "request_rate"},
-    "sql": {"duration_ms", "error_rate", "request_rate", "lock_wait_ms"},
+    "sql": {"duration_ms", "error_rate", "request_rate", "lock_wait_ms", "lock_conflict"},
     "pool": {"utilization", "wait_ms", "queue_depth", "timeout_rate"},
-    "lock": {"lock_wait_ms", "queue_depth", "timeout_rate"},
+    "lock": {"lock_wait_ms", "queue_depth", "timeout_rate", "lock_conflict"},
     "dependency": {"error_rate", "latency_ms", "timeout_rate", "request_rate", "unavailable"},
     "runtime": {"cpu_throttle", "change", "unavailable"},
 }
 _FRACTIONS = {"utilization", "timeout_rate", "error_rate", "cpu_throttle"}
-_BINARY = {"change", "unavailable"}
+_BINARY = {"change", "unavailable", "lock_conflict"}
 
 
 def _identifier(value: object) -> str:
@@ -122,12 +122,13 @@ class _ProbeBatch:
             raise ValueError("investigation probe series changed across windows")
         at, value = max(incident, key=lambda sample: (sample[1], sample[0]))
         identity = json.dumps([scope, start, end], sort_keys=True).encode()
+        origin = scope.get("origin")
         return {
             "evidence_id": f"probe-{hashlib.sha256(identity).hexdigest()[:32]}",
             "service": scope["service"],
             "subject": scope["subject"],
             "signal": scope["signal"],
-            "source": f'prometheus:{scope["kind"]}',
+            "source": f"prometheus:{origin}" if origin else "prometheus",
             "at": _iso(at),
             "value": value,
             "baseline": max(sample[1] for sample in baseline),
@@ -137,12 +138,15 @@ class _ProbeBatch:
 def build_probes(
     config: dict, *, service: str, start: datetime, end: datetime, prometheus_url: str
 ) -> dict[str, Callable[[], list[dict]]]:
-    """Build lazy probes from services[service], a list of kind/subject/signal records.
+    """Build lazy probes from services[service], with optional origin per entry.
 
     Install rca_investigation_<signal> recording metrics with matching cluster_id,
     namespace, environment, service, kind, subject and signal labels. Subjects
-    are opaque aliases, including for SQL fingerprints. Recording rules must
-    omit output when their underlying measurements are stale or incomplete.
+    are opaque aliases, including for SQL fingerprints. Configure origin as
+    the identifier of the measurement source and use the same origin label
+    on its recording metrics. Entries without origin share one source.
+    Record lock_conflict as 0 or 1 from directly observed database conflicts.
+    Omit rule output when measurements are stale or incomplete.
     The two equally sized windows are compared by peak value. Invalid or
     unavailable reads yield [].
     """
@@ -165,8 +169,9 @@ def build_probes(
         prometheus_url, transport=BoundedJSONTransport(max_response_bytes=64 * 1024)
     ))
     probes: dict[str, Callable[[], list[dict]]] = {}
+    required_fields = {"kind", "subject", "signal"}
     for entry in entries:
-        if not isinstance(entry, dict) or set(entry) != {"kind", "subject", "signal"}:
+        if not isinstance(entry, dict) or entry.keys() - {"origin"} != required_fields:
             raise ValueError("investigation probe requires kind, subject and signal")
         kind, subject, signal = (_identifier(entry[name]) for name in ("kind", "subject", "signal"))
         if signal not in _SIGNALS.get(kind, ()):
@@ -175,5 +180,7 @@ def build_probes(
         if key in probes:
             raise ValueError("duplicate investigation probe key")
         selectors = dict(scope, service=service, kind=kind, subject=subject, signal=signal)
+        if "origin" in entry:
+            selectors["origin"] = _identifier(entry["origin"])
         probes[key] = partial(batch.run, key, selectors, grid_start, last)
     return probes
