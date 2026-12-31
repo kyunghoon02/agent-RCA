@@ -239,6 +239,30 @@ Neo4j를 쓰던 이전 구성에서 올릴 때는 `docker compose up --detach --
 [로컬 장애 평가](../../evaluation/active_investigation/README.md)에서 직접 계측한 경우와
 증거가 빠진 경우를 비교할 수 있다.
 
+### 저장된 조사 결과 평가하기
+
+아래 예시는 7월에 저장한 조사 결과를 8월 8일 이전까지의 검토 기록으로 평가한다.
+환경과 기간은 실제 데이터에 맞게 바꾼다. 조회 기간은 최대 90일이며 기본 100건,
+최대 500건을 읽는다. `selection.truncated`가 참이면 조회 기간을 나눈다.
+
+```sh
+docker compose exec agent-worker python /app/tools/evaluate_investigation_history.py \
+  --environment dev --cluster dev-krca --namespace online-boutique \
+  --since 2026-07-01T00:00:00Z --until 2026-08-01T00:00:00Z \
+  --as-of 2026-08-08T00:00:00Z --cohort experiment
+```
+
+실험은 `experiment`, 실제 장애는 `real`로 구분한다. 실험 표시가 빠진 데이터가 섞이지
+않았는지 먼저 확인한다. 서비스 순위는 운영자가 확인한 서비스명과 비교한다.
+공동 1위 두 곳 중 한 곳만 정답이면 1위 적중으로 세지 않는다.
+원인 평가는 별도로 집계하므로 서비스 순위가 맞아도 원인이 확인됐다는 의미는 아니다.
+
+다른 분석 결과와 비교하려면 워커 안에서 읽을 수 있는 JSON 파일을 `--comparisons`로
+지정한다. 분석 방법별로 장애 ID를 키로 두고 `input_as_of`와 `result`를 제공한다.
+비교 대상에는 당시 볼 수 있었던 정보만 사용한다. 도구는 신고한 입력 시각이 조사 저장
+시각보다 늦거나 검토 시각 이후인 사례를 제외한다. 실제 입력 내용까지 검증하지는 않는다.
+소요 시간과 비용은 측정값이 있는 사례만 집계한다.
+
 ### 추가 조사를 별도 워커에서 실행하기
 
 알림이 몰릴 때는 보고서를 생성하는 워커와 후속 조사를 실행하는 워커를 분리할 수 있다.
