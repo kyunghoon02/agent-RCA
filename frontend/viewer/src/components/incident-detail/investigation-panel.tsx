@@ -1,0 +1,170 @@
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Card } from "@/components/ui/card";
+import { formatTimestamp } from "@/lib/format";
+import type {
+  InvestigationFinding,
+  InvestigationObservation,
+  InvestigationResponse,
+} from "@/lib/investigation";
+
+const groups = [
+  { role: "direct", label: "Direct findings" },
+  { role: "upstream", label: "Upstream hypotheses" },
+] as const;
+
+const levels: Record<InvestigationFinding["level"], string> = {
+  confirmed: "Confirmed",
+  highly_likely: "Highly likely",
+  likely: "Likely",
+  suspected: "Suspected",
+  unknown: "Unknown",
+  rejected: "Rejected",
+};
+
+interface EvidenceLookup {
+  observations: ReadonlyMap<string, InvestigationObservation>;
+  evidenceIds: ReadonlySet<string>;
+  onFocusEvidence: (id: string) => void;
+}
+
+export function InvestigationPanel({
+  result,
+  evidenceIds,
+  onFocusEvidence,
+  stale,
+}: {
+  result: NonNullable<InvestigationResponse["investigation"]>;
+  evidenceIds: string[];
+  onFocusEvidence: (id: string) => void;
+  stale: boolean;
+}) {
+  if (!result.findings.length && !result.observations.length) return null;
+
+  const lookup: EvidenceLookup = {
+    observations: new Map(result.observations.map((item) => [item.evidence_id, item])),
+    evidenceIds: new Set(evidenceIds),
+    onFocusEvidence,
+  };
+
+  return (
+    <section aria-labelledby="additional-investigation">
+      <Card className="flex min-w-0 flex-col gap-3 p-3">
+        <div>
+          <h2 id="additional-investigation" className="text-sm font-semibold">
+            Additional investigation
+          </h2>
+          <p className="text-xs text-muted-foreground">
+            Confidence levels apply to these findings. See the RCA Report for the original assessment.
+          </p>
+          {stale && (
+            <p className="mt-1 text-xs text-muted-foreground" role="status">
+              Showing the last loaded investigation.
+            </p>
+          )}
+        </div>
+        {groups.map(({ role, label }) => {
+          const findings = result.findings.filter((finding) => finding.role === role);
+          if (!findings.length) return null;
+          return (
+            <div key={role} className="space-y-2">
+              <h3 className="text-xs font-semibold">{label}</h3>
+              <ul className="space-y-2">
+                {findings.map((finding, index) => (
+                  <li key={index} className="space-y-2 rounded-md border border-border p-2 text-xs">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="break-all font-medium">{finding.subject || finding.family}</span>
+                      {finding.subject && finding.family && (
+                        <span className="break-all text-muted-foreground">{finding.family}</span>
+                      )}
+                      <Badge tone="outline">{levels[finding.level]}</Badge>
+                    </div>
+                    {finding.explanation && <p className="break-words">{finding.explanation}</p>}
+                    <EvidenceReferences label="Supporting evidence" ids={finding.support_ids} lookup={lookup} />
+                    <EvidenceReferences label="Counterevidence" ids={finding.counter_ids} lookup={lookup} />
+                    {finding.missing_signals.length > 0 && (
+                      <p className="break-words text-muted-foreground">
+                        <span className="font-medium">Missing signals</span>{" "}
+                        {finding.missing_signals.join(", ")}
+                      </p>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          );
+        })}
+        {result.observations.length > 0 && (
+          <details className="text-xs">
+            <summary className="cursor-pointer font-medium">
+              Observations ({result.observations.length})
+            </summary>
+            <ul className="mt-2 space-y-2">
+              {result.observations.map((observation, index) => (
+                <li key={index} className="rounded-md border border-border p-2">
+                  <EvidenceReference id={observation.evidence_id} lookup={lookup} />
+                  <ObservationDetails observation={observation} />
+                </li>
+              ))}
+            </ul>
+          </details>
+        )}
+      </Card>
+    </section>
+  );
+}
+
+function EvidenceReferences({
+  label,
+  ids,
+  lookup,
+}: {
+  label: string;
+  ids: string[];
+  lookup: EvidenceLookup;
+}) {
+  if (!ids.length) return null;
+  return (
+    <details>
+      <summary className="cursor-pointer font-medium">{label} ({ids.length})</summary>
+      <ul className="mt-1 space-y-2 pl-3">
+        {ids.map((id, index) => {
+          const observation = lookup.observations.get(id);
+          return (
+            <li key={index}>
+              <EvidenceReference id={id} lookup={lookup} />
+              {observation && <ObservationDetails observation={observation} />}
+            </li>
+          );
+        })}
+      </ul>
+    </details>
+  );
+}
+
+function EvidenceReference({ id, lookup }: { id: string; lookup: EvidenceLookup }) {
+  return lookup.evidenceIds.has(id) ? (
+    <Button
+      variant="link"
+      className="h-auto max-w-full whitespace-normal break-all p-0 text-left font-mono text-xs"
+      onClick={() => lookup.onFocusEvidence(id)}
+    >
+      {id}
+    </Button>
+  ) : <span className="break-all font-mono">{id}</span>;
+}
+
+function ObservationDetails({ observation }: { observation: InvestigationObservation }) {
+  const { service, subject, signal, source, at, value, baseline } = observation;
+  return (
+    <div className="space-y-1 break-words text-muted-foreground">
+      <p>{[service, subject, signal, source, at && formatTimestamp(at)].filter(Boolean).join(" · ")}</p>
+      {(value !== null || baseline !== null) && (
+        <p className="flex flex-wrap gap-x-3">
+          {value !== null && <span>Observed {String(value)}</span>}
+          {baseline !== null && <span>Baseline {String(baseline)}</span>}
+        </p>
+      )}
+    </div>
+  );
+}

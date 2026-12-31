@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { IncidentDetailView } from "@/components/incident-detail/incident-detail-view";
 import { FixtureViewerAdapter, getViewerAdapter } from "@/lib/adapter";
 import { deriveDiagnosis } from "@/lib/diagnosis";
+import type { InvestigationResponse } from "@/lib/investigation";
 
 vi.mock("@/lib/adapter", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/adapter")>();
@@ -24,7 +25,7 @@ async function advance(ms = 0) {
   });
 }
 
-async function renderDetail(id: string) {
+async function renderDetail(id: string, investigation?: InvestigationResponse["investigation"]) {
   const fixture = new FixtureViewerAdapter();
   const detail = await fixture.getIncidentDetail(id);
   const work = await fixture.getIncidentWorkState(id);
@@ -35,6 +36,10 @@ async function renderDetail(id: string) {
     listIncidents: vi.fn(),
     getIncidentDetail: fetchDetail,
     getIncidentWorkState: fetchWork,
+    getIncidentInvestigation: investigation === undefined ? undefined : vi.fn(async () => ({
+      incident_id: id,
+      investigation,
+    })),
   });
   render(<IncidentDetailView incidentId={id} />);
   await advance();
@@ -61,6 +66,50 @@ describe("incident detail request counts", () => {
     cleanup();
     vi.restoreAllMocks();
     vi.useRealTimers();
+  });
+
+  it("keeps the existing detail layout when there is no investigation", async () => {
+    await renderDetail(activeId, null);
+    expect(screen.queryByRole("heading", { name: "Additional investigation" })).not.toBeInTheDocument();
+  });
+
+  it("shows separate findings and lets readers inspect counterevidence", async () => {
+    const finding = {
+      family: "dependency",
+      subject: "cart",
+      level: "confirmed",
+      role: "direct",
+      support_ids: ["ev-support"],
+      counter_ids: [],
+      missing_signals: [],
+      explanation: "Cart returned errors.",
+    } as const;
+    await renderDetail(activeId, {
+      findings: [
+        { ...finding, support_ids: [...finding.support_ids], counter_ids: [], missing_signals: [] },
+        {
+          ...finding,
+          subject: "cache",
+          role: "upstream",
+          level: "rejected",
+          support_ids: [],
+          counter_ids: ["ev-counter"],
+          missing_signals: ["connection count"],
+          explanation: "Cache error rate stayed at baseline.",
+        },
+      ],
+      observations: [{
+        evidence_id: "ev-counter", service: "cache", subject: "cache",
+        signal: "error rate", source: "metrics", at: null, value: 0, baseline: 0,
+      }],
+    });
+
+    expect(screen.getByRole("heading", { name: "Direct findings" })).toBeVisible();
+    expect(screen.getByRole("heading", { name: "Upstream hypotheses" })).toBeVisible();
+    expect(screen.getByText("Rejected")).toBeVisible();
+    expect(screen.getByText(/connection count/)).toBeVisible();
+    fireEvent.click(screen.getByText("Counterevidence (1)"));
+    expect(screen.getAllByText("Baseline 0").some((item) => item.closest("details")?.open)).toBe(true);
   });
 
   it.each([
