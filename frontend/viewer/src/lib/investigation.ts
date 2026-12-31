@@ -73,7 +73,14 @@ export interface RequestCohortComparison {
 
 export type RequestDifferential = Partial<Record<"error" | "latency", RequestCohortComparison>>;
 
+export interface RequestComparisonSummary {
+  status: "success" | "insufficient" | "unavailable" | "failed" | "invalid_config" | "budget_exceeded";
+  http_requests?: number;
+  cost?: number;
+}
+
 export interface CrossServiceInvestigation {
+  differential?: RequestComparisonSummary;
   services: {
     service: string;
     original_rank: number | null;

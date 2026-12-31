@@ -10,7 +10,31 @@ import type {
   InvestigationObservation,
   InvestigationResponse,
   InvestigationStatus,
+  RequestComparisonSummary,
 } from "@/lib/investigation";
+
+const comparisonIssues = {
+  insufficient: "Insufficient comparable requests. Check trace coverage for both request groups in the investigation window.",
+  unavailable: "Trace collection was unavailable. Check that the request collector is enabled and reachable.",
+  failed: "Trace collection failed. Check the collector logs and trace backend.",
+  invalid_config: "Request comparison configuration is invalid. Check the trace limit, cost settings, and latency threshold if used.",
+  budget_exceeded: "The collection budget was too low. Increase the budget or lower the trace limit.",
+} satisfies Record<Exclude<RequestComparisonSummary["status"], "success">, string>;
+
+function ComparisonCollectionStatus({ summary }: { summary: RequestComparisonSummary }) {
+  const { status, http_requests, cost } = summary;
+  if (status === "success") return null;
+
+  return (
+    <div className="text-muted-foreground">
+      <p><span className="font-medium text-foreground">Request comparison.</span>{" "}{comparisonIssues[status]}</p>
+      {http_requests !== undefined && (
+        <p>{http_requests} HTTP requests{status === "failed" && " (may be an upper bound)"}</p>
+      )}
+      {cost !== undefined && <p>Estimated relative cost {cost}</p>}
+    </div>
+  );
+}
 
 const groups = [
   { role: "direct", label: "Direct findings" },
@@ -227,6 +251,7 @@ function ServiceReassessment({ result }: { result: CrossServiceInvestigation }) 
   return (
     <div className="space-y-2 text-xs">
       <h3 className="font-semibold">Cross-service reassessment</h3>
+      {result.differential && <ComparisonCollectionStatus summary={result.differential} />}
       {result.relations.length > 0 && (
         <div className="space-y-1">
           <h4 className="font-medium">Propagation evidence</h4>
