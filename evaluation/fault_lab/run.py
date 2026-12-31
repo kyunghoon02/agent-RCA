@@ -2,6 +2,7 @@
 import argparse
 import json
 import os
+import random
 import subprocess
 import sys
 import uuid
@@ -66,6 +67,7 @@ def run(output, offline):
         records = baseline + collect("faults")
     finally:
         compose("down", "--volumes")
+    random.SystemRandom().shuffle(records)
     observations, truth = split_records(records)
     write_jsonl(output / "truth.jsonl", truth)
     write_jsonl(output / "cases.jsonl", observations)

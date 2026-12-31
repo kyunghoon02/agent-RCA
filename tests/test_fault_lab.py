@@ -1,58 +1,90 @@
+﻿import io
 import json
 import os
-
-import pytest
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
 
 from evaluation.fault_lab.run import run, split_records
 
 
-def test_observations_and_truth_stay_separate():
-    observation = {"case_id": "example", "requests": []}
-    answer = {"case_id": "example", "services": ["db"], "cause": "db_delay"}
-    record = {"observation": observation, "truth": answer, "verified_recovery_requests": 3}
-    assert split_records([record]) == ([observation], [answer])
-    with pytest.raises(ValueError, match="inconsistent case ID"):
-        split_records([record, record])
-    with pytest.raises(ValueError, match="inconsistent case ID"):
-        split_records([{**record, "truth": {**answer, "case_id": "other"}}])
+class FaultLabTests(unittest.TestCase):
+    def test_observations_and_truth_stay_separate(self):
+        observation = {"case_id": "example", "requests": []}
+        answer = {"case_id": "example", "services": ["db"], "cause": "db_delay"}
+        record = {"observation": observation, "truth": answer, "verified_recovery_requests": 3}
+        self.assertEqual(split_records([record]), ([observation], [answer]))
+        with self.assertRaisesRegex(ValueError, "inconsistent case ID"):
+            split_records([record, record])
+        with self.assertRaisesRegex(ValueError, "inconsistent case ID"):
+            split_records([{**record, "truth": {**answer, "case_id": "other"}}])
 
+    @unittest.skipUnless(
+        os.environ.get("RUN_FAULT_LAB_DOCKER") == "1",
+        "opt-in Docker Compose integration test with cached images",
+    )
+    def test_docker_lab_exports_all_verified_cases(self):
+        stdout = io.StringIO()
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "lab"
+            with redirect_stdout(stdout):
+                run(output, offline=True)
+            cases, truth = [
+                [json.loads(line) for line in (output / name).read_text(encoding="utf-8").splitlines()]
+                for name in ("cases.jsonl", "truth.jsonl")
+            ]
+        summary = json.loads(stdout.getvalue())
 
-@pytest.mark.skipif(
-    os.environ.get("RUN_FAULT_LAB_DOCKER") != "1",
-    reason="opt-in Docker Compose integration test with cached images",
-)
-def test_docker_lab_exports_all_verified_cases(tmp_path, capsys):
-    output = tmp_path / "lab"
-    run(output, offline=True)
-    summary = json.loads(capsys.readouterr().out)
-    cases = [json.loads(line) for line in (output / "cases.jsonl").read_text().splitlines()]
-    truth = [json.loads(line) for line in (output / "truth.jsonl").read_text().splitlines()]
+        self.assertEqual(summary["case_count"], 15)
+        self.assertEqual(len(cases), 15)
+        self.assertEqual(len(truth), 15)
+        self.assertEqual(summary["request_count"], 540)
+        self.assertEqual(summary["verified_recovery_requests"], 45)
+        self.assertEqual([case["case_id"] for case in cases], [label["case_id"] for label in truth])
+        self.assertTrue({tuple(label["services"]) for label in truth} >= {
+            (), ("app",), ("db",), ("network",), ("cache",), ("cache", "db")
+        })
 
-    assert summary["case_count"] == len(cases) == len(truth) == 15
-    assert summary["request_count"] == 360
-    assert summary["verified_recovery_requests"] == 45
-    assert [case["case_id"] for case in cases] == [label["case_id"] for label in truth]
-    assert {tuple(label["services"]) for label in truth} >= {
-        (), ("app",), ("db",), ("network",), ("cache",), ("cache", "db")
-    }
-    for case, label in zip(cases, truth, strict=True):
-        assert set(case) == {"case_id", "requests"}
-        assert len(case["requests"]) == 24
-        for request in case["requests"]:
-            assert request["route"] == "/checkout"
-            assert request["outcome"] in {"ok", "error"}
-            if not label["services"]:
-                assert request["outcome"] == "ok"
-            assert request["duration_ms"] >= 0
-            assert request["spans"]
-            for span in request["spans"]:
-                assert set(span) == {"service", "duration_ms", "self_ms", "error"}
-                assert 0 <= span["self_ms"] <= span["duration_ms"]
-                assert isinstance(span["error"], bool)
-                if span["service"] != "app":
-                    assert span["self_ms"] == span["duration_ms"]
-            *children, app = request["spans"]
-            assert app["service"] == "app"
-            assert app["duration_ms"] == pytest.approx(
-                app["self_ms"] + sum(span["duration_ms"] for span in children), abs=0.003
-            )
+        slow_causes = {"db_delay", "network_delay", "cache_delay", "cache_miss", "compound"}
+        error_counts = {
+            "db_lock": 24, "pool": 24, "network_loss": 12, "dns": 24,
+            "exception": 24, "memory": 16, "threads": 24, "version_v2": 12,
+        }
+        for case, label in zip(cases, truth, strict=True):
+            with self.subTest(cause=label["cause"]):
+                self.assertEqual(set(case), {"case_id", "requests"})
+                self.assertRegex(case["case_id"], r"^[0-9a-f]{32}$")
+                requests = case["requests"]
+                self.assertEqual(len(requests), 36)
+                self.assertEqual(sum(row["outcome"] == "error" for row in requests),
+                                 error_counts.get(label["cause"], 0))
+                healthy = [row for row in requests
+                           if row["outcome"] == "ok" and row["duration_ms"] < 150]
+                self.assertGreaterEqual(len(healthy), 12)
+                if label["cause"] in slow_causes:
+                    self.assertEqual(len(healthy), 12)
+                if not label["services"]:
+                    self.assertEqual(len(healthy), 36)
+                for request in requests:
+                    self.check_request(request)
+
+    def check_request(self, request):
+        self.assertLessEqual(set(request), {"route", "outcome", "duration_ms", "spans", "cache_hit"})
+        self.assertEqual(request["route"], "/checkout")
+        self.assertIn(request["outcome"], {"ok", "error"})
+        self.assertGreaterEqual(request["duration_ms"], 0)
+        self.assertTrue(request["spans"])
+        for span in request["spans"]:
+            self.assertEqual(set(span), {"service", "duration_ms", "self_ms", "error"})
+            self.assertGreaterEqual(span["self_ms"], 0)
+            self.assertLessEqual(span["self_ms"], span["duration_ms"])
+            self.assertIsInstance(span["error"], bool)
+            if span["service"] != "app":
+                self.assertEqual(span["self_ms"], span["duration_ms"])
+        *children, app = request["spans"]
+        self.assertEqual(app["service"], "app")
+        self.assertAlmostEqual(
+            app["duration_ms"], app["self_ms"] + sum(span["duration_ms"] for span in children),
+            delta=0.003,
+        )

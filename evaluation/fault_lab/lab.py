@@ -1,10 +1,12 @@
 import json
 import os
 import queue
+import random
 import socket
 import sys
 import threading
 import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -18,6 +20,9 @@ DB_DSN = "host=db dbname=lab user=lab password=isolated-lab connect_timeout=2"
 FAULT_DELAY = 0.24
 WAIT_LIMIT = 0.12
 REQUESTS = 24
+MATCHED_REQUESTS = 12
+CLIENTS = 2
+SLOW_REQUEST_MS = 150
 
 
 def clock_ms():
@@ -150,7 +155,7 @@ class Application:
             self.database(measure)
             if not hit:
                 # Simulate the cost of rebuilding a checkout response after a miss.
-                time.sleep(WAIT_LIMIT)
+                time.sleep(FAULT_DELAY)
             measure("network", lambda: self.network(index))
             return hit
 
@@ -215,23 +220,23 @@ def serve(role):
         server.serve_forever()
 
 
-# ID, injection, root services, expected errors, spans required to cross the latency threshold.
+# Injection, root services, expected errors, and spans expected to show latency.
 CASES = [
-    ("lab-01", "normal", [], 0, ()),
-    ("lab-02", "unrelated_deploy", [], 0, ()),
-    ("lab-03", "db_delay", ["db"], 0, ("db",)),
-    ("lab-04", "db_lock", ["db"], REQUESTS, ()),
-    ("lab-05", "pool", ["app"], REQUESTS, ()),
-    ("lab-06", "network_delay", ["network"], 0, ("network",)),
-    ("lab-07", "network_loss", ["network"], REQUESTS // 2, ()),
-    ("lab-08", "dns", ["network"], REQUESTS, ()),
-    ("lab-09", "exception", ["app"], REQUESTS, ()),
-    ("lab-10", "memory", ["app"], REQUESTS - 8, ()),
-    ("lab-11", "threads", ["app"], REQUESTS, ()),
-    ("lab-12", "cache_delay", ["cache"], 0, ("cache",)),
-    ("lab-13", "cache_miss", ["cache"], 0, ("app",)),
-    ("lab-14", "version_v2", ["app"], REQUESTS // 2, ()),
-    ("lab-15", "compound", ["cache", "db"], 0, ("cache", "db")),
+    ("normal", [], 0, ()),
+    ("unrelated_deploy", [], 0, ()),
+    ("db_delay", ["db"], 0, ("db",)),
+    ("db_lock", ["db"], REQUESTS, ()),
+    ("pool", ["app"], REQUESTS, ()),
+    ("network_delay", ["network"], 0, ("network",)),
+    ("network_loss", ["network"], REQUESTS // 2, ()),
+    ("dns", ["network"], REQUESTS, ()),
+    ("exception", ["app"], REQUESTS, ()),
+    ("memory", ["app"], REQUESTS - 8, ()),
+    ("threads", ["app"], REQUESTS, ()),
+    ("cache_delay", ["cache"], 0, ("cache",)),
+    ("cache_miss", ["cache"], 0, ("app",)),
+    ("version_v2", ["app"], REQUESTS // 2, ()),
+    ("compound", ["cache", "db"], 0, ("cache", "db")),
 ]
 
 
@@ -263,8 +268,19 @@ def sample(index):
     return request
 
 
+def sample_batch(count):
+    with ThreadPoolExecutor(max_workers=CLIENTS) as load:
+        return list(load.map(sample, range(count)))
+
+
 def collect(case):
-    case_id, mode, services, errors, slow_services = case
+    mode, services, errors, slow_services = case
+    case_id = uuid.uuid4().hex
+    require(call("127.0.0.1", "/configure/normal", "POST")[0] == 200, "setup failed")
+    matched = sample_batch(MATCHED_REQUESTS)
+    require(all(request["outcome"] == "ok" and request["cache_hit"]
+                and request["duration_ms"] < SLOW_REQUEST_MS for request in matched),
+            f"{mode}: matched requests were not healthy")
     lock = None
     try:
         if mode == "db_lock":
@@ -273,14 +289,16 @@ def collect(case):
         if mode == "unrelated_deploy":
             require(ready("unrelated")["version"] == "updated", "control deployment was absent")
         require(call("127.0.0.1", f"/configure/{mode}", "POST")[0] == 200, "injection failed")
-        with ThreadPoolExecutor(max_workers=2) as load:
-            requests = list(load.map(sample, range(REQUESTS)))
+        requests = sample_batch(REQUESTS)
         require(sum(request["outcome"] == "error" for request in requests) == errors,
                 f"{mode}: unexpected error count")
         for service in slow_services:
             require(all(any(span["service"] == service and span["duration_ms"] >= 100
                             for span in request["spans"]) for request in requests),
                     f"{mode}: missing latency on {service}")
+        if slow_services or not services:
+            require(all((request["duration_ms"] >= SLOW_REQUEST_MS) == bool(slow_services)
+                        for request in requests), f"{mode}: unexpected checkout latency")
         if mode == "cache_miss":
             require(all(not request["cache_hit"] for request in requests), "cache was not cold")
     finally:
@@ -289,8 +307,11 @@ def collect(case):
         require(call("127.0.0.1", "/configure/normal", "POST")[0] == 200, "reset failed")
     recovery = [sample(index) for index in range(3)]
     require(all(request["outcome"] == "ok" and request["cache_hit"]
+                and request["duration_ms"] < SLOW_REQUEST_MS
                 and all(span["duration_ms"] < 100 for span in request["spans"])
                 for request in recovery), f"{mode}: recovery failed")
+    requests = matched + requests
+    random.SystemRandom().shuffle(requests)
     return {
         "observation": {"case_id": case_id, "requests": requests},
         "truth": {"case_id": case_id, "services": services, "cause": mode},
