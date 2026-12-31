@@ -1,6 +1,8 @@
 import json
 import unittest
+from datetime import datetime
 
+from incident_platform.hypothesis_gate import assess
 from incident_platform.request_differential import compare_requests, rerank_services
 
 
@@ -104,6 +106,49 @@ class CompareRequestsTests(unittest.TestCase):
 
 
 class RerankServicesTests(unittest.TestCase):
+    def test_assessed_pool_rebuttal_preserves_lock_and_request_evidence(self):
+        at = "2026-01-01T00:00:00Z"
+        timestamp = datetime.fromisoformat(at.replace("Z", "+00:00"))
+        differential = compare_requests(
+            [request("ok", span("db"))] * 5
+            + [request("error", span("db", error=True))] * 5,
+            services=["db"],
+        )
+        for pool_subject in ("pool", "lock"):
+            with self.subTest(pool_subject=pool_subject):
+                observations = [
+                    dict(evidence_id=signal, service="db", subject=subject, signal=signal,
+                         source=source, at=at, value=value, baseline=baseline)
+                    for signal, subject, source, value, baseline in (
+                        ("utilization", pool_subject, "prometheus", 0.2, 0.2),
+                        ("lock_conflict", "lock", "database", 1, 0),
+                        ("error_rate", "lock", "traces", 0.5, 0.05),
+                    )
+                ]
+                findings = assess(observations, service="db", start=timestamp, end=timestamp)
+                levels = {(item["subject"], item["family"]): item["level"] for item in findings}
+                self.assertEqual(levels[pool_subject, "exhaustion"], "rejected")
+                self.assertEqual(levels["lock", "contention"], "confirmed")
+                [result] = rerank_services(
+                    [row("db", 1, observations=observations, findings=findings)], differential,
+                )
+                self.assertEqual(result["ranking"]["status"], "supported")
+                self.assertEqual(result["ranking"]["score"], 6)
+
+    def test_matching_rebuttal_removes_finding_support_but_preserves_request_evidence(self):
+        scope = {"role": "direct", "subject": "pool", "family": "exhaustion"}
+        candidate = row("db", 1, findings=[
+            {**scope, "level": "confirmed", "support_ids": ["full"]},
+            {**scope, "level": "rejected", "counter_ids": ["normal"]},
+        ], observations=[
+            {"service": "db", "evidence_id": "full", "source": "traces"},
+            {"service": "db", "evidence_id": "normal", "source": "prometheus"},
+        ])
+        [result] = rerank_services([candidate], {"db": {"error": {"status": "positive"}}})
+        self.assertEqual(result["ranking"]["adjustments"], [
+            {"reason": "error_request_difference", "points": 3},
+        ])
+
     def test_earliest_service_loses_despite_timing_and_other_support(self):
         requests = [
             request("ok", span("early", error=True), span("actual"))
