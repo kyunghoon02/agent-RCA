@@ -136,6 +136,67 @@ class ActiveInvestigationTests(unittest.TestCase):
         self.assertEqual(result["steps"][0]["outcome"], "failure")
         next_probe.assert_not_called()
 
+    def test_open_plan_reserves_support_and_refutation_before_fallback(self):
+        keys = ("api:lag", "api:wait", "db:errors", "db:load")
+        probes = {key: Mock(return_value=[self.row(key)]) for key in keys}
+        proposal = {
+            "title": "Worker delay", "subject": "api",
+            "checks": [
+                {"key": "api:lag", "expect": "rise", "role": "support"},
+                {"key": "api:wait", "expect": "rise", "role": "support"},
+                {"key": "db:errors", "expect": "rise", "role": "refute"},
+            ],
+        }
+        planner = Mock(return_value={
+            "family": "open", "subject": "api", "keys": list(keys[:3]), "proposal": proposal,
+        })
+        finding = {"family": "open", "subject": "api", "level": "suspected"}
+        gate = Mock(return_value=[finding])
+        module = SimpleNamespace(assess_open=gate)
+        with patch.dict(sys.modules, {"incident_platform.open_hypotheses": module}):
+            result = self.run_investigation(probes, planner=planner, max_probes=3)
+            self.assertEqual(result["probe_keys"], ["api:lag", "db:errors", "api:wait"])
+            self.assertEqual(result["findings"], [finding])
+            saved = result["proposals"]
+            gate.assert_called_once_with(
+                saved, result["observations"], service="api", start=self.now, end=self.now,
+                allowed_keys=keys,
+            )
+            probes["db:load"].assert_not_called()
+            planner.assert_called_once()
+            for probe in probes.values():
+                probe.reset_mock()
+            gate.side_effect = ValueError("validation failed")
+            registered = {"family": "performance", "subject": "api", "level": "suspected"}
+            result = self.run_investigation(
+                probes, Mock(return_value=[registered]), prior_proposals=saved, max_probes=2,
+            )
+            self.assertEqual(result["proposals"], [])
+            self.assertEqual(result["findings"], [registered])
+            result = self.run_investigation(
+                probes, Mock(return_value=[registered]), prior_proposals=saved, max_probes=3,
+            )
+            self.assertEqual(result["probe_keys"], ["api:lag", "db:errors", "api:wait"])
+            self.assertEqual(result["findings"], [registered])
+
+    def test_open_plan_rejects_duplicate_and_unregistered_checks(self):
+        probes = {key: Mock(return_value=[]) for key in ("api:lag", "db:errors")}
+        for key in ("api:lag", "outside:secret"):
+            with self.subTest(key=key):
+                planner = Mock(return_value={
+                    "family": "open", "subject": "api", "keys": ["api:lag", key],
+                    "proposal": {
+                        "title": "Worker delay", "subject": "api",
+                        "checks": [
+                            {"key": "api:lag", "expect": "rise", "role": "support"},
+                            {"key": key, "expect": "rise", "role": "refute"},
+                        ],
+                    },
+                })
+                result = self.run_investigation(probes, planner=planner)
+                self.assertEqual(result["proposals"], [])
+                self.assertEqual([step["method"] for step in result["steps"]], ["fallback"] * 2)
+
     def test_environment_planner_sends_only_opaque_metadata(self):
         response = SimpleNamespace(content=[SimpleNamespace(
             type="text", text='{"family":"performance","subject":"0","keys":["0"]}',
@@ -178,3 +239,38 @@ class ActiveInvestigationTests(unittest.TestCase):
             }],
             "remaining_budget": 1,
         })
+
+        response.content[0].text = json.dumps({
+            "family": "open", "subject": "0", "keys": ["0", "1"],
+            "proposal": {
+                "title": "Worker delay", "subject": "0", "level": "confirmed",
+                "checks": [
+                    {"key": "0", "expect": "rise", "role": "support"},
+                    {"key": "1", "expect": "fall", "role": "refute"},
+                ],
+            },
+        })
+        with patch.dict(sys.modules, {"anthropic": sdk}):
+            result = planner({
+                "remaining_keys": ["internal-prod:private-metric", "core-db:private-count"],
+                "signal_hints": {
+                    "internal-prod:private-metric": "worker_delay",
+                    "core-db:private-count": "Unsafe Raw Label",
+                },
+                "direction_hints": {"internal-prod:another-private-metric": "rise"},
+                "remaining_budget": 2,
+                "findings": [],
+            })
+        self.assertEqual(result["proposal"], {
+            "title": "Worker delay", "subject": "internal-prod",
+            "checks": [
+                {"key": "internal-prod:private-metric", "expect": "rise", "role": "support"},
+                {"key": "core-db:private-count", "expect": "fall", "role": "refute"},
+            ],
+        })
+        payload = json.loads(client.messages.create.call_args.kwargs["messages"][0]["content"])
+        self.assertEqual(payload["catalog"], [
+            {"key": "0", "subject": "0", "signal": "worker_delay"},
+            {"key": "1", "subject": "1", "signal": "1"},
+            {"key": "2", "subject": "0", "signal": "2", "available": False, "direction": "rise"},
+        ])
