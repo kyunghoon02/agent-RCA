@@ -113,6 +113,13 @@ state, attempt count, lease/claim/completion timestamp, worker ID, last error co
 - `selection`이 있으면 `entrypoint`는 알림이 발생한 서비스, `service`는 실제 조사한 서비스다.
   `reason`이 `unique_leader`이면 SLI 순위에서 단독 1위를 선택했고, `entrypoint`이면
   진입점을 조사했다. 이 필드가 없는 이전 조사 결과도 조회할 수 있다.
+- `cross_service.services`에는 서비스별 최초 순위(`original_rank`), 추가 조사 순위(`rank`),
+  이상 시작 시각(`onset`), 전파 또는 독립 발생 후보 여부(`role`)와 해당 서비스의 근거가 담긴다.
+  `relations`는 전파 후보의 출발지(`source`), 도착지(`target`), 판단 근거(`reason`)를 담는다.
+  동점인 서비스는 같은 순위를 사용한다. 근거 ID는 각 서비스 안에서 대조한다.
+- `code_correlations`는 관측과 겹친 파일, 함수, 배포 전후 SHA, 변경 줄과 관측 ID를 담는다.
+  최상위에는 기본 조사 대상의 결과를, 서비스별 항목에는 각 서비스의 결과를 표시한다.
+  원본 코드와 diff는 반환하지 않는다. 변경과 관측의 일치만으로 원인을 확정하지 않는다.
 - `family`가 `open`인 항목의 `title`은 미등록 가설의 이름이다. 기존 유형과 구분해
   상위 가설로 표시하고, 신뢰 단계는 최대 `likely`로 제한한다. 모델이 제안한 검사 계획은
   공개하지 않는다.

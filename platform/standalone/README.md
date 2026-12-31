@@ -275,6 +275,41 @@ docker compose exec investigation-worker python /app/tools/run_investigation_wor
 선택한 서비스가 설정에 없으면 건너뛴다. 기본값은 진입점 조사이며 한 번에 한 서비스를 조사한다.
 Viewer의 추가 조사 패널에서 알림 진입점과 실제 조사 대상을 확인할 수 있다.
 
+여러 서비스를 함께 조사하려면 같은 JSON 최상위에 `"multi_service": {"enabled": true}`를
+추가한다. 기본 조사 대상과 알림 진입점을 우선 포함하고, 조회가 허용된 SLI 상위 후보까지
+최대 세 서비스에 조회 기회 8회를 나눠 배정한다. 각 서비스는 자기 관측값과 과거 사례를 쓴다.
+결제 오류가 주문 오류보다 먼저 시작됐고 주문이 결제를 호출했다면 결제 쪽을 먼저 살펴볼 수 있다.
+시작 시각 차이가 허용 오차 안에 있으면 시간만으로 전파 방향을 정하지 않는다.
+추가 조사 순위와 전파 후보는 원래 보고서의 판정을 바꾸지 않는다.
+
+### 로그와 트레이스 직접 조회
+
+[설정 예시](../../config/examples/deep-probes.json)의 `deep_probes`를 기존 조사 JSON에
+추가하고 `enabled`를 켠다. 조회 대상 서비스와 환경은 기존 설정과 일치해야 한다.
+`.env`에 필요한 주소만 `RCA_DEEP_LOKI_URL`, `RCA_DEEP_TEMPO_URL`로 지정한다.
+워커는 `tenant`를 `X-Scope-OrgID`로 보낸다. 이 헤더는 테넌트를 구분한다.
+별도 인증이 필요하면 인증을 처리하는 내부 프록시를 사용한다. URL에 자격 증명을 넣지 않는다.
+
+- Loki 스트림에는 `cluster_id`, `namespace`, `environment`, `service` 라벨이 필요하다.
+  JSON 로그의 `path`와 `outcome`(`ok`, `error`), `exception`, `frame`을 허용 목록과 대조한다.
+  로그 건수는 요청당 로그가 여러 개일 때 실제 요청 수와 다를 수 있다.
+- Tempo는 리소스의 `k8s.cluster.name`, `k8s.namespace.name`, `deployment.environment.name`,
+  `service.name`을 확인하고 등록한 span 이름별 지연 시간을 비교한다.
+- 조사 구간은 30초부터 1시간까지다. 직전의 같은 길이 구간을 기준으로 삼는다.
+  조사 결과에는 별칭과 집계값을 남긴다. 조회 한도에 걸려 자료가 불완전하면 정상으로 간주하지 않는다.
+
+### 배포와 함수 변경 대조
+
+[코드 대조 예시](../../config/examples/code-correlation.json)의 `code_correlation`을
+기존 설정에 추가한다. `enabled`를 켜고 관측 대상 별칭과 파일, 함수 이름을 연결한다.
+`.env`의 `KRCA_CHECKOUT_GIT_DIR`에 두 배포 커밋을 모두 보유한 로컬 저장소 루트를 지정한 뒤
+`docker compose -f compose.yaml -f compose.code-correlation.yaml up -d --build`로 시작한다.
+두 워커에 해당 저장소가 읽기 전용으로 연결된다.
+
+`lookback_seconds`는 조사 시작 전 배포를 얼마나 거슬러 찾을지 정한다.
+기본값은 0초, 예시는 30분, 상한은 24시간이다. 관측 구간은 늘어나지 않는다.
+배포 전후 SHA와 변경 줄이 관측된 함수에 겹쳐도 해당 배포를 장애 원인으로 확정하지 않는다.
+
 ### 미등록 원인 조사
 
 [캐시 장애 예시](../../config/examples/open-investigation.json)처럼 `open_signals`에
