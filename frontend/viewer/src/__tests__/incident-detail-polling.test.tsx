@@ -1,9 +1,9 @@
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { IncidentDetailView } from "@/components/incident-detail/incident-detail-view";
 import { FixtureViewerAdapter, getViewerAdapter } from "@/lib/adapter";
 import { deriveDiagnosis } from "@/lib/diagnosis";
-import type { InvestigationResponse } from "@/lib/investigation";
+import type { InvestigationFinding, InvestigationResponse } from "@/lib/investigation";
 
 vi.mock("@/lib/adapter", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/adapter")>();
@@ -106,10 +106,59 @@ describe("incident detail request counts", () => {
 
     expect(screen.getByRole("heading", { name: "Direct findings" })).toBeVisible();
     expect(screen.getByRole("heading", { name: "Upstream hypotheses" })).toBeVisible();
+    expect(screen.getByText("All findings in this group are unknown or rejected.")).toBeVisible();
+    expect(screen.getByText("Rejected")).not.toBeVisible();
+    fireEvent.click(screen.getByText("Upstream hypotheses (1 more)"));
     expect(screen.getByText("Rejected")).toBeVisible();
     expect(screen.getByText(/connection count/)).toBeVisible();
-    fireEvent.click(screen.getByText("Counterevidence (1)"));
-    expect(screen.getAllByText("Baseline 0").some((item) => item.closest("details")?.open)).toBe(true);
+    const counterevidence = screen.getByText("Counterevidence (1)");
+    fireEvent.click(counterevidence);
+    expect(within(counterevidence.closest("details")!).getByText("Baseline 0")).toBeVisible();
+  });
+
+  it("prioritizes findings independently and collapses overflow at the engine limit", async () => {
+    const subjects = ["checkout", "cart", "payment", "shipping", "redis", "catalog", "postgres", "gateway"];
+    const families = ["latency", "errors", "availability", "capacity", "deployment", "network", "saturation", "dependency"];
+    const priorities = ["suspected", "likely", "highly_likely", "confirmed"] as const;
+    const inactiveLevels = ["unknown", "rejected"] as const;
+    const findings = subjects.flatMap((subject, subjectIndex) =>
+      families.map((family, familyIndex): InvestigationFinding => ({
+        family,
+        subject,
+        role: subjectIndex < 4 ? "direct" : "upstream",
+        level: familyIndex === 7 ? priorities[subjectIndex % 4] : inactiveLevels[familyIndex % 2],
+        explanation: "",
+        support_ids: [],
+        counter_ids: [],
+        missing_signals: [],
+      })),
+    );
+    await renderDetail(activeId, { findings, observations: [] });
+
+    for (const label of ["Direct findings", "Upstream hypotheses"]) {
+      const group = screen.getByRole("heading", { name: label }).parentElement!;
+      const summary = within(group).getByText(`${label} (29 more)`);
+      const disclosure = summary.closest("details")!;
+      const badges = ["Confirmed", "Highly likely", "Likely", "Suspected", "Unknown", "Rejected"];
+      const items = Array.from(group.querySelectorAll("li"));
+      const badgeFor = (item: HTMLElement) =>
+        within(item).getByText((value) => badges.includes(value)).textContent;
+
+      expect(items.filter((item) => !disclosure.contains(item)).map(badgeFor))
+        .toEqual(["Confirmed", "Highly likely", "Likely"]);
+      expect(disclosure).not.toHaveAttribute("open");
+      expect(within(disclosure).getByText("Suspected")).not.toBeVisible();
+      expect(within(disclosure).getAllByText("Unknown")[0]).not.toBeVisible();
+      expect(within(disclosure).getAllByText("Rejected")[0]).not.toBeVisible();
+
+      fireEvent.click(summary);
+      expect(disclosure).toHaveAttribute("open");
+      expect(items.filter((item) => disclosure.contains(item)).map(badgeFor))
+        .toEqual(["Suspected", ...Array(16).fill("Unknown"), ...Array(12).fill("Rejected")]);
+      expect(within(disclosure).getByText("Suspected")).toBeVisible();
+      fireEvent.click(summary);
+      expect(within(disclosure).getByText("Suspected")).not.toBeVisible();
+    }
   });
 
   it.each([

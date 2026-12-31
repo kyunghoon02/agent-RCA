@@ -22,6 +22,16 @@ const levels: Record<InvestigationFinding["level"], string> = {
   rejected: "Rejected",
 };
 
+const levelPriority: Record<InvestigationFinding["level"], number> = {
+  confirmed: 0,
+  highly_likely: 1,
+  likely: 2,
+  suspected: 3,
+  unknown: 4,
+  rejected: 5,
+};
+const visibleFindingLimit = 3;
+
 interface EvidenceLookup {
   observations: ReadonlyMap<string, InvestigationObservation>;
   evidenceIds: ReadonlySet<string>;
@@ -64,33 +74,35 @@ export function InvestigationPanel({
           )}
         </div>
         {groups.map(({ role, label }) => {
-          const findings = result.findings.filter((finding) => finding.role === role);
+          const findings = result.findings
+            .filter((finding) => finding.role === role)
+            .sort((a, b) => levelPriority[a.level] - levelPriority[b.level]);
           if (!findings.length) return null;
+
+          const visible = findings
+            .slice(0, visibleFindingLimit)
+            .filter(({ level }) => level !== "unknown" && level !== "rejected");
+          const remaining = findings.slice(visible.length);
           return (
             <div key={role} className="space-y-2">
               <h3 className="text-xs font-semibold">{label}</h3>
-              <ul className="space-y-2">
-                {findings.map((finding, index) => (
-                  <li key={index} className="space-y-2 rounded-md border border-border p-2 text-xs">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="break-all font-medium">{finding.subject || finding.family}</span>
-                      {finding.subject && finding.family && (
-                        <span className="break-all text-muted-foreground">{finding.family}</span>
-                      )}
-                      <Badge tone="outline">{levels[finding.level]}</Badge>
-                    </div>
-                    {finding.explanation && <p className="break-words">{finding.explanation}</p>}
-                    <EvidenceReferences label="Supporting evidence" ids={finding.support_ids} lookup={lookup} />
-                    <EvidenceReferences label="Counterevidence" ids={finding.counter_ids} lookup={lookup} />
-                    {finding.missing_signals.length > 0 && (
-                      <p className="break-words text-muted-foreground">
-                        <span className="font-medium">Missing signals</span>{" "}
-                        {finding.missing_signals.join(", ")}
-                      </p>
-                    )}
-                  </li>
-                ))}
-              </ul>
+              {visible.length > 0 ? (
+                <FindingList findings={visible} lookup={lookup} />
+              ) : (
+                <p className="text-xs text-muted-foreground">
+                  All findings in this group are unknown or rejected.
+                </p>
+              )}
+              {remaining.length > 0 && (
+                <details className="text-xs">
+                  <summary className="cursor-pointer font-medium">
+                    {label} ({remaining.length} more)
+                  </summary>
+                  <div className="mt-2">
+                    <FindingList findings={remaining} lookup={lookup} />
+                  </div>
+                </details>
+              )}
             </div>
           );
         })}
@@ -111,6 +123,39 @@ export function InvestigationPanel({
         )}
       </Card>
     </section>
+  );
+}
+
+function FindingList({
+  findings,
+  lookup,
+}: {
+  findings: InvestigationFinding[];
+  lookup: EvidenceLookup;
+}) {
+  return (
+    <ul className="space-y-2">
+      {findings.map((finding, index) => (
+        <li key={index} className="space-y-2 rounded-md border border-border p-2 text-xs">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="break-all font-medium">{finding.subject || finding.family}</span>
+            {finding.subject && finding.family && (
+              <span className="break-all text-muted-foreground">{finding.family}</span>
+            )}
+            <Badge tone="outline">{levels[finding.level]}</Badge>
+          </div>
+          {finding.explanation && <p className="break-words">{finding.explanation}</p>}
+          <EvidenceReferences label="Supporting evidence" ids={finding.support_ids} lookup={lookup} />
+          <EvidenceReferences label="Counterevidence" ids={finding.counter_ids} lookup={lookup} />
+          {finding.missing_signals.length > 0 && (
+            <p className="break-words text-muted-foreground">
+              <span className="font-medium">Missing signals</span>{" "}
+              {finding.missing_signals.join(", ")}
+            </p>
+          )}
+        </li>
+      ))}
+    </ul>
   );
 }
 
