@@ -77,14 +77,14 @@ def _priority_settings(settings):
     return priority
 
 
-def _calibrate_result(settings, incident, identity, start, connect, result):
+def _calibrate_result(settings, labels: dict | None, identity, start, connect, result):
     from .incident_replay import MAX_LIMIT, MAX_PERIOD
     from .investigation_calibration import (
         DowngradePolicy, HistoryScope, ReviewedInvestigation,
         _cohort_matches, calibrate_finding, load_history,
     )
 
-    if not _cohort_matches(incident, "real") or not result.get("findings"):
+    if not _cohort_matches(labels, "real") or not result.get("findings"):
         return result
     days = settings.get("lookback_days", MAX_PERIOD.days)
     limit = settings.get("limit", MAX_LIMIT)
@@ -152,7 +152,11 @@ def _investigate(
     assessment = report.get("sli_assessment")
     if not assessment or incident["status"] != "REPORTED":
         return
-    labels = incident["alert"]["labels"]
+    alert = incident.get("alert")
+    labels = alert.get("labels") if isinstance(alert, Mapping) else None
+    calibration_labels = labels if isinstance(labels, dict) else None
+    if not isinstance(labels, Mapping):
+        labels = {}
     source = incident.get("source_entity") or {}
     scope_sources = {
         "environment": (
@@ -300,7 +304,7 @@ def _investigate(
         )
         if isinstance(calibration, Mapping) and calibration.get("enabled") is True:
             result = _optional_lookup(
-                _calibrate_result, result, calibration, incident, target_identity, start, connect, result
+                _calibrate_result, result, calibration, calibration_labels, target_identity, start, connect, result
             )
         if correlate:
             from .code_correlation import correlate_code

@@ -166,6 +166,23 @@ class DeepRuntimeTests(unittest.TestCase):
                 with self.subTest(marker=marker), patch.dict(labels, {marker: value}):
                     self.assertEqual(self.run_runtime(probes)["findings"], [finding])
             self.assertEqual(load.call_count, 2)
+            self.report["sli_assessment"]["environment"] = self.config["environment"]
+            incident_without_alert = {**self.incident}
+            del incident_without_alert["alert"]
+            for alert_fields in (
+                {},
+                {"alert": []},
+                {"alert": {}},
+                {"alert": {"labels": None}},
+                {"alert": {"labels": []}},
+            ):
+                incident = {**incident_without_alert, **alert_fields}
+                with self.subTest(alert_fields=alert_fields), patch.object(self, "incident", incident):
+                    self.assertEqual(self.run_runtime(probes)["findings"], [finding])
+            self.assertEqual(load.call_count, 2)
+            with patch.dict(self.incident, {"alert": {"labels": {}}}):
+                self.assertEqual(self.run_runtime(probes)["findings"], [{**finding, "level": "suspected"}])
+            self.assertEqual(load.call_count, 3)
             load.side_effect = OSError("history unavailable")
             with self.assertLogs("incident_platform.investigation_runtime", level="WARNING"):
                 self.assertEqual(self.run_runtime(probes)["findings"], [finding])
