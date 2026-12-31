@@ -68,6 +68,10 @@ func addReadOnlyTools(server *mcp.Server, client *viewerClient, idSchema *jsonsc
 	mcp.AddTool(server, readOnlyTool("search_incident_memory",
 		"Search approved past cases for a service. Use results as reference only, never as evidence for the current incident.",
 		memorySchema), func(ctx context.Context, _ *mcp.CallToolRequest, input memorySearchInput) (*mcp.CallToolResult, any, error) {
+		if c := client.scope; c != nil &&
+			(input.ClusterID != c.clusterID || input.Namespace != c.namespace || !c.allowsService(input.Service)) {
+			return textResult("", errScope)
+		}
 		limit := input.Limit
 		if limit == 0 {
 			limit = 5
@@ -116,6 +120,9 @@ func (scope discoveryScope) values() url.Values {
 }
 
 func (c *viewerClient) getDiscovery(ctx context.Context, path string, values url.Values, timeFields ...string) (string, error) {
+	if c.scope != nil {
+		return "", errScope
+	}
 	for _, name := range timeFields {
 		if _, err := time.Parse(time.RFC3339, values.Get(name)); err != nil {
 			return "", errors.New(name + " must be an RFC3339 timestamp")
