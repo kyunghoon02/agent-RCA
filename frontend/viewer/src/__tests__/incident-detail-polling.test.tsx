@@ -116,6 +116,48 @@ describe("incident detail request counts", () => {
     expect(within(counterevidence.closest("details")!).getByText("Baseline 0")).toBeVisible();
   });
 
+  it("identifies the service, alert entry point, and unconfirmed upstream hypothesis", async () => {
+    await renderDetail(activeId, {
+      selection: { service: "cart", entrypoint: "checkout", reason: "unique_leader" },
+      findings: [{
+        family: "open",
+        title: "Cache connection pressure",
+        subject: "cache",
+        role: "upstream",
+        level: "likely",
+        support_ids: ["ev-support"],
+        counter_ids: ["ev-counter"],
+        missing_signals: ["connection count"],
+        explanation: "Timeouts rose during the incident.",
+      }],
+      observations: [],
+    });
+
+    const panel = within(screen.getByRole("region", { name: "Additional investigation" }));
+    expect(panel.getByText("Service investigated").nextElementSibling).toHaveTextContent("cart");
+    expect(panel.getByText("Alert entry point").nextElementSibling).toHaveTextContent("checkout");
+    expect(panel.getByText("Selection reason").nextElementSibling)
+      .toHaveTextContent("Only service ranked first during initial triage.");
+    const upstream = within(panel.getByRole("heading", { name: "Upstream hypotheses" }).parentElement!);
+    expect(upstream.getByText("Cache connection pressure")).toBeVisible();
+    expect(upstream.getByText("Unconfirmed causal hypothesis")).toBeVisible();
+    expect(upstream.getByText("Likely")).toBeVisible();
+    expect(upstream.getByText("ev-support")).not.toBeVisible();
+    fireEvent.click(upstream.getByText("Supporting evidence (1)"));
+    expect(upstream.getByText("ev-support")).toBeVisible();
+    expect(upstream.getByText("Counterevidence (1)")).toBeVisible();
+    expect(upstream.getByText(/connection count/)).toBeVisible();
+  });
+
+  it("shows selection at the alert entry point even without observations or findings", async () => {
+    await renderDetail(activeId, {
+      selection: { service: "checkout", entrypoint: "checkout", reason: "entrypoint" },
+      findings: [],
+      observations: [],
+    });
+    expect(screen.getByText("Investigation used the alert entry point.")).toBeVisible();
+  });
+
   it("prioritizes findings independently and collapses overflow at the engine limit", async () => {
     const subjects = ["checkout", "cart", "payment", "shipping", "redis", "catalog", "postgres", "gateway"];
     const families = ["latency", "errors", "availability", "capacity", "deployment", "network", "saturation", "dependency"];

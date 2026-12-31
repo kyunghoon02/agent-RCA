@@ -218,11 +218,16 @@ class ActiveInvestigationWireTests(unittest.TestCase):
         with urlopen(request, timeout=5) as response:
             self.assertEqual(response.status, HTTPStatus.OK)
             payload = json.load(response)
+        expected_investigation = {
+            "findings": result["findings"],
+            "observations": result["observations"],
+        }
+        if "selection" in result:
+            expected_investigation["selection"] = {
+                field: result["selection"][field] for field in ("service", "entrypoint", "reason")
+            }
         self.assertEqual(payload, {
             "schema_version": "1.0.0",
             "incident_id": incident_id,
-            "investigation": {
-                "findings": result["findings"],
-                "observations": result["observations"],
-            },
+            "investigation": expected_investigation,
         })

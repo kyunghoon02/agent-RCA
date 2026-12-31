@@ -49,7 +49,8 @@ export function InvestigationPanel({
   onFocusEvidence: (id: string) => void;
   stale: boolean;
 }) {
-  if (!result.findings.length && !result.observations.length) return null;
+  const { selection } = result;
+  if (!selection && !result.findings.length && !result.observations.length) return null;
 
   const lookup: EvidenceLookup = {
     observations: new Map(result.observations.map((item) => [item.evidence_id, item])),
@@ -73,6 +74,26 @@ export function InvestigationPanel({
             </p>
           )}
         </div>
+        {selection && (
+          <dl className="space-y-1 break-words text-xs">
+            <div>
+              <dt className="inline font-medium">Service investigated</dt>{" "}
+              <dd className="inline">{selection.service}</dd>
+            </div>
+            <div>
+              <dt className="inline font-medium">Alert entry point</dt>{" "}
+              <dd className="inline">{selection.entrypoint}</dd>
+            </div>
+            <div>
+              <dt className="inline font-medium">Selection reason</dt>{" "}
+              <dd className="inline">
+                {selection.reason === "unique_leader"
+                  ? "Only service ranked first during initial triage."
+                  : "Investigation used the alert entry point."}
+              </dd>
+            </div>
+          </dl>
+        )}
         {groups.map(({ role, label }) => {
           const findings = result.findings
             .filter((finding) => finding.role === role)
@@ -138,8 +159,15 @@ function FindingList({
       {findings.map((finding, index) => (
         <li key={index} className="space-y-2 rounded-md border border-border p-2 text-xs">
           <div className="flex flex-wrap items-center gap-2">
-            <span className="break-all font-medium">{finding.subject || finding.family}</span>
-            {finding.subject && finding.family && (
+            <span className="break-words font-medium">
+              {finding.title || finding.subject || finding.family}
+            </span>
+            {finding.title && finding.subject && (
+              <span className="break-all text-muted-foreground">{finding.subject}</span>
+            )}
+            {finding.family === "open" ? (
+              <span className="text-muted-foreground">Unconfirmed causal hypothesis</span>
+            ) : finding.subject && finding.family && (
               <span className="break-all text-muted-foreground">{finding.family}</span>
             )}
             <Badge tone="outline">{levels[finding.level]}</Badge>
