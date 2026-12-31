@@ -44,6 +44,69 @@ class InteractiveOnboardingTest(unittest.TestCase):
         self.assertEqual((code, result["status"]), (130, "cancelled"))
         self.assertFalse(self.project.exists())
 
+    def test_interactive_explains_integrations_before_confirmation_and_reports_next_steps(self):
+        repository = self.project.with_name("repo")
+        subprocess.run(["git", "init", "-q", str(repository)], check=True)
+        subprocess.run(["git", "-C", str(repository), "-c", "user.name=Test", "-c", "user.email=test@example.org",
+                        "commit", "-qm", "Initial commit", "--allow-empty"], check=True)
+        output, prompts = io.StringIO(), io.StringIO()
+        with (redirect_stdout(output), redirect_stderr(prompts),
+              patch("tools.rca_setup_probe.detect", return_value={
+                  "services": [{"service": "catalog", "operation": "GET /items"}],
+              }),
+              patch.dict(os.environ, {"ANTHROPIC_API_KEY": "model-secret"}),
+              patch("builtins.input", side_effect=["", "", "", "1", "y", str(repository),
+                                                  "y", "python", "anthropic", "y"]) as read):
+            self.assertEqual(cli.main(["init", "--interactive", "--project-dir", str(self.project),
+                                       "--prometheus-url", "http://metrics.test/private-path"]), 0)
+            self.assertEqual(read.call_count, 10)
+        transcript = prompts.getvalue()
+        for explanation, question in (
+            ("읽기 전용", "Git 저장소를 연결할까요"),
+            ("4318", "OpenTelemetry를 설정할까요"),
+            ("요금이 발생", "RCA 모델 (anthropic/off"),
+            ("선택한 설정", "이 설정으로 초기화할까요"),
+        ):
+            self.assertLess(transcript.index(explanation), transcript.index(question))
+        for choice in ("catalog", "GET /items", "python", "anthropic", "임베딩"):
+            self.assertIn(choice, transcript)
+        completion = output.getvalue()
+        for detail in ("초기화를 완료", "adapter.yaml", "compose.git.yaml", "otel/README.md",
+                       "agent-rca status", "agent-rca doctor"):
+            self.assertIn(detail, completion)
+        state = json.loads((self.project / "otel" / "settings.json").read_text(encoding="utf-8"))
+        for secret in ("model-secret", "private-path", state["token"]):
+            self.assertNotIn(secret, transcript + completion)
+        self.assertEqual(self.run_cli("status")[1]["git"].split(". ")[1], "Mapping needed")
+        output = io.StringIO()
+        with redirect_stdout(output), patch.dict(os.environ, {"ANTHROPIC_API_KEY": ""}):
+            self.assertEqual(cli.main(["status", "--project-dir", str(self.project)]), 0)
+        self.assertIn("OpenTelemetry  catalog (python)", output.getvalue())
+        self.assertIn("RCA 모델  ANTHROPIC_API_KEY 필요", output.getvalue())
+
+    def test_otel_connect_protects_settings_in_legacy_project(self):
+        self.assertEqual(self.run_cli("init")[0], 0)
+        subprocess.run(["git", "init", "-q", str(self.project)], check=True)
+        root_ignore = self.project / ".gitignore"
+        root_ignore.write_bytes(b"/.env\n/custom.txt\n")
+        connect = ("connect", "otel", "--language", "python", "--service", "catalog")
+        self.assertEqual(self.run_cli(*connect)[0], 0)
+        settings = self.project / "otel" / "settings.json"
+        original = settings.read_bytes()
+        ignored = subprocess.run(["git", "-C", str(self.project), "check-ignore", "otel/settings.json"],
+                                 capture_output=True, text=True, check=True)
+        self.assertEqual(ignored.stdout.strip(), "otel/settings.json")
+        self.assertEqual(self.run_cli(*connect)[0], 0)
+        self.assertEqual(settings.read_bytes(), original)
+        self.assertEqual(self.run_cli("disconnect", "otel")[0], 0)
+        self.assertEqual(root_ignore.read_bytes(), b"/.env\n/custom.txt\n")
+        root_ignore.unlink()
+        self.assertEqual(self.run_cli(*connect)[0], 0)
+        self.assertFalse(root_ignore.exists())
+        self.assertEqual(subprocess.run(
+            ["git", "-C", str(self.project), "check-ignore", "-q", "otel/settings.json"]
+        ).returncode, 0)
+
     def test_bare_init_auto_prompts_only_on_tty(self):
         with (patch.object(cli.sys.stdin, "isatty", return_value=True),
               patch.object(cli.sys.stdout, "isatty", return_value=True),

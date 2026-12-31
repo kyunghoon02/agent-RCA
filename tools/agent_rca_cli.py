@@ -166,15 +166,26 @@ def load_init_options(args):
     args.integrations = {key: values[key] for key in INTEGRATIONS if key in values}
 
 
-def ask(label, default=""):
-    print(f"{label} [{default}]: ", end="", flush=True, file=sys.stderr)
+def public_endpoint(value):
+    # Endpoint paths may contain credentials.
+    if value:
+        parsed = urlsplit(value)
+        return f"{parsed.scheme}://{parsed.netloc}" + ("/[redacted]" if parsed.path.rstrip("/") else "")
+    return None
+
+
+def ask(label, default="", *, display_default=None):
+    shown = default if display_default is None else display_default
+    print(f"{label} [{shown}]: ", end="", flush=True, file=sys.stderr)
     return input().strip() or default
 
 
 def interactive_init(args):
     args.project_dir = Path(ask("프로젝트 경로", str(args.project_dir)))
     args.namespace = name(ask("네임스페이스", args.namespace))
-    args.prometheus_url = endpoint(ask("Prometheus 주소", args.prometheus_url))
+    prometheus_url = endpoint(args.prometheus_url)
+    args.prometheus_url = endpoint(ask("Prometheus 주소", prometheus_url,
+                                       display_default=public_endpoint(prometheus_url)))
     try:
         probe = import_module("tools.rca_setup_probe")
     except ModuleNotFoundError as error:
@@ -203,15 +214,37 @@ def interactive_init(args):
     if selected == "0":
         args.service = ask("서비스 이름", args.service)
         args.operation = ask("작업 이름", args.operation)
-    if integration("git", required=False) and ask("Git 저장소를 연결할까요? (y/N)", "n").lower() == "y":
-        args.integrations["git"] = {"path": ask("Git 저장소 경로", "."), "service": args.service}
-    if integration("otel", required=False) and ask("OpenTelemetry를 설정할까요? (y/N)", "n").lower() == "y":
-        args.integrations["otel"] = {
-            "language": ask("애플리케이션 언어 (python/java/node/generic)", "generic"),
-            "service": args.service,
-        }
+    if integration("git", required=False):
+        print("Git은 장애와 관련된 변경을 찾는 데 쓰입니다. 로컬 .git의 커밋 이력과 원격 저장소 메타데이터를 읽기 전용으로 사용합니다.",
+              file=sys.stderr)
+        if ask("Git 저장소를 연결할까요? (y/N)", "n").lower() == "y":
+            args.integrations["git"] = {"path": ask("Git 저장소 경로", "."), "service": args.service}
+    if integration("otel", required=False):
+        print("OpenTelemetry는 trace로 서비스 간 호출 관계를 찾습니다. 로컬 TCP 포트 4318이 필요하며 앱 계측 및 재시작은 직접 해야 합니다.",
+              file=sys.stderr)
+        if ask("OpenTelemetry를 설정할까요? (y/N)", "n").lower() == "y":
+            args.integrations["otel"] = {
+                "language": ask("애플리케이션 언어 (python/java/node/generic)", "generic"),
+                "service": args.service,
+            }
+    print("Anthropic은 장애 분석 보고서를 생성합니다. 분석 근거가 외부 API로 전송되고 요금이 발생할 수 있습니다. "
+          "이 설정으로 임베딩은 활성화되지 않습니다.", file=sys.stderr)
     args.model = model_option(ask("RCA 모델 (anthropic/off, Anthropic은 ANTHROPIC_API_KEY 환경 변수 필요)",
                                   args.model))
+    git = args.integrations.get("git")
+    otel = args.integrations.get("otel")
+    print(
+        f"선택한 설정\n"
+        f"  프로젝트  {str(args.project_dir)!r}\n"
+        f"  범위  {args.environment!r} / {args.cluster!r} / {args.namespace!r}\n"
+        f"  서비스와 작업  {args.service!r} / {args.operation!r}\n"
+        f"  Prometheus  {public_endpoint(args.prometheus_url)}\n"
+        f"  알림과 포트  {args.alertname!r} / Webhook {args.webhook_port} / Viewer {args.viewer_port}\n"
+        f"  Git  {repr(git['path']) if git else '연결 안 함'}\n"
+        f"  OpenTelemetry  {repr(otel['language']) if otel else '연결 안 함'}\n"
+        f"  RCA 모델  {args.model}",
+        file=sys.stderr,
+    )
     return ask("이 설정으로 초기화할까요? (y/N)", "n").lower() == "y"
 
 
@@ -650,13 +683,6 @@ def connection_status(project, config):
 
 
 def config_view(project, config, adapter):
-    # Only expose known public fields. Endpoint paths may contain credentials.
-    def public_endpoint(value):
-        if value:
-            parsed = urlsplit(value)
-            return f"{parsed.scheme}://{parsed.netloc}" + ("/[redacted]" if parsed.path.rstrip("/") else "")
-        return None
-
     values = compose_env(project, adapter)
     return {
         "cluster": adapter.cluster_id,
@@ -743,6 +769,33 @@ def parser():
     return cli
 
 
+def print_init_completion(args):
+    print(f"프로젝트 초기화를 완료했습니다. {str(args.project_dir)!r}")
+    print("adapter.yaml에서 서비스·작업에 맞는 Prometheus 지표와 알림 매핑을 확인하고 필요한 항목을 수정하세요.")
+    if "git" in args.integrations:
+        print("Git 변경 분석에는 함수 매핑과 조사 프로브가 필요합니다. compose.git.yaml에서 확인하세요.")
+    if "otel" in args.integrations:
+        print("otel/README.md에 따라 앱을 계측하고 재시작하세요. otel/settings.json은 비공개로 유지하세요.")
+    if args.model == "anthropic":
+        print("실행 환경에 ANTHROPIC_API_KEY를 설정하세요.")
+    print("agent-rca status로 연결 설정을 확인하고 agent-rca doctor로 실행 환경과 지표를 검사하세요. "
+          "사용자 지정 경로를 썼다면 두 명령에 --project-dir을 지정하세요.")
+
+
+def print_connection_status(result):
+    labels = {"prometheus": "Prometheus", "model": "RCA 모델", "git": "Git", "otel": "OpenTelemetry"}
+    states = {
+        "configured": "설정됨",
+        "disconnected": "연결 안 함",
+        "disabled": "비활성",
+        "missing ANTHROPIC_API_KEY": "ANTHROPIC_API_KEY 필요",
+        "unavailable": "설정 기능을 사용할 수 없음",
+        "Git is disconnected.": "연결 안 함",
+    }
+    for target, state in result.items():
+        print(f"{labels[target]}  {states.get(state, state)}")
+
+
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     args = parser().parse_args(argv)
@@ -762,7 +815,11 @@ def main(argv=None):
     except Exception:
         # Parser errors can contain full config values. Do not replay them.
         result, code = {"status": "error", "detail": "Check project files, adapter schema and read permissions."}, 1
-    if args.json or "status" not in result:
+    if not args.json and args.command == "status" and code == 0:
+        print_connection_status(result)
+    elif not args.json and args.command == "init" and args.interactive and result["status"] == "initialized":
+        print_init_completion(args)
+    elif args.json or "status" not in result:
         print(json.dumps(result, indent=2, ensure_ascii=args.json))
     else:
         print(result["status"])

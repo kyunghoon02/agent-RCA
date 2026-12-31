@@ -13,6 +13,8 @@ DIRECTORY = "otel"
 STATE = "settings.json"
 OVERRIDE = "compose.yaml"
 GUIDE = "README.md"
+IGNORE = ".gitignore"
+IGNORE_RULE = f"/{STATE}\n"
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,62}")
 ENDPOINT = "http://127.0.0.1:4318/v1/traces"
 IMAGES = """services:
@@ -61,8 +63,13 @@ def _read(project):
     if not directory.exists():
         return None
     try:
-        if {item.name for item in directory.iterdir()} != {STATE, OVERRIDE, GUIDE}:
+        filenames = {item.name for item in directory.iterdir()}
+        if filenames - {IGNORE} != {STATE, OVERRIDE, GUIDE}:
             raise ValueError
+        if IGNORE in filenames:
+            ignore = directory / IGNORE
+            if ignore.is_symlink() or not ignore.is_file() or ignore.read_text(encoding="utf-8") != IGNORE_RULE:
+                raise ValueError
         paths = [directory / name for name in (STATE, OVERRIDE, GUIDE)]
         if any(path.is_symlink() or not path.is_file() for path in paths):
             raise ValueError
@@ -185,6 +192,7 @@ def configure(project: Path, options: dict) -> str:
             STATE: json.dumps(settings, indent=2) + "\n",
             OVERRIDE: IMAGES,
             GUIDE: _guide(settings),
+            IGNORE: IGNORE_RULE,
         }.items():
             path = staging / name
             path.touch(mode=0o600, exist_ok=False)
