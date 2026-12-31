@@ -1,5 +1,6 @@
 """Unit checks for the local lab application (install its requirements first)."""
 
+import asyncio
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -43,6 +44,23 @@ def test_monolith_reports_db_and_profile_failures():
 
     fields = main.write_log.await_args.args[2]
     assert fields["failures"] == [
+        {"dependency": "db", "error": "LockNotAvailable", "sqlstate": "55P03"},
+        {"dependency": "profile", "error": "timeout"},
+    ]
+
+
+def test_orders_preserves_db_failure_when_profile_request_times_out():
+    async def slow_profile(*args, **kwargs):
+        await asyncio.sleep(10)
+
+    main.check_item.side_effect = main.DependencyFailure("db", "LockNotAvailable", sqlstate="55P03")
+    app = main.create_app("orders")
+    with TestClient(app) as client:
+        with patch.object(app.state.client, "get", side_effect=slow_profile) as get:
+            assert client.get("/checkout").status_code == 503
+
+    get.assert_awaited_once()
+    assert main.write_log.await_args.args[2]["failures"] == [
         {"dependency": "db", "error": "LockNotAvailable", "sqlstate": "55P03"},
         {"dependency": "profile", "error": "timeout"},
     ]
