@@ -1,7 +1,71 @@
 import { fireEvent, render, screen, within } from "@testing-library/react";
 
 import { InvestigationPanel } from "@/components/incident-detail/investigation-panel";
-import type { InvestigationObservation } from "@/lib/investigation";
+import type { InvestigationObservation, MemoryGuidance } from "@/lib/investigation";
+
+const memoryGuidance: MemoryGuidance = {
+  status: "matched",
+  suggested_keys: ["pool.saturation"],
+  used_keys: ["pool.queue"],
+  countercheck_keys: ["db.latency"],
+  missing_keys: ["pool.wait_time"],
+};
+
+it("shows historical guidance on its own without exposing its keys as evidence links", () => {
+  const onFocusEvidence = vi.fn();
+  render(<InvestigationPanel
+    result={{ findings: [], observations: [], memory_guidance: memoryGuidance }}
+    evidenceIds={["pool.queue"]}
+    onFocusEvidence={onFocusEvidence}
+    stale={false}
+  />);
+
+  expect(screen.getByRole("heading", { name: "Investigation memory" })).toBeVisible();
+  expect(screen.getByText(/Current findings rely on observations/)).toBeVisible();
+  for (const [label, key] of [
+    ["Suggested checks", "pool.saturation"],
+    ["Hints used to guide checks", "pool.queue"],
+    ["Counterchecks", "db.latency"],
+    ["Missing data to collect for the incident window", "pool.wait_time"],
+  ]) {
+    expect(screen.getByText(label).nextElementSibling).toHaveTextContent(key);
+  }
+  expect(screen.queryByRole("button", { name: "pool.queue" })).toBeNull();
+});
+
+it("localizes why guidance stopped even when there are no keys", () => {
+  render(<InvestigationPanel
+    result={{
+      findings: [], observations: [],
+      memory_guidance: {
+        status: "no_match", suggested_keys: [], used_keys: [], countercheck_keys: [], missing_keys: [],
+      },
+    }}
+    evidenceIds={[]}
+    onFocusEvidence={vi.fn()}
+    stale={false}
+    language="ko"
+  />);
+
+  expect(screen.getByRole("heading", { name: "조사 메모리" }).parentElement).toHaveAttribute("lang", "ko");
+  expect(screen.getByText(/관련 과거 기록을 찾지 못했습니다/)).toBeVisible();
+});
+
+it("preserves investigation content when optional guidance is malformed", () => {
+  render(<InvestigationPanel
+    result={{
+      findings: [], observations: [],
+      selection: { service: "cart", entrypoint: "checkout", reason: "unique_leader" },
+      memory_guidance: { ...memoryGuidance, missing_keys: [null] } as unknown as MemoryGuidance,
+    }}
+    evidenceIds={[]}
+    onFocusEvidence={vi.fn()}
+    stale={false}
+  />);
+
+  expect(screen.getByText("Service investigated")).toBeVisible();
+  expect(screen.queryByRole("heading", { name: "Investigation memory" })).toBeNull();
+});
 
 it("shows tied and independent candidates, with evidence scoped to each service", () => {
   const observation: InvestigationObservation = {

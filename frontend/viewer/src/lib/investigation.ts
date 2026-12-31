@@ -97,10 +97,29 @@ export interface CrossServiceInvestigation {
   relations: { source: string; target: string; reason: string }[];
 }
 
+const memoryGuidanceStatuses = ["matched", "no_match", "review", "unavailable", "shadow"] as const;
+const memoryGuidanceKeyFields = ["suggested_keys", "used_keys", "countercheck_keys", "missing_keys"] as const;
+
+export type MemoryGuidance = {
+  status: (typeof memoryGuidanceStatuses)[number];
+} & Record<(typeof memoryGuidanceKeyFields)[number], string[]>;
+
+export function isMemoryGuidance(value: unknown): value is MemoryGuidance {
+  if (!value || typeof value !== "object" || !("status" in value)) return false;
+  if (!memoryGuidanceStatuses.some((status) => status === value.status)) return false;
+
+  const fields = value as Record<string, unknown>;
+  return memoryGuidanceKeyFields.every((field) => {
+    const keys = fields[field];
+    return Array.isArray(keys) && keys.every((key) => typeof key === "string");
+  });
+}
+
 export interface InvestigationResponse {
   incident_id: string;
   status?: InvestigationStatus;
   investigation: {
+    memory_guidance?: MemoryGuidance;
     findings: InvestigationFinding[];
     observations: InvestigationObservation[];
     cross_service?: CrossServiceInvestigation;

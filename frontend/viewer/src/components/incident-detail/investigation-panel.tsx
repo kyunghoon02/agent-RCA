@@ -2,6 +2,9 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { formatTimestamp } from "@/lib/format";
+import { isMemoryGuidance } from "@/lib/investigation";
+import type { ProseLanguage } from "@/lib/report-language";
+import { MemoryGuidanceSummary } from "./memory-guidance-summary";
 import { RequestComparison } from "./request-comparison";
 import type {
   CodeOverlap,
@@ -124,17 +127,21 @@ export function InvestigationPanel({
   evidenceIds,
   onFocusEvidence,
   stale,
+  language = "en",
 }: {
   result: InvestigationResponse["investigation"];
   status?: InvestigationStatus;
   evidenceIds: string[];
   onFocusEvidence: (id: string) => void;
   stale: boolean;
+  language?: ProseLanguage;
 }) {
   const crossService = result?.cross_service;
   const overlaps = result?.code_correlations;
+  const guidance = result?.memory_guidance;
+  const hasGuidance = isMemoryGuidance(guidance);
   const hasOriginal = result && (result.selection || result.findings.length || result.observations.length);
-  if (!status && !hasOriginal && !crossService && !overlaps?.length) return null;
+  if (!status && !hasOriginal && !crossService && !overlaps?.length && !hasGuidance) return null;
 
   const lookup: EvidenceLookup = {
     observations: new Map(result?.observations.map((item) => [item.evidence_id, item])),
@@ -159,6 +166,7 @@ export function InvestigationPanel({
           )}
         </div>
         {status && <StatusSummary status={status} />}
+        {hasGuidance && <MemoryGuidanceSummary guidance={guidance} language={language} />}
         {crossService && <ServiceReassessment result={crossService} />}
         {overlaps && <CodeOverlaps overlaps={overlaps} lookup={lookup} />}
         {result && Boolean(hasOriginal) && (crossService ? (
