@@ -29,7 +29,13 @@ export function readAnalysisUpdate(
   if (status !== "confirmed" && status !== "suspected" && status !== "inconclusive") return;
   if (!Array.isArray(cause_candidates) || !cause_candidates.every(isCandidate)) return;
   if (stop_reason !== null && !isNonEmptyString(stop_reason)) return;
-  if (status !== "inconclusive" && !cause_candidates.some(({ support_ids }) => support_ids.length > 0)) return;
+  if (status === "confirmed") {
+    const [candidate] = cause_candidates;
+    if (cause_candidates.length !== 1 || candidate.level !== "confirmed" || candidate.support_ids.length === 0) return;
+  } else {
+    if (cause_candidates.some(({ level }) => level === "confirmed")) return;
+    if (status === "suspected" && !cause_candidates.some(({ support_ids }) => support_ids.length > 0)) return;
+  }
 
   return { report_id, status, cause_candidates, stop_reason };
 }

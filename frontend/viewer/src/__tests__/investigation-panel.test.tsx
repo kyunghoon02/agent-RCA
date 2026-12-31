@@ -160,6 +160,18 @@ it("shows a stop-only response with the next action in English", () => {
   expect(screen.getByText(/Check the highest-priority remaining signals first/)).toHaveAttribute("lang", "en");
 });
 
+it("explains why sufficient evidence ended an investigation early", () => {
+  render(<InvestigationPanel
+    result={{ findings: [], observations: [], stop_reason: "sufficient_evidence" }}
+    evidenceIds={[]}
+    onFocusEvidence={vi.fn()}
+    stale={false}
+  />);
+
+  expect(screen.getByText("Sufficient evidence collected")).toBeVisible();
+  expect(screen.getByText(/verified a directly observed failure mechanism/)).toHaveAttribute("lang", "en");
+});
+
 it("scopes guidance and stop reasons to the selected service and suppresses original duplicates", () => {
   const service = {
     original_rank: null, rank: null, onset: null, role: "",

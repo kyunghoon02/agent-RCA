@@ -84,7 +84,7 @@ describe("incident detail request counts", () => {
       status: "suspected",
       cause_candidates: [{
         resource: "redis",
-        family: "dependency",
+        family: "saturation",
         level: "likely",
         support_ids: [detail.evidence[0].evidence_id, "investigation-observation"],
       }],
@@ -117,12 +117,14 @@ describe("incident detail request counts", () => {
         ...update,
         status: "confirmed",
         cause_candidates: [{ ...update.cause_candidates[0], level: "confirmed" }],
-        stop_reason: null,
+        stop_reason: "sufficient_evidence",
       },
     });
     await advance(baseline ? 2_000 : 15_000);
     expect(diagnosis.getByText("확정", { exact: true })).toBeVisible();
     expect(diagnosis.getByText("최초 분석")).toBeVisible();
+    expect(diagnosis.getByText("충분한 근거 확보")).toBeVisible();
+    expect(diagnosis.getByText(/직접 관측한 장애 기전/)).toHaveAttribute("lang", "ko");
     expect(diagnosis.queryByText("시간 한도 도달")).not.toBeInTheDocument();
     expect(fetchDetail).toHaveBeenCalledTimes(4);
   });
@@ -150,6 +152,37 @@ describe("incident detail request counts", () => {
       expect(screen.getByRole("button", { name: "Open RCA Report" })).toBeVisible();
     },
   );
+
+  it.each([
+    { status: "confirmed", levels: [], supportIds: [] },
+    { status: "confirmed", levels: ["likely"], supportIds: ["observation"] },
+    { status: "confirmed", levels: ["confirmed"], supportIds: [] },
+    { status: "confirmed", levels: ["confirmed", "likely"], supportIds: ["observation"] },
+    { status: "confirmed", levels: ["confirmed", "confirmed"], supportIds: ["observation"] },
+    { status: "suspected", levels: ["confirmed"], supportIds: ["observation"] },
+    { status: "inconclusive", levels: ["confirmed"], supportIds: ["observation"] },
+  ] as const)("keeps the initial diagnosis for conflicting verdicts ($status, $levels, $supportIds)", async ({
+    status, levels, supportIds,
+  }) => {
+    const { detail, fetchDetail } = await renderDetail("inc-frontend-0003");
+    fetchDetail.mockResolvedValue({
+      ...detail,
+      analysis_update: {
+        report_id: detail.reports[0].report.report_id,
+        status,
+        cause_candidates: levels.map((level, index) => ({
+          resource: index === 0 ? "redis" : "database",
+          family: "saturation",
+          level,
+          support_ids: [...supportIds],
+        })),
+        stop_reason: null,
+      },
+    });
+    await advance(baseline ? 2_000 : 15_000);
+    expect(screen.queryByRole("heading", { name: "최신 진단" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Open RCA Report" })).toBeVisible();
+  });
 
   it("shows separate findings and lets readers inspect counterevidence", async () => {
     const finding = {

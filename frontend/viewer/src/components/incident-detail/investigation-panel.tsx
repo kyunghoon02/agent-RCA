@@ -102,6 +102,7 @@ const stopDetails = {
     result_missing: ["Investigation result missing", "Check the job queue and result storage."],
     investigation_error: ["Investigation failed", "Check the worker logs for the error."],
     probes_exhausted: ["Available probes completed", "If evidence is insufficient, check for additional telemetry."],
+    sufficient_evidence: ["Sufficient evidence collected", "The investigation verified a directly observed failure mechanism and ended early."],
   },
   ko: {
     time_budget: ["시간 한도 도달", "장애 시간대의 남은 신호를 조회하세요."],
@@ -110,6 +111,7 @@ const stopDetails = {
     result_missing: ["조사 결과 없음", "작업 대기열과 결과 저장소를 확인하세요."],
     investigation_error: ["조사 실행 오류", "워커 로그에서 오류를 확인하세요."],
     probes_exhausted: ["준비된 조회 완료", "증거가 부족하면 추가 계측 데이터를 확인하세요."],
+    sufficient_evidence: ["충분한 근거 확보", "직접 관측한 장애 기전을 확인해 조사를 조기에 종료했습니다."],
   },
 } satisfies Record<ProseLanguage, Record<InvestigationStopReason, [string, string]>>;
 

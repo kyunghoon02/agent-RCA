@@ -101,6 +101,7 @@ export interface CrossServiceInvestigation {
 
 const investigationStopReasons = [
   "time_budget", "cost_budget", "probe_budget", "result_missing", "investigation_error", "probes_exhausted",
+  "sufficient_evidence",
 ] as const;
 
 export type InvestigationStopReason = (typeof investigationStopReasons)[number];
