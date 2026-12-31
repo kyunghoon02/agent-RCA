@@ -49,7 +49,7 @@ def _proposal(raw, allowed):
         seen.add(key)
         (support if role == "support" else refute)[key] = expect
     primary = [key for key in support if key.split(":")[0] == subject]
-    if not primary or not refute:
+    if not primary or not refute or all(expected == "stable" for expected in support.values()):
         return None
     return title, subject, support, refute, primary
 
@@ -122,7 +122,7 @@ def _episode(anchor, subject, support, refute, classified):
     for key, expected in refute.items():
         independent = [
             (obs, direction) for obs, direction in classified[key]
-            if anchor.at <= obs.at and obs.at - anchor.at <= _COINCIDENCE
+            if abs(obs.at - anchor.at) <= _COINCIDENCE
             and obs.source.strip().casefold() not in (sources or {anchor.source.strip().casefold()})
         ]
         counters.update(obs for obs, direction in independent if direction == expected)
@@ -138,20 +138,21 @@ def _finding(proposal, observations):
               if (direction := _direction(obs)) is not None]
         for key in (*support, *refute)
     }
-    anchors = [(obs, direction == support[key]) for key in primary
+    anchors = [(obs, direction == support[key], direction != "stable") for key in primary
                for obs, direction in classified[key]]
-    has_match = any(matched for _, matched in anchors)
+    has_match = any(matched for _, matched, _ in anchors)
     best = None
     all_counters = set()
-    for anchor, matched in sorted(anchors, key=lambda item: (item[0].at, item[0].evidence_id)):
+    for anchor, matched, changed in sorted(anchors, key=lambda item: (item[0].at, item[0].evidence_id)):
         if has_match and not matched:
             continue
         groups, supporting, counters, missing = _episode(anchor, subject, support, refute, classified)
         all_counters.update(counters)
-        independent_support = sum(bool(group) for group in groups.values()) >= 2 and len({
-            obs.source.strip().casefold() for obs in supporting
+        changed_groups = [group for key, group in groups.items() if group and support[key] != "stable"]
+        independent_support = len(changed_groups) >= 2 and len({
+            obs.source.strip().casefold() for group in changed_groups for obs in group
         }) >= 2
-        likely = matched and independent_support and not missing
+        likely = matched and changed and independent_support and not missing
         score = (likely, -len(missing), len(supporting))
         if best is None or score > best[0]:
             best = score, supporting, missing
@@ -191,6 +192,8 @@ def assess_open(
     """Return up to three findings from catalog-bound checks.
 
     A refute check names the direction that would contradict the proposal.
+    Likely findings need a matching primary change and corroborating changes
+    on distinct keys from distinct sources. Stable readings can supplement them.
     Only independent, classified observations complete refute checks. Missing
     signals are catalog keys. Oversized evidence and catalogs fail closed so
     truncation cannot hide contradictory or conflicting readings.

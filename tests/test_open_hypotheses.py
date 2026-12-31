@@ -64,6 +64,39 @@ class OpenHypothesesTests(unittest.TestCase):
         rows.append(self.row(0, 10, evidence_id="normal"))
         self.assertEqual(self.assess(rows)[0]["counter_ids"], ["normal"])
 
+    def test_rejects_proposals_supported_only_by_stability(self):
+        proposal = copy.deepcopy(self.proposal)
+        for check in proposal["checks"][:2]:
+            check["expect"] = "stable"
+        proposal["checks"][2]["expect"] = "rise"
+        self.assertEqual(self.assess([self.row(i, 10) for i in range(3)], [proposal]), [])
+
+    def test_stable_primary_cannot_anchor_likely(self):
+        proposal = copy.deepcopy(self.proposal)
+        proposal["checks"][0]["expect"] = "stable"
+        rows = [self.row(0, 10), self.row(1, 20), self.row(2, 5)]
+        self.assertEqual(self.assess(rows, [proposal])[0]["level"], "suspected")
+
+    def test_only_changes_on_distinct_keys_and_sources_count(self):
+        proposal = copy.deepcopy(self.proposal)
+        proposal["checks"][1]["expect"] = "stable"
+        rows = [
+            self.row(0, 20),
+            self.row(0, 20, evidence_id="duplicate-signal", source="another-source"),
+            self.row(1, 10),
+            self.row(2, 5),
+        ]
+        finding, = self.assess(rows, [proposal])
+        self.assertEqual(finding["level"], "suspected")
+        self.assertIn("sample-1", finding["support_ids"])
+
+    def test_refutation_can_precede_primary_observation(self):
+        rows = [self.row(0, 20, second=61), self.row(1, 20, second=62)]
+        finding, = self.assess([*rows, self.row(2, 10, second=1)])
+        self.assertEqual((finding["level"], finding["counter_ids"]), ("rejected", ["sample-2"]))
+        finding, = self.assess([*rows, self.row(2, 10, second=0)])
+        self.assertEqual((finding["level"], finding["counter_ids"]), ("suspected", []))
+
     def test_time_order_episode_and_window(self):
         for seconds in (0, 1, 63, 121):
             with self.subTest(seconds=seconds):
