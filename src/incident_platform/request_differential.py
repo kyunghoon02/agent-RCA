@@ -191,14 +191,19 @@ def _observation_sources(row):
 def _local_evidence(row):
     sources = _observation_sources(row)
     supporting = set()
-    rebutted = False
+    rebutted = set()
+    candidates = []
     for finding in row.get("findings", ()):
         if finding.get("role") != "direct" or finding.get("family") == "open":
             continue
+        scope = (finding.get("subject"), finding.get("family"))
         counters = sources.keys() & set(finding.get("counter_ids", ()))
         if counters and finding.get("level") in ("rejected", "unknown"):
-            rebutted = True
+            rebutted.add(scope)
         if not counters and finding.get("level") in ("likely", "highly_likely", "confirmed"):
+            candidates.append((scope, finding))
+    for scope, finding in candidates:
+        if scope not in rebutted:
             supporting.update(sources.keys() & set(finding.get("support_ids", ())))
     overlap = any(
         item.get("service", row["service"]) == row["service"]
@@ -227,7 +232,9 @@ def _adjustment(row, comparison, onset, latest_onset):
         elif status == "negative":
             signals.append({"reason": f"{cohort}_request_counterevidence", "points": -4})
     rebutted, sources, overlap = _local_evidence(row)
-    if rebutted:
+    # A scoped rebuttal can lower priority when neither another finding nor
+    # a request comparison supplies positive evidence for the service.
+    if rebutted and not sources and not any(signal["points"] > 0 for signal in signals):
         signals.append({"reason": "direct_finding_counterevidence", "points": -4})
     if sources:
         signals.append({"reason": "supported_direct_finding", "points": 2})
@@ -262,7 +269,8 @@ def rerank_services(rows, differential):
     Explanations are ranking.score, ranking.status and ranking.adjustments
     (reason and signed points). Prior rank breaks score ties. Equal scores and
     prior ranks retain their tie and order. No evidence leaves all ranks intact.
-    Findings must cite same-service observations to affect ranking. Distinct
+    Findings must cite same-service observations to affect ranking. Finding
+    rebuttals invalidate support for their own subject and family. Distinct
     observation source labels are a proxy for independence, and a code overlap
     must cite supporting observations. Timing only corroborates other evidence.
     """
