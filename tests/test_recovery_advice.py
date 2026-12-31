@@ -27,6 +27,7 @@ from tools.run_incident_worker import _selected_krca_profile
 
 
 EXAMPLE = Path(__file__).resolve().parents[1] / "contracts/examples/incident-memory.example.json"
+TARGET_FIRED_AT = FIRED_AT + timedelta(hours=4)
 
 
 @unittest.skipUnless(os.environ.get("POSTGRES_TEST_DSN"), "POSTGRES_TEST_DSN required")
@@ -99,15 +100,15 @@ class RecoveryAdviceTests(unittest.TestCase):
         while result := verifier.process_one():
             self.assertNotEqual(result["status"], "FAILED", result)
 
-    def target_cutoff(self):
-        # PostgreSQL timestamps the review revisions. Use its clock and advance
-        # to the next whole second because Alertmanager stores whole seconds.
-        with self.connect() as connection:
-            now = connection.execute("SELECT clock_timestamp()").fetchone()[0]
-        return now.replace(microsecond=0) + timedelta(seconds=1)
-
     def target(self):
-        return self.incident(fired=self.target_cutoff())
+        # Place fixture revisions on the same historical timeline as the alerts.
+        # The advice query caps the cutoff at its transaction timestamp.
+        with self.connect() as connection:
+            connection.execute(
+                "UPDATE incident_memory_revisions SET changed_at = %s",
+                (TARGET_FIRED_AT - timedelta(minutes=1),),
+            )
+        return self.incident(fired=TARGET_FIRED_AT)
 
     def test_ranks_observed_outcomes_and_defers_thin_samples(self):
         historical = [self.historical("Restart storefront") for _ in range(2)]
@@ -149,10 +150,10 @@ class RecoveryAdviceTests(unittest.TestCase):
         _, action = self.historical("retracted-action")
         future_review, _ = self.historical("future-review")
         future_record, visible_action = self.historical("visible")
-        cutoff = self.target_cutoff()
-        future = cutoff + timedelta(minutes=5)
+        target = self.target()
+        future = TARGET_FIRED_AT + timedelta(minutes=5)
         self.actions.retract(
-            action, actor="operator", reason="incorrect", now=cutoff
+            action, actor="operator", reason="incorrect", now=TARGET_FIRED_AT
         )
         self.record(future_record, "future-action", recorded_at=future)
         self.verify(outage(FIRED_AT + timedelta(minutes=20)))
@@ -170,7 +171,7 @@ class RecoveryAdviceTests(unittest.TestCase):
                 "UPDATE recovery_checks SET checked_at = %s WHERE action_id = %s",
                 (future, visible_action),
             )
-        result = recommend_recovery(self.connect, self.incident(fired=cutoff))
+        result = recommend_recovery(self.connect, target)
         self.assertEqual(result["status"], "DEFERRED")
         self.assertEqual(result["reason"], "INSUFFICIENT_OBSERVED_INCIDENTS")
         self.assertEqual([action["description"] for action in result["actions"]], ["visible"])
