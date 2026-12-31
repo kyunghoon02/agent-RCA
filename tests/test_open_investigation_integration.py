@@ -144,7 +144,16 @@ class OpenInvestigationIntegrationTests(unittest.TestCase):
         )
         self.assertEqual(result["selection"], selection)
         self.assertEqual(viewer["selection"], selection)
-        self.assertEqual(set(viewer), {"selection", "findings", "observations", "stop_reason"})
+        self.assertEqual(
+            set(viewer), {"selection", "findings", "observations", "stop_reason", "attribution"},
+        )
+        # The fixture reports association and upstream findings without evidence
+        # of impact or a direct cause.
+        self.assertEqual(viewer["attribution"], {
+            "investigated_service": service,
+            "affected_services": [],
+            "cause_candidates": [],
+        })
         self.assertEqual(viewer["stop_reason"], "probes_exhausted")
         self.assertEqual(viewer["observations"], result["observations"])
         registered = [row for row in result["findings"] if row["family"] != "open"]
