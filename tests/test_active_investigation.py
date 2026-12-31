@@ -1,0 +1,149 @@
+import json
+import os
+import sys
+import threading
+import unittest
+from datetime import datetime, timezone
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+from incident_platform.active_investigation import investigate, make_planner_from_environment
+
+
+class ActiveInvestigationTests(unittest.TestCase):
+    now = datetime(2026, 12, 31, tzinfo=timezone.utc)
+
+    def row(self, key, evidence_id=None):
+        subject, signal = key.split(":")
+        return {
+            "evidence_id": evidence_id or key,
+            "service": "api",
+            "subject": subject,
+            "signal": signal,
+            "source": "private-source",
+            "at": self.now.isoformat(),
+            "value": 2718,
+            "baseline": 10,
+        }
+
+    def run_investigation(self, probes, assessor=None, **options):
+        return investigate(
+            service="api", start=self.now, end=self.now, probes=probes,
+            assessor=assessor or Mock(return_value=[]), **options,
+        )
+
+    def test_model_selection_is_followed_by_an_independent_probe(self):
+        probes = {key: Mock(return_value=[self.row(key)]) for key in
+                  ("api:errors", "api:latency", "db:connections")}
+        planner = Mock(return_value={
+            "family": "performance", "subject": "api",
+            "keys": ["api:latency", "api:latency"],
+        })
+        result = self.run_investigation(probes, planner=planner, max_probes=2)
+        self.assertEqual(result["probe_keys"], ["api:latency", "db:connections"])
+        self.assertEqual(result["rounds"], 2)
+        self.assertEqual(result["stop_reason"], "probe_budget")
+        probes["api:errors"].assert_not_called()
+
+    def test_bad_plan_falls_back_and_prior_only_changes_order(self):
+        keys = ("api:errors", "db:latency")
+        probes = {key: Mock(return_value=[self.row(key)]) for key in keys}
+        planner = Mock(return_value={
+            "family": "performance", "subject": "api",
+            "keys": ["api:errors", "outside:secret"],
+        })
+        result = self.run_investigation(
+            probes, prior_keys=("outside:secret", "db:latency", "db:latency"),
+            planner=planner,
+        )
+        self.assertEqual(result["probe_keys"], ["db:latency", "api:errors"])
+        self.assertEqual(result["stop_reason"], "probes_exhausted")
+        for probe in probes.values():
+            probe.assert_called_once()
+
+    def test_fallback_seeks_missing_signals(self):
+        keys = ("api:errors", "api:latency", "api:saturation")
+        probes = {key: Mock(return_value=[self.row(key)]) for key in keys}
+        assessor = Mock(return_value=[{
+            "family": "performance", "subject": "api", "level": "suspected",
+            "missing_signals": ["saturation"], "explanation": "Needs saturation.",
+        }])
+        result = self.run_investigation(probes, assessor, max_probes=2)
+        self.assertEqual(result["probe_keys"], ["api:errors", "api:saturation"])
+        self.assertEqual(assessor.call_args.kwargs, {
+            "service": "api", "start": self.now, "end": self.now,
+        })
+
+    def test_failure_and_conflicting_evidence_cannot_confirm(self):
+        row = self.row("api:errors", "shared")
+        probes = {
+            "api:errors": Mock(return_value=[row, dict(row)]),
+            "api:latency": Mock(return_value=[self.row("api:latency", "shared")]),
+            "db:latency": Mock(side_effect=RuntimeError("collector failed")),
+        }
+        finding = {
+            "family": "availability", "subject": "api", "level": "confirmed",
+            "support_ids": ["shared"], "counter_ids": [], "missing_signals": [],
+            "explanation": "Evidence indicates an outage.", "role": "direct",
+        }
+        result = self.run_investigation(probes, Mock(return_value=[finding]))
+        self.assertEqual(result["observations"], [row])
+        self.assertEqual(result["probe_keys"], ["api:errors"])
+        self.assertEqual(result["rounds"], 3)
+        self.assertEqual(result["findings"][0]["level"], "likely")
+        self.assertEqual(finding["level"], "confirmed")
+
+    def test_deadline_stops_a_blocking_collector(self):
+        release = threading.Event()
+        next_probe = Mock(return_value=[])
+        with patch("incident_platform.active_investigation._TIME_BUDGET_SECONDS", 0.05):
+            try:
+                result = self.run_investigation({
+                    "api:errors": release.wait,
+                    "db:latency": next_probe,
+                })
+            finally:
+                release.set()
+        self.assertEqual(result["stop_reason"], "time_budget")
+        self.assertEqual(result["probe_keys"], [])
+        next_probe.assert_not_called()
+
+    def test_environment_planner_sends_only_opaque_metadata(self):
+        response = SimpleNamespace(content=[SimpleNamespace(
+            type="text", text='{"family":"performance","subject":"0","keys":["0"]}',
+        )])
+        client = Mock()
+        client.messages.create.return_value = response
+        context = Mock()
+        context.__enter__ = Mock(return_value=client)
+        context.__exit__ = Mock(return_value=False)
+        sdk = SimpleNamespace(Anthropic=Mock(return_value=context))
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertIsNone(make_planner_from_environment())
+        with patch.dict(os.environ, {
+            "ACTIVE_INVESTIGATION_MODEL_ENABLED": "true", "ANTHROPIC_API_KEY": "fake",
+        }), patch.dict(sys.modules, {"anthropic": sdk}):
+            planner = make_planner_from_environment()
+            result = planner({
+                "remaining_keys": ["internal-prod:private-metric"],
+                "remaining_budget": 1,
+                "observations": [self.row("api:errors")],
+                "findings": [{
+                    "family": "performance", "subject": "internal-prod",
+                    "level": "suspected", "missing_signals": ["private-metric"],
+                    "explanation": "raw diagnosis",
+                }],
+            })
+        self.assertEqual(result, {
+            "family": "performance", "subject": "internal-prod",
+            "keys": ["internal-prod:private-metric"],
+        })
+        payload = client.messages.create.call_args.kwargs["messages"][0]["content"]
+        self.assertEqual(json.loads(payload), {
+            "catalog": [{"key": "0", "subject": "0", "signal": "0"}],
+            "findings": [{
+                "family": "performance", "subject": "0", "level": "suspected",
+                "missing_signals": ["0"],
+            }],
+            "remaining_budget": 1,
+        })
