@@ -193,10 +193,24 @@ class CalibrationDatabaseTests(unittest.TestCase):
             {"service": "checkout", "rank": 2},
             {"service": "db", "rank": 1, "role": "possible_origin"},
         ]}}
+        invalid_documents = {
+            "orphan": None,
+            "missing-alert": {},
+            "null-alert": {"alert": None},
+            "missing-labels": {"alert": {}},
+            "invalid-labels": {"alert": {"labels": []}},
+        }
         with connect() as db:
-            for incident, labels in (("i1", {}), ("i2", {"experiment_id": "exp"}), ("i3", {})):
-                db.execute("INSERT INTO incidents VALUES (%s,%s,'open',%s,%s,%s,%s)",
-                           (incident, incident, T0, T0, T0, Jsonb({"alert": {"labels": labels}})))
+            documents = {
+                "i1": {"alert": {"labels": {}}},
+                "i2": {"alert": {"labels": {"experiment_id": "exp"}}},
+                "i3": {"alert": {"labels": {}}},
+                **invalid_documents,
+            }
+            for incident, document in documents.items():
+                if document is not None:
+                    db.execute("INSERT INTO incidents VALUES (%s,%s,'open',%s,%s,%s,%s)",
+                               (incident, incident, T0, T0, T0, Jsonb(document)))
                 db.execute(
                     "INSERT INTO active_investigations VALUES (%s,'prod','cluster','shop',"
                     "'checkout','latency',%s,%s)", (incident, T0, Jsonb(stored_result)),
@@ -211,6 +225,17 @@ class CalibrationDatabaseTests(unittest.TestCase):
                     "INSERT INTO incident_memory_revisions VALUES ('i1',%s,%s,'operator',NULL,%s,%s)",
                     (revision, action, T0 + day * DAY, memory),
                 )
+            invalid_review = Jsonb({**memory.obj, "confirmed_cause": "title:Other"})
+            for incident in invalid_documents:
+                db.execute(
+                    "INSERT INTO incident_memories VALUES (%s,%s,1,'approved','cluster',"
+                    "'shop','checkout',%s,%s,'title','content',%s,%s)",
+                    (incident, incident, T0, T0 + DAY, "sha256:" + "b" * 64, invalid_review),
+                )
+                db.execute(
+                    "INSERT INTO incident_memory_revisions VALUES (%s,1,'RECORDED','operator',NULL,%s,%s)",
+                    (incident, T0 + DAY, invalid_review),
+                )
             db.execute("INSERT INTO context_packages VALUES ('ctx','i1',%s,'{}')", (T0,))
             db.execute("INSERT INTO rca_reports VALUES ('report','i1','ctx','done',%s,'{}','report')", (T0,))
             for revision, subject, day in ((1, "db", 1), (2, None, 3)):
@@ -224,7 +249,9 @@ class CalibrationDatabaseTests(unittest.TestCase):
         scope = HistoryScope("cluster", "shop", T0, T0 + DAY, "real",
                              environment="prod", as_of=T0 + 2 * DAY)
         cases, selection = load_history(connect, scope)
-        self.assertEqual(selection, {"truncated": False, "excluded": {"cohort_mismatch": 1}})
+        self.assertEqual(selection, {
+            "truncated": False, "excluded": {"cohort_mismatch": 1 + len(invalid_documents)},
+        })
         self.assertEqual([case.incident_id for case in cases], ["i1", "i3"])
         self.assertEqual(cases[0].confirmed_service, "db")
         self.assertEqual(cases[0].confirmed_cause, "Pool exhausted")
@@ -233,6 +260,15 @@ class CalibrationDatabaseTests(unittest.TestCase):
         self.assertEqual(metrics["confirmed_service"]["top1"]["numerator"], 1)
         self.assertEqual(metrics["confirmed_cause"]["unscorable"], 1)
         self.assertEqual(metrics["confirmed_cause"]["top1"]["n"], 0)
+        current = replace(cases[0], recorded_at=T0 + 2 * DAY)
+        prior = [
+            replace(cases[0], incident_id=f"prior-{index}", confirmed_cause="title:Other")
+            for index in range(29)
+        ]
+        self.assertIs(
+            calibrate_finding(FINDING, current, [*prior, *cases], DowngradePolicy(enabled=True)),
+            FINDING,
+        )
         retracted, _ = load_history(connect, replace(scope, as_of=T0 + 4 * DAY))
         self.assertIsNone(retracted[0].confirmed_service)
         self.assertIsNone(retracted[0].confirmed_cause)

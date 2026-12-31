@@ -47,9 +47,8 @@ class ReviewedInvestigation:
     cause_reviewed_at: datetime | None = None
 
 
-def _cohort_matches(document: dict | None, cohort: str) -> bool:
-    labels = (document or {}).get("alert", {}).get("labels", {})
-    if not isinstance(labels, dict):
+def _cohort_matches(labels: dict | None, cohort: str) -> bool:
+    if labels is None:
         return False
     marked = any(labels.get(key) for key in EXPERIMENT_LABELS)
     if labels.get("replay_cohort", cohort) != cohort:
@@ -66,7 +65,9 @@ def load_history(
         cursor.execute("SET LOCAL statement_timeout = '15s'")
         cursor.execute(
             """
-            SELECT h.incident_id, h.service, h.recorded_at, h.result, i.document,
+            SELECT h.incident_id, h.service, h.recorded_at, h.result,
+                   CASE WHEN jsonb_typeof(i.document #> '{alert,labels}') = 'object'
+                        THEN i.document #> '{alert,labels}' END,
                    f.confirmed_service, f.reviewed_at, m.document, m.changed_at
             FROM active_investigations h
             LEFT JOIN incidents i USING (incident_id)
@@ -119,8 +120,8 @@ def load_history(
         rows = cursor.fetchall()
     cases = []
     excluded = Counter()
-    for incident_id, service, recorded, result, incident, subject, reviewed, memory, changed in rows[:scope.limit]:
-        if not _cohort_matches(_decode_document(incident) if incident is not None else None, scope.cohort):
+    for incident_id, service, recorded, result, labels, subject, reviewed, memory, changed in rows[:scope.limit]:
+        if not _cohort_matches(_decode_document(labels) if labels is not None else None, scope.cohort):
             excluded["cohort_mismatch"] += 1
             continue
         memory = _decode_document(memory) if memory is not None else {}
