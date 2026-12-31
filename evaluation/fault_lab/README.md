@@ -20,9 +20,9 @@ docker compose -f evaluation/fault_lab/compose.yaml -p <printed-project-name> do
 
 ## Data contract
 
-- `cases.jsonl` contains 24 requests per case on the same `/checkout` route. Each case has `case_id` and `requests`. Each request has `outcome`, `route`, client-observed `duration_ms`, and `spans`. Spans carry `service`, `duration_ms`, `self_ms`, and `error`. Self time excludes measured child spans. Leaf self time equals its span duration. Requests reaching the response-building stage include the observed `cache_hit` boolean. The `app` span includes child spans.
+- `cases.jsonl` contains 36 requests per case on the same `/checkout` route. Each case has a random `case_id` and `requests`. Each request has `outcome`, `route`, client-observed `duration_ms`, and `spans`. Spans carry `service`, `duration_ms`, `self_ms`, and `error`. Self time excludes measured child spans. Leaf self time equals its span duration. Requests reaching the response-building stage include the observed `cache_hit` boolean. The `app` span includes child spans.
 - `truth.jsonl` contains `case_id`, root `services`, and `cause`. Keep this file separate from analyzer input. Controls have empty `services`.
-- Controls and fault cases use the same request IDs and two concurrent clients. Recovery requests are checked but omitted from the evaluation input.
+- Each case starts with 12 healthy requests collected immediately before its 24 scenario requests. Both batches use two concurrent clients. The runner shuffles cases and requests and publishes only observed request fields. It checks that each healthy request takes less than 150 ms and each request in a latency scenario takes at least 150 ms, using client-observed duration. Three recovery requests per case are also checked and excluded from the evaluation input.
 
 ## Injections
 
@@ -44,5 +44,5 @@ The scenarios are synthetic, the timings depend on the machine, and the controls
 
 ```powershell
 $env:RUN_FAULT_LAB_DOCKER = '1'
-python -m pytest tests/test_fault_lab.py
+python -m unittest discover -s tests -p test_fault_lab.py
 ```
