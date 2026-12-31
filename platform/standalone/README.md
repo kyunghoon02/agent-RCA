@@ -29,8 +29,38 @@ OTLP 환경 변수를 찾았다는 뜻이다. 실행 중인 서비스나 트레�
 보고서 작성과 과거 장애 검색은 별개다. 모델을 선택하지 않아도 규칙 기반 보고서를 만들 수 있다.
 [과거 장애 검색](../../knowledge/README.md)을 켜면 기본적으로 키워드로 찾는다.
 의미까지 비교하려면 하이브리드 검색을 따로 설정한다. 임베딩은 문장 간 유사도를 비교할 수 있게
-텍스트를 숫자 배열로 변환하는 과정이다. 기본 임베딩 제공자는 로컬 Ollama이며,
-OpenAI를 직접 선택하면 문서와 검색어가 외부로 전송된다.
+텍스트를 숫자 배열로 변환하는 과정이다. 예를 들어 "결제가 느리다"라는 검색어로
+"주문 처리 지연" 기록을 찾을 때 두 문장의 벡터가 얼마나 가까운지 비교한다.
+
+### 임베딩 선택
+
+CLI의 기본값은 `keyword`다. API 키가 있어도 임베딩을 켜지 않는다. 보고서 작성에
+Anthropic을 쓰면서 검색에는 OpenAI를 쓰거나, 보고서 모델을 끈 채 검색만 사용할 수 있다.
+
+| 워커 검색 방식 | 초기화 옵션 | 준비할 것 |
+| --- | --- | --- |
+| 키워드 | `--embedding keyword` | 별도 모델 없음 |
+| OpenAI | `--embedding openai` | 실행 환경의 `OPENAI_API_KEY`와 API 사용 권한 |
+| 로컬 Ollama | `--embedding ollama` | 호스트에서 `ollama pull qwen3-embedding:0.6b` 실행 |
+
+OpenAI를 선택하면 `text-embedding-3-small`을 사용한다. 색인할 때는 지식 문서와 승인된
+장애 기록이, 검색할 때는 검색어가 외부로 전송되고 API 비용이 발생할 수 있다.
+키는 YAML에 넣지 않는다. 공용 서버에서는 운영자가 한 번 구성하면 된다.
+이 설정은 분석 워커에만 적용된다. Viewer와 MCP의 장애 검색은 [별도 설정](#과거-장애-검색)을 따른다.
+
+기존 프로젝트에서 OpenAI로 전환할 때는 먼저 DB를 백업한다. 하이브리드 검색에는
+pgvector가 필요하므로 시작 시 PostgreSQL 컨테이너 이미지가 바뀔 수 있다.
+
+```sh
+./agent-rca connect embedding openai
+./agent-rca start --dry-run
+./agent-rca start
+./agent-rca sync-vectors
+```
+
+문서나 장애 기록이 변경되거나 임베딩 모델을 바꾸면 `sync-vectors`를 다시 실행한다.
+같은 모델로 이미 처리한 동일한 내용은 재사용한다. 키워드 검색으로 되돌리려면
+`./agent-rca disconnect embedding` 후 `./agent-rca start`로 워커에 반영한다.
 
 ### 나중에 연결하거나 해제하기
 
@@ -83,6 +113,7 @@ operation: place_order
 alertname: CheckoutSlow
 prometheus_url: http://localhost:9090
 model: "off"
+embedding: keyword
 git: {path: ../checkout, service: checkout}
 otel: {language: python, service: checkout}
 ```
