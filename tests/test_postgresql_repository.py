@@ -987,6 +987,9 @@ class PostgreSQLLiveContractTests(unittest.TestCase):
             "011_discovery.sql",
             "012_discovery_checkpoints.sql",
             "013_feedback.sql",
+            "014_deployment_changes.sql",
+            "015_memory_search.sql",
+            "016_incident_groups.sql",
         ]:
             raise AssertionError(f"unexpected applied migrations: {applied}")
         if apply_migrations(cls.connection_factory) != []:
