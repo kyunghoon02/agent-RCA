@@ -4,6 +4,7 @@ import re
 from collections.abc import Mapping
 from datetime import datetime
 from math import isfinite
+from sys import float_info
 from typing import Any
 
 from .investigation_status import aggregate_status, investigation_status, probe_summary
@@ -23,6 +24,9 @@ _RANKING_REASONS = (
     "possible_propagation", "earlier_corroborating_onset", "counterevidence_caps_priority",
 )
 _COMPARISON_STATUSES = ("insufficient", "positive", "negative", "neutral", "mixed")
+_COLLECTION_STATUSES = (
+    "success", "insufficient", "unavailable", "failed", "invalid_config", "budget_exceeded",
+)
 _MAX_COMPARISON_ROUTES = 16
 _MAX_COMPARISON_SERVICES = 16
 
@@ -225,6 +229,18 @@ def _differential(value: Any) -> dict:
     return projected
 
 
+def _collection_summary(value: Any) -> dict | None:
+    if not isinstance(value, Mapping) or value.get("status") not in _COLLECTION_STATUSES:
+        return None
+    summary = {"status": value["status"]}
+    http_requests, cost = value.get("http_requests"), value.get("cost")
+    if _count(http_requests):
+        summary["http_requests"] = http_requests
+    if type(cost) in (int, float) and 0 <= cost <= float_info.max:
+        summary["cost"] = cost
+    return summary
+
+
 def _cross_service(result: Mapping) -> dict | None:
     services = {}
     for row in _rows(result, "services"):
@@ -272,7 +288,11 @@ def _cross_service(result: Mapping) -> dict | None:
         source, target, reason = (_text(row.get(key)) for key in ("source", "target", "reason"))
         if source in services and target in services and source != target and reason.strip():
             relations.append({"source": source, "target": target, "reason": reason})
-    return {"services": list(services.values()), "relations": relations}
+    projected = {"services": list(services.values()), "relations": relations}
+    summary = _collection_summary(result.get("differential"))
+    if summary is not None:
+        projected["differential"] = summary
+    return projected
 
 
 def investigation_payload(incident_id: str, result: dict | None) -> dict:

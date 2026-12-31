@@ -85,3 +85,25 @@ class ViewerRequestComparisonTests(unittest.TestCase):
         [row] = project({"service": "api", "rank": 1})
         self.assertNotIn("ranking", row)
         self.assertNotIn("differential", row)
+
+    def test_collection_summary_projects_only_known_status_and_valid_accounting(self):
+        for summary, expected in (
+            (None, None),
+            ({"status": "private"}, None),
+            ({"status": "failed", "http_requests": True, "cost": float("inf")}, {"status": "failed"}),
+            ({"status": "unavailable", "http_requests": -1, "cost": 10**400}, {"status": "unavailable"}),
+            ({"status": "invalid_config", "cost": float("nan")}, {"status": "invalid_config"}),
+            (
+                {"status": "budget_exceeded", "http_requests": 0, "cost": 0.0, "raw": "private"},
+                {"status": "budget_exceeded", "http_requests": 0, "cost": 0.0},
+            ),
+        ):
+            with self.subTest(summary=summary):
+                response = investigation_payload("incident", {"cross_service": {
+                    "services": [{"service": "api"}], "differential": summary,
+                }})
+                cross_service = response["investigation"]["cross_service"]
+                if expected is None:
+                    self.assertNotIn("differential", cross_service)
+                else:
+                    self.assertEqual(cross_service["differential"], expected)

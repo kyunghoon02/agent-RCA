@@ -4,6 +4,7 @@ import json
 import unittest
 from http import HTTPStatus
 
+from incident_platform.differential_runtime import apply_differential, collect_differential
 from incident_platform.viewer_http import (
     IncidentViewerHTTPAPI,
     IncidentViewerWSGI,
@@ -262,6 +263,30 @@ class IncidentViewerHTTPAPITests(unittest.TestCase):
         self.assertEqual(cart_result["code_correlations"], [overlap])
         self.assertEqual(checkout_result["code_correlations"], [])
         self.assertNotIn("private", str(result))
+
+    def test_investigation_exposes_request_collection_summary_from_runtime(self) -> None:
+        def failing_collector(*args, **kwargs):
+            raise RuntimeError("private backend error")
+
+        summary, comparisons, _ = collect_differential(
+            {"investigation": {"differential": {"max_traces": 4, "cost_per_request": 0.5}}},
+            entrypoint="api", targets=["api"], symptom="failure_rate",
+            start=None, end=None, priority=None, collector=failing_collector,
+        )
+        stored = apply_differential(
+            {"cross_service": {"services": [{"service": "api"}]}}, summary, comparisons,
+        )
+        self.api = IncidentViewerHTTPAPI(
+            self.service, ViewerHTTPConfig(bearer_token=TOKEN),
+            investigation_reader=lambda _: stored,
+        )
+        response = self.request("/api/v1/incidents/inc-viewerhttp01/investigation")
+        self.assertEqual(response.status, HTTPStatus.OK)
+        cross_service = decode(response)["investigation"]["cross_service"]
+        self.assertEqual(cross_service["differential"], {
+            "status": "failed", "http_requests": 6, "cost": 3.0,
+        })
+        self.assertNotIn("differential", cross_service["services"][0])
 
     def test_investigation_omits_missing_or_invalid_selection(self) -> None:
         for result in (
