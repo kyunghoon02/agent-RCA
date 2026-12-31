@@ -173,8 +173,11 @@ def _has_anomalous_observation(rows):
     return False
 
 
-def _refresh_keys(callback, observations, eligible):
-    suggested = callback(deepcopy(list(observations)))
+def _refresh_keys(callback, observations, eligible, ready):
+    rows = deepcopy(list(observations))
+    if ready is not None and not ready(rows):
+        return None
+    suggested = callback(rows)
     if not isinstance(suggested, Sequence) or isinstance(suggested, (str, bytes, bytearray)):
         return []
     return list(dict.fromkeys(
@@ -199,6 +202,7 @@ def investigate(
     learned_priority: LearnedPriority | None = None,
     memory_keys: Sequence[str] | None = None,
     evidence_refresh: Callable[[list[dict]], Sequence[str]] | None = None,
+    evidence_refresh_ready: Callable[[list[dict]], bool] | None = None,
 ) -> dict:
     """Collect scoped evidence and optionally rank probes by estimated information gain.
 
@@ -223,9 +227,10 @@ def investigate(
     Guidance lists the catalog matches, suggested probes selected as ordinary
     fallback, attempted counterchecks, and attempts without usable observations.
     Evidence refresh receives a copy of collected rows once a baseline deviation
-    is observed and another probe is affordable. Its ordered suggestions can
-    select ordinary fallback probes. The result tracks suggestions and attempts
-    attributed to the refresh.
+    is observed and another probe is affordable. An optional readiness predicate
+    can defer that call until the collected rows contain the required evidence.
+    Ordered suggestions can select ordinary fallback probes. The result tracks
+    suggestions and attempts attributed to the refresh.
     """
     if start.utcoffset() is None or end.utcoffset() is None or start > end:
         raise ValueError("investigation requires an ordered timezone-aware window")
@@ -306,10 +311,13 @@ def investigate(
             and _has_anomalous_observation(by_id.values())
         ):
             try:
-                refresh["suggested_keys"] = _bounded_call(
+                suggested = _bounded_call(
                     _refresh_keys, deadline, evidence_refresh, by_id.values(), eligible,
+                    evidence_refresh_ready,
                 )
-                refresh["status"] = "matched" if refresh["suggested_keys"] else "no_match"
+                if suggested is not None:
+                    refresh["suggested_keys"] = suggested
+                    refresh["status"] = "matched" if suggested else "no_match"
             except Exception:
                 refresh["status"] = "error"
             if time.monotonic() >= deadline:

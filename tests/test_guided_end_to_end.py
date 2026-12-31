@@ -3,8 +3,10 @@
 import os
 import unittest
 from datetime import timedelta
+from unittest.mock import patch
 
 from incident_platform.evidence import parse_time
+from incident_platform.investigation_history import InvestigationHistory
 from incident_platform.investigation_runtime import _investigate
 from tests import test_investigation_history as fixtures
 from tests.test_incident_memory import case
@@ -16,6 +18,7 @@ WAIT = "pool:wait_ms"
 QUEUE = "pool:queue_depth"
 LOCK = "db:lock_conflict"
 UNUSED = "pool:opaque"
+BROAD = "api:error_rate"
 
 
 @unittest.skipUnless(os.environ.get("POSTGRES_TEST_DSN"), "requires a PostgreSQL test DB")
@@ -23,13 +26,13 @@ class GuidedEndToEndTests(unittest.TestCase):
     setUp = fixtures.InvestigationHistoryTests.setUp
     database_time = fixtures.InvestigationHistoryTests.database_time
 
-    def run_episode(self, incident_id, start, *, mode="guided", contradictory=False):
+    def run_episode(self, incident_id, start, *, mode="guided", contradictory=False, refresh=False):
         scope = {key: fixtures.SCOPE[key] for key in ("environment", "cluster_id", "namespace")}
         service = fixtures.SCOPE["service"]
         incident = {
             "incident_id": incident_id,
             "status": "REPORTED",
-            "alert": {"name": QUERY, "labels": scope},
+            "alert": {"name": "Checkout error rate rose" if refresh else QUERY, "labels": scope},
             "window": {
                 "incident_start": start.isoformat(),
                 "incident_end": (start + timedelta(minutes=1)).isoformat(),
@@ -67,6 +70,8 @@ class GuidedEndToEndTests(unittest.TestCase):
         }
         if contradictory:
             rows[POOL].append(observation(POOL, 0.2, suffix=":normal"))
+        if refresh:
+            rows = {BROAD: [observation(BROAD, 5)], POOL: rows[POOL], WAIT: rows[WAIT]}
 
         def build_probes(*args, **kwargs):
             return {key: self.probe_callback(batch) for key, batch in rows.items()}
@@ -164,3 +169,26 @@ class GuidedEndToEndTests(unittest.TestCase):
             for step in result["steps"]:
                 step.pop("measured_probe_elapsed_seconds", None)
         self.assertEqual(shadow, off)
+
+    def test_generic_rise_defers_refresh_until_a_specific_rise(self):
+        memory = case(symptoms=[QUERY], confirmed_cause=QUERY)
+        prior_start = parse_time(memory["occurred_at"], "Prior incident start")
+        self.run_episode(memory["incident_id"], prior_start)
+        self.approve_and_record_recovery(memory)
+
+        with patch.object(InvestigationHistory, "guided_keys", autospec=True,
+                          side_effect=InvestigationHistory.guided_keys) as lookup:
+            current = self.run_episode("refresh-current", self.database_time(), refresh=True)
+
+        self.assertEqual(lookup.call_count, 2)
+        initial, refreshed = lookup.call_args_list
+        self.assertNotIn("observation_directions", initial.kwargs)
+        self.assertEqual(refreshed.kwargs["observation_directions"], {BROAD: "rise", WAIT: "rise"})
+        self.assertEqual(current["probe_keys"], [BROAD, WAIT, POOL])
+        self.assertEqual(current["evidence_refresh"], {
+            "status": "matched", "suggested_keys": [POOL], "used_keys": [POOL],
+        })
+        self.assertEqual(current["memory_guidance"], {
+            "status": "matched", "suggested_keys": [POOL], "used_keys": [POOL],
+            "countercheck_keys": [], "missing_keys": [],
+        })

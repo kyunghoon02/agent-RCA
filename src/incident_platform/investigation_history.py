@@ -183,14 +183,20 @@ def _observation_directions(
     return _direction_hints(scoped)
 
 
+def _refresh_anchors(directions: dict[str, str]) -> set[str]:
+    return {
+        key for key, direction in directions.items()
+        if direction in ("rise", "fall") and key.partition(":")[2] not in _BROAD_REFRESH_SIGNALS
+    }
+
+
 def _refresh_matches(
     result: dict, service: str, catalog: set[str], current_directions: dict[str, str],
 ) -> Iterator[tuple[str, int]]:
     historical = _observation_directions(_items(result, "observations"), service, catalog)
     anchors = {
-        key for key, direction in current_directions.items()
-        if direction in ("rise", "fall") and historical.get(key) == direction
-        and key.partition(":")[2] not in _BROAD_REFRESH_SIGNALS
+        key for key in _refresh_anchors(current_directions)
+        if historical.get(key) == current_directions[key]
     }
     if not anchors:
         return

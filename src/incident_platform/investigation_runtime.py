@@ -59,25 +59,31 @@ def _memory_suggestions(history, identity, start, query, probes, **search):
 
 
 def _evidence_refresher(history, identity, start, query, probes):
-    from .investigation_history import _observation_directions
+    from .investigation_history import _observation_directions, _refresh_anchors
 
     catalog = set(probes)
     attempted = False
+
+    def directions_for(rows):
+        return _observation_directions(rows, identity["service"], catalog)
+
+    def ready(rows):
+        return bool(_refresh_anchors(directions_for(rows)))
 
     def refresh(rows):
         nonlocal attempted
         if attempted:
             return []
-        attempted = True
-        directions = _observation_directions(rows, identity["service"], catalog)
-        if not any(direction in ("rise", "fall") for direction in directions.values()):
+        directions = directions_for(rows)
+        if not _refresh_anchors(directions):
             return []
+        attempted = True
         _, keys = _memory_suggestions(
             history, identity, start, query, probes, observation_directions=directions
         )
         return [key for key in keys if key not in directions]
 
-    return refresh
+    return refresh, ready
 
 
 def _ranked_service(assessment, localization, scope, services) -> str | None:
@@ -393,7 +399,7 @@ def _investigate(
                    and (signal := key.partition(":")[2]) in public_signals},
             }
         if memory_mode == "guided" and accepts("evidence_refresh"):
-            hints["evidence_refresh"] = _evidence_refresher(
+            hints["evidence_refresh"], hints["evidence_refresh_ready"] = _evidence_refresher(
                 history, target_identity, start, query, probes
             )
         result = investigator(
@@ -403,17 +409,22 @@ def _investigate(
         )
         if memory_mode != "off":
             guidance = result.get("memory_guidance", {}) if memory_mode == "guided" else {}
+            refresh = result.get("evidence_refresh", {}) if memory_mode == "guided" else {}
             suggested_keys = list(dict.fromkeys([
                 *suggested_keys,
-                *(key for key in guidance.get("suggested_keys", [])
+                *(key for source in (guidance, refresh) for key in source.get("suggested_keys", [])
                   if isinstance(key, str) and key in probes),
             ]))
+            used_keys = list(dict.fromkeys(
+                key for source in (guidance, refresh) for key in source.get("used_keys", [])
+                if isinstance(key, str) and key in suggested_keys
+            ))
             if memory_mode == "guided" and suggested_keys:
                 memory_status = "matched"
             result = {**result, "memory_guidance": {
                 "status": memory_status if memory_mode == "guided" else "shadow",
                 "suggested_keys": suggested_keys,
-                "used_keys": guidance.get("used_keys", []),
+                "used_keys": used_keys,
                 "countercheck_keys": guidance.get("countercheck_keys", []),
                 "missing_keys": guidance.get("missing_keys", []),
             }}

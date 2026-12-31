@@ -33,7 +33,7 @@ class RuntimeEvidenceRefreshTests(unittest.TestCase):
             with self.subTest(mode=mode):
                 runtime = test_guided_runtime.GuidedRuntimeTests()
                 runtime.setUp()
-                runtime.probe_factory.return_value = {ANCHOR: Mock(), FOLLOWUP: Mock()}
+                runtime.probe_factory.return_value = {ANCHOR: Mock(), FOLLOWUP: Mock(), GENERIC: Mock()}
                 runtime.history.guided_keys.side_effect = (
                     {"status": "no_match", "keys": []},
                     {"status": "matched", "keys": [FOLLOWUP, UNRELATED, ANCHOR]},
@@ -41,17 +41,29 @@ class RuntimeEvidenceRefreshTests(unittest.TestCase):
 
                 def investigate(**kwargs):
                     refresh = kwargs.get("evidence_refresh")
+                    ready = kwargs.get("evidence_refresh_ready")
                     if mode != "guided":
                         self.assertIsNone(refresh)
+                        self.assertIsNone(ready)
                         return {}
+                    self.assertFalse(ready([observation(GENERIC)]))
+                    self.assertEqual(refresh([observation(GENERIC)]), [])
+                    self.assertTrue(ready([observation(GENERIC), observation(ANCHOR)]))
                     keys = refresh([
+                        observation(GENERIC),
                         observation(ANCHOR),
                         observation(FOLLOWUP, service="foreign"),
                         observation(UNRELATED),
                     ])
                     self.assertEqual(keys, [FOLLOWUP])
                     self.assertEqual(refresh([observation(ANCHOR)]), [])
-                    return {"memory_guidance": {"suggested_keys": keys}}
+                    return {
+                        "memory_guidance": {"suggested_keys": [ANCHOR], "used_keys": [ANCHOR]},
+                        "evidence_refresh": {
+                            "suggested_keys": [*keys, FOLLOWUP, ANCHOR, UNRELATED],
+                            "used_keys": [FOLLOWUP, FOLLOWUP, UNRELATED, GENERIC],
+                        },
+                    }
 
                 runtime.investigator.side_effect = investigate
                 result = runtime.investigate(mode)
@@ -59,10 +71,11 @@ class RuntimeEvidenceRefreshTests(unittest.TestCase):
                 self.assertEqual(len(calls), {"guided": 2, "shadow": 1, "off": 0}[mode])
                 if mode == "guided":
                     self.assertEqual(calls[1].kwargs, {
-                        **calls[0].kwargs, "observation_directions": {ANCHOR: "rise"},
+                        **calls[0].kwargs, "observation_directions": {GENERIC: "rise", ANCHOR: "rise"},
                     })
                     self.assertEqual(result["memory_guidance"]["status"], "matched")
-                    self.assertEqual(result["memory_guidance"]["suggested_keys"], [FOLLOWUP])
+                    self.assertEqual(result["memory_guidance"]["suggested_keys"], [ANCHOR, FOLLOWUP])
+                    self.assertEqual(result["memory_guidance"]["used_keys"], [ANCHOR, FOLLOWUP])
 
     def test_refresh_requires_matching_direction_and_cited_followup(self):
         connection = MagicMock()
