@@ -12,6 +12,8 @@ from concurrent.futures import Future, wait
 from datetime import datetime
 from threading import Thread
 
+from .probe_priority import ProbePriority
+
 _FAMILIES = frozenset({
     "exhaustion", "saturation", "dependency", "regression", "contention",
     "traffic", "availability", "performance",
@@ -156,8 +158,15 @@ def investigate(
     assessor=None,
     prior_proposals: Sequence[dict] = (),
     signal_hints: Mapping[str, str] | None = None,
+    priority_config: dict | None = None,
 ) -> dict:
-    """Collect scoped evidence, reassess after each attempt, and report the stop."""
+    """Collect scoped evidence and optionally rank probes by estimated information gain.
+
+    Set priority_config.enabled to True to enable ranking. Optional costs maps
+    catalog keys to positive estimates in common, caller-selected units.
+    default_cost is 1, and max_total_cost is an optional nonnegative estimate cap.
+    Failed and empty attempts still consume their estimated cost.
+    """
     if start.utcoffset() is None or end.utcoffset() is None or start > end:
         raise ValueError("investigation requires an ordered timezone-aware window")
     if max_probes < 0:
@@ -172,6 +181,11 @@ def investigate(
         if key.partition(":")[0] and key.partition(":")[2]
     }
     remaining = dict.fromkeys([key for key in prior_keys if key in catalog] + sorted(catalog))
+    priority = (
+        ProbePriority(remaining, prior_keys, priority_config)
+        if priority_config is not None and priority_config.get("enabled") is True
+        else None
+    )
     deadline = time.monotonic() + _TIME_BUDGET_SECONDS
     by_id = {}
     findings = []
@@ -191,20 +205,30 @@ def investigate(
         if time.monotonic() >= deadline:
             stop_reason = "time_budget"
             break
+        eligible = remaining
+        ranking = {}
+        if priority is not None:
+            ranking = priority.rank(remaining, _direction_hints(by_id.values()))
+            eligible = {key: None for key in ranking if priority.affordable((key,))}
+            if not eligible:
+                stop_reason = "cost_budget"
+                break
         selected = None
         if not pending_checks and independent_of is None:
             for raw in prior:
                 proposal = _open_proposal(
                     raw, remaining, proposals, max_probes - rounds, assessment_scope,
                 )
-                if proposal:
+                if proposal and (priority is None or priority.affordable(
+                    check["key"] for check in proposal["checks"]
+                )):
                     proposals.append(proposal)
                     pending_checks = [check["key"] for check in proposal["checks"]]
                     open_method = "fallback"
                     break
         if not pending_checks and planner is not None and independent_of is None:
             state = {
-                "remaining_keys": list(remaining),
+                "remaining_keys": list(eligible),
                 "findings": [
                     {field: finding.get(field) for field in
                      ("family", "subject", "level", "missing_signals")}
@@ -215,11 +239,13 @@ def investigate(
                 "signal_hints": dict(signal_hints or {}),
                 "direction_hints": _direction_hints(by_id.values()),
             }
+            if priority is not None:
+                state["probe_priorities"] = {key: ranking[key] for key in eligible}
             try:
                 plan = _bounded_call(planner, deadline, state)
                 if isinstance(plan, dict) and plan.get("family") == "open":
                     proposal = _open_proposal(
-                        plan.get("proposal"), remaining, proposals, max_probes - rounds,
+                        plan.get("proposal"), eligible, proposals, max_probes - rounds,
                         assessment_scope,
                     )
                     if proposal and proposal["subject"] == plan.get("subject"):
@@ -229,12 +255,13 @@ def investigate(
                             isinstance(keys, list)
                             and all(isinstance(key, str) for key in keys)
                             and sorted(keys) == sorted(check_keys)
+                            and (priority is None or priority.affordable(check_keys))
                         ):
                             proposals.append(proposal)
                             pending_checks = check_keys
                             open_method = "model"
                 else:
-                    selected = _planned_probe(plan, remaining)
+                    selected = _planned_probe(plan, eligible)
             except Exception:
                 selected = None
             if selected is None and not pending_checks:
@@ -245,17 +272,29 @@ def investigate(
 
         if pending_checks:
             family, key, method = "open", pending_checks.pop(0), open_method
+            reason = "fixed_open_check"
         elif selected:
             family, key = selected
             method = "model"
             independent_of = key.partition(":")[0]
+            reason = "model_selection"
         else:
             family = None
             method = "fallback"
-            key = _fallback_key(remaining, findings, independent_of)
+            if priority is None:
+                key = _fallback_key(eligible, findings, independent_of)
+            else:
+                key = next((key for key in eligible if independent_of is not None
+                            and key.partition(":")[0] != independent_of), None)
+                reason = "independent_probe" if key is not None else "information_gain_per_cost"
+                if key is None:
+                    key = next(iter(eligible))
             independent_of = None
         del remaining[key]
         rounds += 1
+        if priority is not None:
+            started = time.monotonic()
+            priority.spent += priority.cost(key)
         try:
             rows = _validated_rows(
                 _bounded_call(catalog[key], deadline), key, service, start, end
@@ -274,7 +313,11 @@ def investigate(
         except Exception:
             had_error = True
             outcome = "failure"
-        steps.append({"family": family, "key": key, "method": method, "outcome": outcome})
+        step = {"family": family, "key": key, "method": method, "outcome": outcome}
+        if priority is not None:
+            step.update(ranking[key], decision_reason=reason,
+                        measured_probe_elapsed_seconds=time.monotonic() - started)
+        steps.append(step)
 
         try:
             findings = _bounded_call(
@@ -355,6 +398,7 @@ def make_planner_from_environment() -> Callable[[dict], dict] | None:
         signal_hints = state.get("signal_hints", {})
         catalog_keys = list(dict.fromkeys([*keys, *directions]))
         selectable = set(keys)
+        priority_ranks = {key: rank for rank, key in enumerate(state.get("probe_priorities", {}), 1)}
         subjects = dict.fromkeys(key.partition(":")[0] for key in catalog_keys)
         subject_ids = {subject: str(index) for index, subject in enumerate(subjects)}
         signal_ids = {
@@ -377,6 +421,8 @@ def make_planner_from_environment() -> Callable[[dict], dict] | None:
             entry = {"key": str(index), "subject": subject_ids[subject], "signal": signal}
             if key not in selectable:
                 entry.update(available=False, direction=directions[key])
+            if key in priority_ranks:
+                entry["priority_rank"] = priority_ranks[key]
             catalog.append(entry)
         findings = [
             {"family": finding["family"], "subject": subject_ids[finding["subject"]],
@@ -412,6 +458,8 @@ def make_planner_from_environment() -> Callable[[dict], dict] | None:
                     "one corroborating signal) and one refute check. Entries marked "
                     "available false are prior observations with direction hints only. "
                     "Make predictions for unread probes. Do not assert or grade findings."
+                    + (" Prefer lower priority_rank values for comparable next probes."
+                       if priority_ranks else "")
                 ),
                 messages=[{"role": "user", "content": json.dumps({
                     "catalog": catalog, "findings": findings,
