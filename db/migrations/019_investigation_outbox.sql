@@ -1,5 +1,5 @@
 CREATE TABLE investigation_outbox (
-    report_id TEXT PRIMARY KEY REFERENCES rca_reports(report_id),
+    report_id TEXT PRIMARY KEY REFERENCES rca_reports(report_id) ON DELETE CASCADE,
     incident JSONB NOT NULL,
     available_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );

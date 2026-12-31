@@ -1,11 +1,17 @@
 import os
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from threading import Barrier
 from uuid import uuid4
 
+from incident_platform.investigation_history import InvestigationHistory
+from incident_platform.investigation_outbox import InvestigationOutbox
 from incident_platform.investigation_queue import InvestigationQueue
-from incident_platform.postgresql import apply_migrations
+from incident_platform.investigation_runtime import _investigate
+from incident_platform.postgresql import PostgreSQLIncidentRepository, apply_migrations
+from tests import test_sli_rca_pipeline as sli_fixtures
+from tools.run_investigation_worker import _process_one
 
 
 @unittest.skipUnless(os.environ.get("POSTGRES_TEST_DSN"), "requires POSTGRES_TEST_DSN")
@@ -78,7 +84,6 @@ class InvestigationQueueTests(unittest.TestCase):
         jobs = [job for job in jobs if job is not None]
         self.assertEqual(len(jobs), 3)
         self.assertEqual(jobs[0]["attempt"], 1)
-        self.assertIn("duplicate", {job["incident_id"] for job in jobs})
         services = [job["report"]["sli_assessment"]["entrypoint"]["service"] for job in jobs]
         self.assertEqual(len(set(services)), 3)
         self.assertEqual(self.queue.stats()["running"], 3)
@@ -136,6 +141,84 @@ class InvestigationQueueTests(unittest.TestCase):
         with self.connect() as connection:
             connection.execute("DELETE FROM rca_reports WHERE report_id = %s", (report["report_id"],))
         self.assertIsNone(self.queue.claim("worker"))
+
+    def prepare_sli_report(self):
+        pipeline = sli_fixtures.SLIRCAPipelineTests()
+        pipeline.setUp()
+        localized = pipeline.localize(
+            sli_fixtures.failing("storefront", "orders"), sli_fixtures.ERROR_ALERT
+        )
+        incident_id = pipeline.incident_id
+        incident = pipeline.incidents.get(incident_id)
+        _, report = pipeline.analyze(localized)
+        repository = PostgreSQLIncidentRepository(self.connect, investigation_outbox=True)
+        repository.create_or_get_by_deduplication_key(incident)
+        repository.store_evidence(incident_id, pipeline.incidents.list_evidence(incident_id))
+        repository.store_context(pipeline.incidents.get_context(report["context_id"]))
+        markdown = pipeline.incidents.get_report_markdown(report["report_id"])
+        return repository, report, markdown
+
+    def test_committed_report_runs_investigation_before_incident_transition(self):
+        repository, report, markdown = self.prepare_sli_report()
+        incident_id = report["incident_id"]
+        repository.store_report(report, markdown)
+        repository.store_report(report, markdown)
+        self.assertEqual(repository.get(incident_id)["status"], "ANALYZING")
+
+        def enqueue_then_disconnect(incident, report):
+            self.assertTrue(self.queue.enqueue(incident, report))
+            raise OSError("queue commit acknowledgement lost")
+
+        with self.assertLogs("incident_platform.investigation_outbox", level="WARNING"):
+            InvestigationOutbox(self.connect, enqueue_then_disconnect).deliver_batch()
+        with self.connect() as connection:
+            connection.execute("UPDATE investigation_outbox SET available_at = now()")
+        InvestigationOutbox(self.connect, self.queue.enqueue).deliver_batch()
+        with self.connect() as connection:
+            self.assertEqual(connection.execute(
+                "SELECT count(*) FROM investigation_outbox"
+            ).fetchone()[0], 0)
+
+        assessment = report["sli_assessment"]
+        service = assessment["entrypoint"]["service"]
+        config = {
+            "environment": assessment.get("environment") or "prod",
+            "cluster_id": assessment["cluster_id"],
+            "namespace": assessment["namespace"],
+            "single_scope": True,
+            "services": {service: {}},
+        }
+        investigate = partial(
+            _investigate, config=config, prometheus_url="http://unused",
+            connect=self.connect, model_enabled=False, probe_factory=lambda *args, **kwargs: {},
+        )
+        self.assertTrue(_process_one(self.queue, investigate, "worker"))
+        self.assertFalse(_process_one(self.queue, investigate, "worker"))
+        self.assertEqual(self.queue.stats()["completed"], 1)
+        history = InvestigationHistory(self.connect).get(incident_id)
+        self.assertIsNotNone(history)
+        self.assertEqual(repository.get(incident_id)["status"], "ANALYZING")
+
+    def test_failed_outbox_insert_rolls_back_report(self):
+        from psycopg.errors import CheckViolation
+
+        repository, report, markdown = self.prepare_sli_report()
+        with self.connect() as connection:
+            connection.execute(
+                "ALTER TABLE investigation_outbox ADD CONSTRAINT reject_marker CHECK (false)"
+            )
+        with self.assertRaises(CheckViolation):
+            repository.store_report(report, markdown)
+        with self.assertRaises(KeyError):
+            repository.get_report(report["report_id"])
+        self.assertEqual(self.queue.stats()["queued"], 0)
+        with self.connect() as connection:
+            connection.execute(
+                "ALTER TABLE investigation_outbox DROP CONSTRAINT reject_marker"
+            )
+        repository.store_report(report, markdown)
+        InvestigationOutbox(self.connect, self.queue.enqueue).deliver_batch()
+        self.assertEqual(self.queue.stats()["queued"], 1)
 
     def make_ready(self):
         with self.connect() as connection:

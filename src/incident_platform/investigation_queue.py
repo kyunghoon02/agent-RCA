@@ -17,10 +17,14 @@ class InvestigationQueue:
 
     def enqueue(self, incident: dict, report: dict) -> bool:
         """Schedule a stored report once per incident and report whether it was queued."""
+        # Keep the report-time snapshot after the relay acknowledges its marker.
+        # Direct enqueues without a marker continue to read the current incident.
         with _connection(self._connect) as connection, connection.cursor() as cursor:
             cursor.execute(
                 """
-                INSERT INTO investigation_queue (incident_id, report_id, service_scope, priority)
+                INSERT INTO investigation_queue (
+                    incident_id, report_id, service_scope, priority, incident_snapshot
+                )
                 SELECT i.incident_id, r.report_id, ARRAY[
                     COALESCE(NULLIF(i.document #>> '{alert,labels,environment}', ''),
                              i.document #>> '{source_entity,environment}',
@@ -39,8 +43,9 @@ class InvestigationQueue:
                     WHEN 'critical' THEN 2
                     WHEN 'warning' THEN 1
                     ELSE 0
-                END
+                END, pending.incident
                 FROM incidents i JOIN rca_reports r USING (incident_id)
+                LEFT JOIN investigation_outbox pending USING (report_id)
                 WHERE i.incident_id = %s AND r.report_id = %s
                 ON CONFLICT (incident_id) DO NOTHING
                 """,
@@ -91,9 +96,10 @@ class InvestigationQueue:
                         worker_id = %s, token = %s,
                         lease_until = clock_timestamp() + %s * interval '1 second'
                     FROM candidate c WHERE q.incident_id = c.incident_id
-                    RETURNING q.incident_id, q.report_id, q.attempt
+                    RETURNING q.incident_id, q.report_id, q.attempt, q.incident_snapshot
                 )
-                SELECT c.incident_id, i.document, r.document, c.attempt
+                SELECT c.incident_id, COALESCE(c.incident_snapshot, i.document),
+                       r.document, c.attempt
                 FROM claimed c
                 JOIN incidents i USING (incident_id)
                 JOIN rca_reports r USING (report_id)
