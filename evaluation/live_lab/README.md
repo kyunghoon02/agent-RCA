@@ -38,6 +38,14 @@ and a cache outage. The monolith and Kubernetes omit the cache outage.
 python -m evaluation.live_lab.run --environment msa --output $root --expanded --repeats 2 --seed 7319 --duration 28 --live-active
 ```
 
+To test a stopped profile container separately from a slow handler, add
+`--scenario profile-outage` to the expanded MSA command. This runs only the
+explicitly selected scenario. The lab stops the labeled container, checks
+checkout failures and connection errors, and restarts it. MSA metrics include
+a snapshot of container states from the local Docker CLI for all scenarios.
+These live snapshots are specific to the lab. Production workers use recorded
+Prometheus samples for the incident window.
+
 For Kubernetes, follow the [kind instructions](k8s/README.md). With the
 loopback forwards active, run the following command. The runner applies
 and removes a scoped delay experiment itself.

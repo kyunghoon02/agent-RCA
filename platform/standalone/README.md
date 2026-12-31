@@ -412,6 +412,30 @@ Neo4j를 쓰던 이전 구성에서 올릴 때는 `docker compose up --detach --
    `PROMETHEUS_URL`에 워커에서 접근 가능한 주소를 넣는다. 기본 수집용 `PROMETHEUS_BASE_URL`과
    별도 설정이다. Compose를 다시 적용한다.
 
+장애 당시의 컨테이너·Pod 상태와 DB 잠금 대기를 비교하려면 조사 설정 JSON의 최상위에
+다음 항목을 추가한다. 예시의 `orders`는 기존 `services`에도 등록해야 한다.
+
+```json
+{
+  "runtime_probes": {
+    "enabled": true,
+    "services": {
+      "orders": [
+        {"kind": "docker", "subject": "cache", "origin": "docker-exporter"},
+        {"kind": "kubernetes", "subject": "profile", "origin": "kube-exporter"},
+        {"kind": "postgresql", "subject": "db", "origin": "pg-exporter"}
+      ]
+    }
+  }
+}
+```
+
+워커는 Prometheus에서 장애 구간과 기준 구간을 조회한다. 이 설정으로 수집기가 설치되지는 않는다.
+Docker 실행 여부와 Kubernetes 준비 여부는 `rca_investigation_unavailable`에 정상 0,
+중지 또는 준비 실패 1로 기록하고, PostgreSQL 잠금 대기는 `rca_investigation_lock_wait_ms`에
+밀리초로 기록한다. 위의 여덟 라벨을 정확히 맞추고 수집 실패 시에는 값을 생략한다.
+현재 컨테이너 상태로 과거의 빈 구간을 채우지 않는다.
+
 단일 범위 전용 CLI 프로젝트에서는 다음 명령으로 조사 설정을 관리할 수 있다.
 이미 수집 중인 조사 지표가 있어야 한다. 수집할 지표를 직접 지정하려면
 `--catalog`로 해당 서비스의 조회 설정 JSON을 제공한다.
